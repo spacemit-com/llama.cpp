@@ -3918,7 +3918,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float *       attn_out_base       = (float *) op->data;
-    float *       state_out_base      = state_output ? state_output : attn_out_base + attn_score_elems;
+    float *       state_out_base      = attn_out_base + attn_score_elems;
     const float * state_in_base       = state_input ? state_input : (const float *) src_state->data;
 
     const float scale = 1.0f / sqrtf((float) S_v);
@@ -4105,6 +4105,12 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         // K > 1 already emitted slot0 on the final token above.
         if (transposed && K == 1) {
             gdn_transpose(S_v, S_v, s_out, S_v, state_out_base + (iv3 * H + iv1) * S_v * S_v, S_v);
+        }
+        if (state_output) {
+            // Publish this head to the persistent cache without eliding the
+            // original tail, which can be read from another scheduler split.
+            const int64_t offset = (iv3 * H + iv1) * S_v * S_v;
+            memcpy(state_output + offset, state_out_base + offset, S_v * S_v * sizeof(float));
         }
     }
 }

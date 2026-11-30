@@ -338,7 +338,8 @@ static int next_compute_index(const ggml_cgraph * graph, int i) {
 }
 
 
-// Only the state tail may disappear; every other consumer must read the attention prefix.
+// Match the cache write and ensure merging its execution into GDN preserves
+// the local ordering. The full GDN output is always materialized.
 static ggml_tensor * gdn_state_store_match(const ggml_cgraph * graph, int gi, int * copy_index = nullptr) {
     ggml_tensor * gdn = graph->nodes[gi];
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
