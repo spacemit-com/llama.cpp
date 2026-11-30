@@ -1699,14 +1699,13 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         const bool supported_prec  = (dst->op_params[3] == GGML_PREC_F32 || dst->op_params[3] == GGML_PREC_UNDEFINED);
         const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
         const bool supported_shape = (DK > 0 && DK <= 512 && DV > 0 && DV <= 512);
-        const bool supported_vlen  = (__riscv_vlenb() == 128);
+        const size_t vlenb = __riscv_vlenb();
+        const bool use_tiled = neq1 >= ggml_fa_tile_config::Q;
+        const bool supported_vlen = vlenb == 128 || (vlenb == 32 && use_tiled);
 
         if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
             return false;
         }
-
-        const int fa_ime2_mode = spacemit_kernels::rvv::flash_attn_ext_f16_ime2_mode();
-        const int tiled_ime2_mode = DK % 8 == 0 && DV % 32 == 0 ? std::min(fa_ime2_mode, 2) : 0;
 
         // total rows in q
         const int64_t nr = neq1 * neq2 * neq3;
@@ -1714,9 +1713,6 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         // rows per thread
         const int ith = ctx.ith;
         const int nth = ctx.nth;
-
-        static constexpr int64_t Q_TILE_SZ = ggml_fa_tile_config::Q;
-        const bool               use_tiled = neq1 >= Q_TILE_SZ;
 
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;
@@ -1741,13 +1737,6 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             return true;
         }
 
-        // All workers participate, including those with an empty query range.
-        if (use_tiled && tiled_ime2_mode == 2 &&
-            spacemit_kernels::rvv::flash_attn_ext_f16_prepack_supported(dst)) {
-            spacemit_kernels::rvv::forward_flash_attn_ext_f16_prepack(ctx, dst);
-            ctx.sync();
-        }
-
         int64_t nchunk = nth;
 
         // The number of elements in each chunk
@@ -1761,8 +1750,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
             if (use_tiled) {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
-                    ctx, dst, ir0, ir1, tiled_ime2_mode);
+                spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled(ctx, dst, ir0, ir1);
             } else {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
                     ctx, dst, ir0, ir1);

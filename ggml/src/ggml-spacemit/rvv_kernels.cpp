@@ -599,15 +599,16 @@ static inline void rvv_qk_dot_tile_f16_x1(float *          dst,
                                           const _Float16 * k_pack,
                                           int64_t          dk,
                                           int64_t          kv_tile) {
-    const size_t vl  = __riscv_vsetvl_e16m1(kv_tile);
-    vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-
-    for (int64_t d = 0; d < dk; ++d) {
-        const vfloat16m1_t k_vec = __riscv_vle16_v_f16m1(k_pack + d * ggml_fa_tile_config::KV, vl);
-        acc                      = __riscv_vfwmacc_vf_f32m2(acc, q_row[d], k_vec, vl);
+    for (int64_t tk = 0; tk < kv_tile;) {
+        const size_t vl  = __riscv_vsetvl_e16m1(kv_tile - tk);
+        vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        for (int64_t d = 0; d < dk; ++d) {
+            const vfloat16m1_t k_vec = __riscv_vle16_v_f16m1(k_pack + d * ggml_fa_tile_config::KV + tk, vl);
+            acc                      = __riscv_vfwmacc_vf_f32m2(acc, q_row[d], k_vec, vl);
+        }
+        __riscv_vse32_v_f32m2(dst + tk, acc, vl);
+        tk += vl;
     }
-
-    __riscv_vse32_v_f32m2(dst, acc, vl);
 }
 
 static inline void rvv_qk_dot_tile_f16_x4(float *          dst0,
@@ -621,24 +622,25 @@ static inline void rvv_qk_dot_tile_f16_x4(float *          dst0,
                                           const _Float16 * k_pack,
                                           int64_t          dk,
                                           int64_t          kv_tile) {
-    const size_t vl   = __riscv_vsetvl_e16m1(kv_tile);
-    vfloat32m2_t acc0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-    vfloat32m2_t acc1 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-    vfloat32m2_t acc2 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-    vfloat32m2_t acc3 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-
-    for (int64_t d = 0; d < dk; ++d) {
-        const vfloat16m1_t k_vec = __riscv_vle16_v_f16m1(k_pack + d * ggml_fa_tile_config::KV, vl);
-        acc0                     = __riscv_vfwmacc_vf_f32m2(acc0, q0[d], k_vec, vl);
-        acc1                     = __riscv_vfwmacc_vf_f32m2(acc1, q1[d], k_vec, vl);
-        acc2                     = __riscv_vfwmacc_vf_f32m2(acc2, q2[d], k_vec, vl);
-        acc3                     = __riscv_vfwmacc_vf_f32m2(acc3, q3[d], k_vec, vl);
+    for (int64_t tk = 0; tk < kv_tile;) {
+        const size_t vl   = __riscv_vsetvl_e16m1(kv_tile - tk);
+        vfloat32m2_t acc0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t acc1 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t acc2 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t acc3 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        for (int64_t d = 0; d < dk; ++d) {
+            const vfloat16m1_t k_vec = __riscv_vle16_v_f16m1(k_pack + d * ggml_fa_tile_config::KV + tk, vl);
+            acc0                     = __riscv_vfwmacc_vf_f32m2(acc0, q0[d], k_vec, vl);
+            acc1                     = __riscv_vfwmacc_vf_f32m2(acc1, q1[d], k_vec, vl);
+            acc2                     = __riscv_vfwmacc_vf_f32m2(acc2, q2[d], k_vec, vl);
+            acc3                     = __riscv_vfwmacc_vf_f32m2(acc3, q3[d], k_vec, vl);
+        }
+        __riscv_vse32_v_f32m2(dst0 + tk, acc0, vl);
+        __riscv_vse32_v_f32m2(dst1 + tk, acc1, vl);
+        __riscv_vse32_v_f32m2(dst2 + tk, acc2, vl);
+        __riscv_vse32_v_f32m2(dst3 + tk, acc3, vl);
+        tk += vl;
     }
-
-    __riscv_vse32_v_f32m2(dst0, acc0, vl);
-    __riscv_vse32_v_f32m2(dst1, acc1, vl);
-    __riscv_vse32_v_f32m2(dst2, acc2, vl);
-    __riscv_vse32_v_f32m2(dst3, acc3, vl);
 }
 
 static inline void rvv_pv_accumulate_f16_x1(float *          dst,
@@ -1729,24 +1731,22 @@ static void fa_pack_v_f16(_Float16 * dst, const char * src_data, size_t stride, 
     }
 }
 
-int flash_attn_ext_f16_ime2_mode() {
+static bool fa_tiled_use_ime2(int64_t dk, int64_t dv) {
 #if defined(RISCV64_SPACEMIT_IME2)
-    return ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 ? 3 : 0;
+    return ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && dk % 8 == 0 && dv % 32 == 0;
 #else
-    return 0;
+    return false;
 #endif
 }
 
-
-bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst) {
+static bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
     // Start with one batch and matching KV heads. Outer strides may be arbitrary.
     // Workspace sizing runs on the X100 host thread; VLEN is checked by
     // the A100 worker dispatcher before this path executes.
-    return flash_attn_ext_f16_ime2_mode() >= 3 &&
-           q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+    return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
            q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 &&
            q->ne[1] >= ggml_fa_tile_config::Q && k->ne[1] > 0 && k->ne[1] == v->ne[1] &&
            k->ne[2] > 0 && k->ne[2] == v->ne[2] && q->ne[2] % k->ne[2] == 0 &&
@@ -1756,7 +1756,7 @@ bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst) {
 
 size_t flash_attn_ext_f16_tiled_workspace_size(const ggml_tensor * dst, int nth) {
     size_t size = fa_tiled_thread_bytes(dst) * nth;
-    if (flash_attn_ext_f16_prepack_supported(dst)) {
+    if (fa_tiled_use_ime2(dst->src[1]->ne[0], dst->src[2]->ne[0]) && flash_attn_ext_f16_prepack_supported(dst)) {
         const ggml_tensor * k = dst->src[1];
         const ggml_tensor * v = dst->src[2];
         constexpr size_t kt = ggml_fa_tile_config::KV;
@@ -1766,7 +1766,7 @@ size_t flash_attn_ext_f16_tiled_workspace_size(const ggml_tensor * dst, int nth)
     return size;
 }
 
-void forward_flash_attn_ext_f16_prepack(ggml::spacemit::context & ctx, const ggml_tensor * dst) {
+static void forward_flash_attn_ext_f16_prepack(ggml::spacemit::context & ctx, const ggml_tensor * dst) {
     GGML_ASSERT(flash_attn_ext_f16_prepack_supported(dst));
     GGML_ASSERT(ctx.workspace_size >= flash_attn_ext_f16_tiled_workspace_size(dst, ctx.nth));
     const ggml_tensor * k = dst->src[1];
@@ -1808,11 +1808,10 @@ static void fa_gemm_f16_ime2(int depth, const _Float16 * b, _Float16 * a, float 
 #endif
 }
 
-void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ctx,
-                                                    ggml_tensor *             dst,
-                                                    int                       ir0,
-                                                    int                       ir1,
-                                                    int                       ime2_mode) {
+void forward_flash_attn_ext_f16_tiled(ggml::spacemit::context & ctx,
+                                     ggml_tensor *             dst,
+                                     int                       ir0,
+                                     int                       ir1) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -1856,8 +1855,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
 
     GGML_ASSERT(k->type == v->type);
     const ggml_type kv_type = k->type;
-    GGML_ASSERT(ime2_mode >= 0 && ime2_mode <= 2);
-    GGML_ASSERT(!ime2_mode || (kv_type == GGML_TYPE_F16 && DK % 8 == 0 && DV % 32 == 0));
+    const bool use_ime2 = kv_type == GGML_TYPE_F16 && fa_tiled_use_ime2(DK, DV) && __riscv_vlenb() == 128;
 
     // broadcast factors
     const int64_t rk2 = neq2 / nek2;
@@ -1894,10 +1892,17 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
     const size_t q_bytes = Q_TILE_SZ * DK * packed_type_size;
     const size_t v_bytes = KV_TILE_SZ * DV * packed_type_size;
     const size_t base_size = fa_tiled_thread_bytes(dst);
-    const bool use_shared_kv = ime2_mode == 2 && flash_attn_ext_f16_prepack_supported(dst);
+    const bool use_shared_kv = use_ime2 && flash_attn_ext_f16_prepack_supported(dst);
     const int64_t kv_tiles = (nek1 + KV_TILE_SZ - 1) / KV_TILE_SZ;
-    const auto * packed_k = (const _Float16 *) ((const char *) ctx.workspace + base_size * ctx.nth);
-    const auto * packed_v = packed_k + kv_tiles * nek2 * KV_TILE_SZ * DK;
+    const _Float16 * packed_k = nullptr;
+    const _Float16 * packed_v = nullptr;
+    if (use_shared_kv) {
+        // Workers with empty query ranges also participate in prepacking.
+        forward_flash_attn_ext_f16_prepack(ctx, dst);
+        ctx.sync();
+        packed_k = (const _Float16 *) ((const char *) ctx.workspace + base_size * ctx.nth);
+        packed_v = packed_k + kv_tiles * nek2 * KV_TILE_SZ * DK;
+    }
     char * base = (char *) ctx.workspace + ith * base_size;
 
     if (base_size <= ctx.shared.size && ctx.shared.data != nullptr) {
@@ -1952,7 +1957,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1 * nbq1 + iq2 * nbq2 + iq3 * nbq3));
-        if (ime2_mode) {
+        if (use_ime2) {
             // K scratch is dead until the KV loop; stage Q there to keep one compact Q allocation.
             rvv_pack_f32_as_scaled_f16((uint8_t *) K_f16, DK * sizeof(_Float16), (uint8_t *) pq, nbq1, tile_rows, DK,
                                        scale);
@@ -1970,7 +1975,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
 
-            if (!ime2_mode && kv_type != GGML_TYPE_F16) {
+            if (kv_type != GGML_TYPE_F16) {
                 rvv_zero_f32(K_f32, DK * KV_TILE_SZ);
                 rvv_zero_f32(V32, KV_TILE_SZ * DV);
             }
@@ -1986,7 +1991,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
                 max_active_kv = 0;
                 for (int tq = 0; tq < tile_rows; tq++) {
                     int tk = kv_tile;
-                    if (ime2_mode >= 2 && mask32[tq * KV_TILE_SZ + tk - 1] == -INFINITY) {
+                    if (use_ime2 && mask32[tq * KV_TILE_SZ + tk - 1] == -INFINITY) {
                         const size_t vl = __riscv_vsetvl_e32m2(tk);
                         const auto values = __riscv_vle32_v_f32m2(mask32 + tq * KV_TILE_SZ, vl);
                         const auto valid = __riscv_vmfne_vf_f32m2_b16(values, -INFINITY, vl);
@@ -2010,7 +2015,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
                 std::fill_n(active_kv, tile_rows, kv_tile);
             }
 
-            if (ime2_mode) {
+            if (use_ime2) {
                 // GEMM reads padded K8 panels, unlike the RVV active-range path.
                 if (!use_shared_kv && max_active_kv < KV_TILE_SZ) {
                     rvv_fill_f16(K_f16, 0.0f, DK * KV_TILE_SZ);
@@ -2115,7 +2120,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(ggml::spacemit::context & ct
 
             // Softmax remains F32. Only the IME2 PV operands are rounded to F16.
             // mask32 is dead here and can hold the packed probability tile.
-            if (ime2_mode == 2) {
+            if (use_ime2) {
                 auto * P_ime2 = reinterpret_cast<_Float16 *>(mask32);
                 memset(P_ime2, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(_Float16));
                 // Gather K8 word pairs and store eight groups with a segmented stride.
