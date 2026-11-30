@@ -10,7 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #define GGML_COMMON_IMPL_CPP
@@ -187,10 +187,7 @@ static spacemit_op_code op_remap_to_spacemit(const ggml_tensor * t) {
 // Fused opnodes are dispatched by ggml_spacemit_compute_opnode through the
 // tensor traits of their primary node (compute_forward_fused).
 //
-// try_fuse_node contains ALL fusion matching and emission: Pattern 2 consumes
-// two nodes at different positions (the concat now, the ssm_conv when the loop
-// reaches it — opnode list order is execution order, so the halves keep their
-// original node positions); `emitted` carries the pairing across the gap.
+// SSM fusion is planned once when building the opnode list.
 
 // RMS_NORM followed by MUL (rms, weight) that can run as one fused RVV kernel.
 static bool rms_norm_mul_fusable(const ggml_tensor * rms, const ggml_tensor * mul) {
@@ -591,46 +588,49 @@ static ggml_tensor * ssm_conv_persistent_match(const ggml_cgraph * graph, int ci
     return copy;
 }
 
-static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes,
-                          std::unordered_set<ggml_tensor *> & emitted) {
-    ggml_tensor * n = graph->nodes[i];
+// A null node in this plan marks an operation consumed by the fusion. Keep
+// the convolution at its original position so allocator lifetimes still hold.
+static std::unordered_map<int, spacemit_opnode> build_ssm_fusion_plan(const ggml_cgraph * graph) {
+    std::unordered_map<int, spacemit_opnode> plan;
+    for (int ci = 0; ci < graph->n_nodes; ++ci) {
+        ggml_tensor * cat = graph->nodes[ci];
+        if (cat->op != GGML_OP_CONCAT || !op_is_compute(cat)) {
+            continue;
+        }
+        ggml_tensor * ssm = nullptr;
+        int si = -1;
+        int64_t col0 = 0;
+        if (!ssm_conv_concat_fusable(graph, ci, true, &ssm, &si, &col0)) {
+            continue;
+        }
 
-    // Second half of Pattern 2, arriving here: an ssm_conv paired with an earlier concat.
-    // Emitted at its own position — opnode list order is execution order, and the graph
-    // allocator planned the ssm_conv output buffer on the original node order (see Pattern 2).
-    if (emitted.count(n)) {
-        if (ggml_get_op_params_i32(n, SSM_PERSISTENT_PARAM_INPUTS_KEPT) == 1) {
-            for (int ci = 0; ci < i; ++ci) {
-                if (graph->nodes[ci] != n->src[0]) {
-                    continue;
-                }
-                ggml_tensor * gather = nullptr;
-                if (ggml_tensor * copy = ssm_conv_persistent_match(graph, ci, i, n, true, &gather)) {
-                    nodes.emplace_back(n, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_PERSISTENT,
-                                       std::vector<ggml_tensor *>{copy, gather});
-                    return true;
-                }
-            }
+        int pi = -1;
+        ggml_tensor * gather = nullptr;
+        if (ggml_tensor * copy = ssm_conv_persistent_match(graph, ci, si, ssm, true, &gather, &pi)) {
+            const int gi = std::find(graph->nodes, graph->nodes + ci, gather) - graph->nodes;
+            plan.try_emplace(gi);
+            plan.try_emplace(ci);
+            plan.try_emplace(pi);
+            plan.try_emplace(si, ssm, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_PERSISTENT,
+                             std::vector<ggml_tensor *>{copy, gather});
+            continue;
         }
-        nodes.emplace_back(n, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_CONCAT);
-        return true;
-    }
-    if (n->op == GGML_OP_GET_ROWS) {
-        for (int ci = i + 1; ci < graph->n_nodes; ++ci) {
-            if (graph->nodes[ci]->op != GGML_OP_CONCAT ||
-                tensor_storage_root(graph->nodes[ci]->src[0]) != n) {
-                continue;
-            }
-            ggml_tensor * ssm = nullptr;
-            int si = -1;
-            int64_t col0 = 0;
-            ggml_tensor * gather = nullptr;
-            if (ssm_conv_concat_fusable(graph, ci, true, &ssm, &si, &col0) &&
-                ssm_conv_persistent_match(graph, ci, si, ssm, true, &gather) && gather == n) {
-                return true; // no gather opnode: materialize only in the SSM runtime fallback
-            }
+
+        if (ggml_tensor * copy = ssm_conv_state_store_match(graph, ci, si, ssm, &pi)) {
+            plan.try_emplace(ci);
+            plan.try_emplace(pi, copy, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_STATE_STORE,
+                             std::vector<ggml_tensor *>{ssm});
+        } else {
+            auto & node = plan.try_emplace(ci, cat, std::vector<ggml_tensor *>{}, SPACEMIT_OP_CONCAT_STATE).first->second;
+            node.kernel_params[0] = (int32_t) col0;
         }
+        plan.try_emplace(si, ssm, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_CONCAT);
     }
+    return plan;
+}
+
+static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
+    ggml_tensor * n = graph->nodes[i];
 
     // Find the next compute node, skipping empty (NONE) nodes. test-backend-ops
     // inserts NONE sentinels between ops for out-of-bounds detection, which must
@@ -653,41 +653,6 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
             node.add_fused(next_node);
             nodes.push_back(std::move(node));
             i = next_idx;  // skip past the fused MUL node
-            return true;
-        }
-    }
-
-    // Pattern 2: CONCAT + SSM_CONV. Runs as TWO opnodes at the original node positions: the
-    // concat writes only the trailing columns that views read back (the conv state update), and
-    // the ssm_conv, at its own position after the state update CPY, reads the concat inputs
-    // directly. The ssm_conv must NOT be pulled to the concat position: the graph allocator
-    // plans buffer reuse on the original node order, so writing the ssm_conv output early can
-    // overwrite tensors that are still live between the two positions (bisected on Qwen3.5 GDN,
-    // 2026-10-20: fused-at-concat corrupted both 2B and 4B on K1/K3).
-    if (n->op == GGML_OP_CONCAT) {
-        ggml_tensor * ssm     = nullptr;
-        int           ssm_idx = -1;
-        int64_t       col0    = 0;
-        if (ssm_conv_concat_fusable(graph, i, true, &ssm, &ssm_idx, &col0)) {
-            int copy_index = -1;
-            if (ssm_conv_persistent_match(graph, i, ssm_idx, ssm, true, nullptr, &copy_index)) {
-                i = copy_index;
-                emitted.insert(ssm);
-                return true;
-            }
-            if (ggml_tensor * copy = ssm_conv_state_store_match(graph, i, ssm_idx, ssm, &copy_index)) {
-                nodes.emplace_back(copy, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_STATE_STORE,
-                                   std::vector<ggml_tensor *>{ssm});
-                i = copy_index;
-                emitted.insert(ssm);
-                return true;
-            }
-            spacemit_opnode cat(n, {}, SPACEMIT_OP_CONCAT_STATE);
-            cat.kernel_params[0] = (int32_t) col0;
-            nodes.push_back(std::move(cat));
-            // the ssm_conv half is emitted by try_fuse_node when the loop reaches its own
-            // node position (see the top of this function) — never here at the concat position
-            emitted.insert(ssm);
             return true;
         }
     }
@@ -916,15 +881,20 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         cached->uid = 0;
         cached->nodes.clear();
         cached->nodes.reserve(graph->n_nodes);
-        std::unordered_set<ggml_tensor *> emitted;  // nodes already emitted by try_fuse_node
+        auto ssm_plan = build_ssm_fusion_plan(graph);
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!op_is_compute(n)) {
                 continue;
             }
-            // On a match, try_fuse_node pushes the fused opnodes and advances i past
-            // the nodes it consumed; otherwise the node is appended as a single op.
-            if (try_fuse_node(graph, i, cached->nodes, emitted)) {
+            const auto ssm = ssm_plan.find(i);
+            if (ssm != ssm_plan.end()) {
+                if (ssm->second.node) {
+                    cached->nodes.push_back(std::move(ssm->second));
+                }
+                continue;
+            }
+            if (try_fuse_node(graph, i, cached->nodes)) {
                 continue;
             }
             cached->nodes.emplace_back(n);
@@ -1039,7 +1009,7 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
             ggml_set_op_params_i32(graph->nodes[i], SSM_PERSISTENT_PARAM_INPUTS_KEPT, 0);
         }
     }
-    if (params == nullptr || params->add_alloc_dep == nullptr) {
+    if (params == nullptr || params->add_alloc_dep == nullptr || params->is_split_export == nullptr) {
         return;
     }
     for (int i = 0; i < graph->n_nodes; ++i) {
@@ -1047,12 +1017,14 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
         ggml_tensor * ssm     = nullptr;
         int           ssm_idx = -1;
         int64_t       col0    = 0;
-        if (c->op == GGML_OP_CONCAT && ssm_conv_concat_fusable(graph, i, false, &ssm, &ssm_idx, &col0)) {
+        if (c->op == GGML_OP_CONCAT && !params->is_split_export(params->exports, c) &&
+                ssm_conv_concat_fusable(graph, i, false, &ssm, &ssm_idx, &col0)) {
             params->add_alloc_dep(params->user_data, c->src[0], ssm);
             params->add_alloc_dep(params->user_data, c->src[1], ssm);
             ggml_set_op_params_i32(ssm, SSM_CONV_PARAM_INPUTS_KEPT, 1);
             ggml_tensor * gather = nullptr;
-            if (ssm_conv_persistent_match(graph, i, ssm_idx, ssm, false, &gather)) {
+            if (ssm_conv_persistent_match(graph, i, ssm_idx, ssm, false, &gather) &&
+                    !params->is_split_export(params->exports, gather)) {
                 params->add_alloc_dep(params->user_data, gather->src[0], ssm);
                 params->add_alloc_dep(params->user_data, gather->src[1], ssm);
                 ggml_set_op_params_i32(ssm, SSM_PERSISTENT_PARAM_INPUTS_KEPT, 1);

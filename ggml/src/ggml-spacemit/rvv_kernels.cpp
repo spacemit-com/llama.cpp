@@ -5339,6 +5339,15 @@ void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor *
     }
 }
 
+static inline vfloat32m2_t ssm_conv_four_taps(vfloat32m2_t x0, vfloat32m2_t x1, vfloat32m2_t x2,
+                                              vfloat32m2_t x3, vfloat32m2x4_t weights, size_t vl) {
+    vfloat32m2_t acc = __riscv_vfmul_vv_f32m2(x0, __riscv_vget_v_f32m2x4_f32m2(weights, 0), vl);
+    acc = __riscv_vfmacc_vv_f32m2(acc, x1, __riscv_vget_v_f32m2x4_f32m2(weights, 1), vl);
+    acc = __riscv_vfmacc_vv_f32m2(acc, x2, __riscv_vget_v_f32m2x4_f32m2(weights, 2), vl);
+    acc = __riscv_vfmacc_vv_f32m2(acc, x3, __riscv_vget_v_f32m2x4_f32m2(weights, 3), vl);
+    return acc;
+}
+
 // ssm_conv fused with its concat(conv_states, transpose(qkv)) input: reads the conv state (d_conv - 1
 // columns per channel) and the untransposed qkv rows directly, so every token is one contiguous load across
 // channels instead of a strided gather. Same arithmetic order as forward_ssm_conv_f32 (bitwise identical).
@@ -5390,10 +5399,7 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         const vfloat32m2_t x2 = __riscv_vget_v_f32m2x3_f32m2(state, 2);
         const vfloat32m2_t x3 = __riscv_vle32_v_f32m2((const float *) q->data + c, vl);
         const vfloat32m2x4_t weights = __riscv_vlseg4e32_v_f32m2x4((const float *) w->data + 4 * c, vl);
-        vfloat32m2_t acc = __riscv_vfmul_vv_f32m2(x0, __riscv_vget_v_f32m2x4_f32m2(weights, 0), vl);
-        acc = __riscv_vfmacc_vv_f32m2(acc, x1, __riscv_vget_v_f32m2x4_f32m2(weights, 1), vl);
-        acc = __riscv_vfmacc_vv_f32m2(acc, x2, __riscv_vget_v_f32m2x4_f32m2(weights, 2), vl);
-        acc = __riscv_vfmacc_vv_f32m2(acc, x3, __riscv_vget_v_f32m2x4_f32m2(weights, 3), vl);
+        const auto acc = ssm_conv_four_taps(x0, x1, x2, x3, weights, vl);
         __riscv_vse32_v_f32m2((float *) ssm->data + c, acc, vl);
         // All three old values have reached registers before updating this channel.
         state = __riscv_vset_v_f32m2_f32m2x3(state, 0, x1);
@@ -5480,10 +5486,7 @@ bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * ds
                 const vfloat32m2_t x2 = __riscv_vget_v_f32m2x3_f32m2(sx, 2);
                 const float * qp = (const float *) ((const char *) qk->data + c * sizeof(float) + i3 * qk->nb[2]);
                 const vfloat32m2_t x3 = __riscv_vle32_v_f32m2(qp, vl);
-                vfloat32m2_t acc = __riscv_vfmul_vv_f32m2(x0, __riscv_vget_v_f32m2x4_f32m2(w, 0), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x1, __riscv_vget_v_f32m2x4_f32m2(w, 1), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x2, __riscv_vget_v_f32m2x4_f32m2(w, 2), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x3, __riscv_vget_v_f32m2x4_f32m2(w, 3), vl);
+                const auto acc = ssm_conv_four_taps(x0, x1, x2, x3, w, vl);
                 float * yp = (float *) ((char *) dst->data + c * sizeof(float) + i3 * dst->nb[2]);
                 __riscv_vse32_v_f32m2(yp, acc, vl);
                 c += vl;
@@ -5658,10 +5661,7 @@ bool forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
                 const vfloat32m2_t x1 = __riscv_vget_v_f32m2x4_f32m2(sx, 1);
                 const vfloat32m2_t x2 = __riscv_vget_v_f32m2x4_f32m2(sx, 2);
                 const vfloat32m2_t x3 = __riscv_vget_v_f32m2x4_f32m2(sx, 3);
-                vfloat32m2_t acc = __riscv_vfmul_vv_f32m2(x0, __riscv_vget_v_f32m2x4_f32m2(w, 0), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x1, __riscv_vget_v_f32m2x4_f32m2(w, 1), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x2, __riscv_vget_v_f32m2x4_f32m2(w, 2), vl);
-                acc = __riscv_vfmacc_vv_f32m2(acc, x3, __riscv_vget_v_f32m2x4_f32m2(w, 3), vl);
+                const auto acc = ssm_conv_four_taps(x0, x1, x2, x3, w, vl);
                 float * yp = (float *) ((char *) dst->data + c * sizeof(float) + i3 * dst->nb[2]);
                 __riscv_vse32_v_f32m2(yp, acc, vl);
                 c += vl;

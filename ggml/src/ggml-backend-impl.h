@@ -125,6 +125,10 @@ extern "C" {
         // can be called multiple times for the same tensor: the longest lifetime applies
         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
         void * user_data;
+        // True for a tensor whose storage is read by another scheduler split.
+        // This includes reads through views and directly shared buffers.
+        bool (*is_split_export)(const void * exports, const struct ggml_tensor * tensor);
+        const void * exports;
     };
 
     struct ggml_backend_i {
