@@ -5150,11 +5150,10 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
 // offset(slice,r,c) = slice*512 + ((r/8)*4+c/8)*64 + (r%8)*8+c%8.
 // The caller reserves M16/N32 padding; only valid rows/columns reach final C.
 // Reduce starts at +0 and adds slices in ascending order, matching the old kernel.
-void gemm_kernel_f16f16f16_m16_vfwmadot(fp16_8_8_16_32,
-                                        size_t           k,
+void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           k,
                                         const _Float16 * b,
                                         _Float16 *       a,
-                                        _Float16 *       output,
+                                        out_type   output,
                                         size_t           m,
                                         size_t           n,
                                         size_t           ldc,
@@ -5163,7 +5162,7 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(fp16_8_8_16_32,
     GGML_ASSERT(k > 0 && k % 8 == 0 && !accumulate);
     (void) ldc;
     const size_t kc = k / 8;
-    auto *       c  = reinterpret_cast<int8_t *>(output);
+    auto *       c  = reinterpret_cast<int8_t *>(output.data());
     __asm__ volatile(
         MMT4D_FP16_M16N32K8_INIT
         MMT4D_FP16_M16N32K8_COMPUTE_LOOP
@@ -5199,37 +5198,27 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(fp16_8_8_16_32,
           "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
 
-void gemm_kernel_f16f16f16_m16_vfwmadot(fp16_row_major_16_32,
-                                        size_t           gemm_k,
+void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         const _Float16 * b_f16_k8,
                                         _Float16 *       a_f16_k8,
-                                        _Float16 *       c_ptr,
+                                        mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<16, 32>> c_ptr,
                                         size_t           count_m,
                                         size_t           count_n,
                                         size_t           ldc,
                                         bool             accumulate) {
-    gemm_kernel_f16f16f16_m16_vfwmadot(gemm_k, b_f16_k8, a_f16_k8, c_ptr, count_m, count_n, ldc, accumulate);
+    gemm_kernel_f16f16f16_m16_vfwmadot(gemm_k, b_f16_k8, a_f16_k8, c_ptr.data(), count_m, count_n, ldc, accumulate);
 }
 
-void reducesum_f16f32_m16n32(fp16_8_8_16_32,
-                             void *  input,
-                             int64_t lhs_offset,
-                             int64_t lhs_stride0,
-                             int64_t lhs_stride1,
-                             void *  output,
-                             int64_t out_offset,
-                             int64_t out_stride,
-                             int64_t src_mc,
-                             int64_t src_nc,
-                             int64_t slice_count,
-                             int64_t dst_m,
-                             int64_t dst_n) {
-    GGML_ASSERT(src_mc == 1 && src_nc == 1 && slice_count > 0);
+void reducesum_f16f32_m16n32(in_type input,
+                             float *              output,
+                             int64_t              out_stride,
+                             int64_t              slice_count,
+                             int64_t              dst_m,
+                             int64_t              dst_n) {
+    GGML_ASSERT(slice_count > 0);
     GGML_ASSERT(dst_m > 0 && dst_m <= 16 && dst_n > 0 && dst_n <= 32);
-    (void) lhs_stride0;
-    (void) lhs_stride1;
-    auto *       in  = static_cast<const int8_t *>(input) + lhs_offset;
-    auto *       out = static_cast<int8_t *>(output) + out_offset;
+    auto *       in  = reinterpret_cast<const int8_t *>(input.data());
+    auto *       out = reinterpret_cast<int8_t *>(output);
     size_t       nth = static_cast<size_t>(slice_count);
     size_t       m   = static_cast<size_t>(dst_m);
     const size_t n   = static_cast<size_t>(dst_n);

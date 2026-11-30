@@ -230,42 +230,24 @@ static gemm_path_i8 resolve_gemm_i8() {
 struct gemm_path_f16 {
     mlir::speir::spekernel::spe_pack_cast_function_def castpack_a;     // f32 -> f16 [K/8][16][8]
     mlir::speir::spekernel::spe_pack_cast_function_def dequantpack_b;  // Q41Block -> f16 [K/8][32][8]
-    mlir::speir::spekernel::spe_reducesum_mxn_function_def reducesum;  // f16 partials -> f32 (split-K)
+    decltype(&spacemit_kernels::ime2::reducesum_f16f32_m16n32) reducesum;  // f16 partials -> f32 (split-K)
 
     // Decode uses INT32 GEMV directly over Q41Block.
     spacemit_kernels::quantize_a_row_def quantize_a_gemv;
     using dot_gemv_def   = decltype(&spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41);
-    using dot_f16acc_def = void (*)(spacemit_kernels::fp16_8_8_16_32,
-                                    size_t,
-                                    const _Float16 *,
-                                    _Float16 *,
-                                    _Float16 *,
-                                    size_t,
-                                    size_t,
-                                    size_t,
-                                    bool);
     using dot_f32acc_def = decltype(&spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot);
     dot_gemv_def   dot_gemv;
-    dot_f16acc_def dot_f16acc;  // F16 partial output.
+    // F16 partial output in [2][4][8][8] order.
+    void (*dot_f16acc)(size_t,
+                       const _Float16 *,
+                       _Float16 *,
+                       spacemit_kernels::ime2::out_type,
+                       size_t,
+                       size_t,
+                       size_t,
+                       bool);
     dot_f32acc_def dot_f32acc;  // F32 output, optionally accumulated.
 };
-
-static void reducesum_f16f32_m16n32_fp16_8_8_16_32(void *  in,
-                                                   int64_t lhs_offset,
-                                                   int64_t lhs_stride0,
-                                                   int64_t lhs_stride1,
-                                                   void *  out,
-                                                   int64_t out_offset,
-                                                   int64_t out_stride,
-                                                   int64_t src_mc,
-                                                   int64_t src_nc,
-                                                   int64_t nth,
-                                                   int64_t dst_mc,
-                                                   int64_t dst_nc) {
-    spacemit_kernels::ime2::reducesum_f16f32_m16n32(spacemit_kernels::fp16_8_8_16_32{}, in, lhs_offset, lhs_stride0,
-                                                    lhs_stride1, out, out_offset, out_stride, src_mc, src_nc, nth,
-                                                    dst_mc, dst_nc);
-}
 
 using q41_zero_point_mode = mlir::speir::spekernel::ime2::q41_zero_point_mode;
 
@@ -285,11 +267,10 @@ static gemm_path_f16 resolve_gemm_f16() {
         march.value, typeid(float), typeid(_spe_fp16_), 1, 1, 16, 8);
     o.dequantpack_b = mlir::speir::spekernel::ime2::get_spe_pack_cast_function(
         march.value, typeid(BLOC_TYPE), typeid(_spe_fp16_), NB, KB, NB, 8, Mode);
-    o.reducesum       = &reducesum_f16f32_m16n32_fp16_8_8_16_32;
+    o.reducesum       = &spacemit_kernels::ime2::reducesum_f16f32_m16n32;
     o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
     o.dot_gemv        = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
-    o.dot_f16acc =
-        static_cast<gemm_path_f16::dot_f16acc_def>(&spacemit_kernels::ime2::gemm_kernel_f16f16f16_m16_vfwmadot);
+    o.dot_f16acc       = &spacemit_kernels::ime2::gemm_kernel_f16f16f16_m16_vfwmadot;
     o.dot_f32acc      = &spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot;
     if (!o.castpack_a || !o.dequantpack_b || !o.reducesum) {
         GGML_ABORT("f16 link: spe dispatch getter returned null (pack=%d q41=%d reduce=%d)",
@@ -1830,8 +1811,8 @@ public:
     tensor_traits_f16() : ops_(resolve_gemm_f16<BLOC_TYPE, NB_COLS, INTER_SIZE, Mode>()) {}
 
 private:
-    static constexpr size_t F16_M_TILE = 16;
-    static constexpr size_t F16_N_TILE = 32;
+    static constexpr size_t F16_M_TILE = spacemit_kernels::ime2::layout::tile_r;
+    static constexpr size_t F16_N_TILE = spacemit_kernels::ime2::layout::tile_c;
 
     static constexpr size_t KB = (size_t) INTER_SIZE;   // K elements per block
     static constexpr size_t NB = (size_t) NB_COLS;      // rows per block
@@ -2161,6 +2142,7 @@ private:
                 const size_t slice_k0 = group * ks;
                 auto * partials_h = reinterpret_cast<_Float16 *>(
                     (reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
+                const spacemit_kernels::ime2::out_type partial_tiles(partials_h);
                 uint64_t * bases = reinterpret_cast<uint64_t *>(partials_h + g * slice_stride);
                 auto * a_blk = reinterpret_cast<_Float16 *>(tcm_buffer);
                 auto * b_blk = a_blk + m_fit * ks;             // slot 0; slot 1 at +b_slot
@@ -2231,9 +2213,9 @@ private:
                             const size_t nc = std::min(n_tile, N - nt * n_tile);
                             for (size_t mt = 0; mt < m_tiles; ++mt) {
                                 const size_t tm0 = row0 + mt * m_tile;
-                                _Float16 * c_blk = partials_h + ((tm0 / m_tile) * nt_count + nt) * m_tile * g * n_tile +
-                                                   group * m_tile * n_tile;
-                                ops.dot_f16acc(spacemit_kernels::fp16_8_8_16_32{}, ks, b_blk + (j % slots) * b_slot,
+                                const spacemit_kernels::ime2::out_type c_blk(
+                                    partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt) * g + group));
+                                ops.dot_f16acc(ks, b_blk + (j % slots) * b_slot,
                                                a_blk + mt * m_tile * ks, c_blk, std::min(m_tile, rows_t - mt * m_tile),
                                                nc, g * n_tile, false);
                             }
@@ -2244,10 +2226,9 @@ private:
                             const size_t nc = std::min(n_tile, N - nt_s * n_tile);
                             for (size_t mt = 0; mt < m_tiles; ++mt) {
                                 const size_t tm0 = row0 + mt * m_tile;
-                                _Float16 *   c_blk = partials_h +
-                                                   ((tm0 / m_tile) * nt_count + nt_s) * m_tile * g * n_tile +
-                                                   group * m_tile * n_tile;
-                                ops.dot_f16acc(spacemit_kernels::fp16_8_8_16_32{}, ks, sib_b_blk + (j % slots) * b_slot,
+                                const spacemit_kernels::ime2::out_type c_blk(
+                                    partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt_s) * g + group));
+                                ops.dot_f16acc(ks, sib_b_blk + (j % slots) * b_slot,
                                                a_blk + mt * m_tile * ks, c_blk, std::min(m_tile, rows_t - mt * m_tile),
                                                nc, g * n_tile, false);
                             }
@@ -2276,15 +2257,13 @@ private:
                     for (size_t ti = t0; ti < t1; ++ti) {
                         const size_t     mt      = ti / nt_count;
                         const size_t     nt      = ti % nt_count;
-                        const _Float16 * tile    = partials_h + ti * m_tile * g * n_tile;
+                        const spacemit_kernels::ime2::in_type tile(partial_tiles.tile_ptr(ti * g));
                         const size_t     count_m = std::min(m_tile, M - mt * m_tile);
                         const size_t     count_n = std::min(n_tile, N - nt * n_tile);
                         auto *           out_tile =
                             reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) + nt * n_tile;
-                        reduce_func((void *) tile, 0, 0, 0,
-                                    (void *) out_tile, 0,
-                                    static_cast<int64_t>(out_row_stride),
-                                    1, 1, static_cast<int64_t>(g),
+                        reduce_func(tile, out_tile, static_cast<int64_t>(out_row_stride),
+                                    static_cast<int64_t>(g),
                                     static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
                     }
                 }
@@ -2362,6 +2341,7 @@ private:
         // Align partials to 64B so each F16 row store stays within one DDR bank.
         auto * partials =
             reinterpret_cast<_Float16 *>((reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
+        const spacemit_kernels::ime2::out_type partial_tiles(partials);
         auto * a_blk    = reinterpret_cast<_Float16 *>(tcm_buffer);
         auto * b_blk    = a_blk + m_block * ks;
         const size_t slice_k0 = static_cast<size_t>(ith) * ks;
@@ -2399,9 +2379,10 @@ private:
                         const size_t mt  = (i + skew) % m_tiles;
                         const size_t tm0 = m0 + mt * m_tile;
                         // Partials use [M/16][nc][s_count][2][4][8][8].
-                        _Float16 *   c_blk = partials + ((tm0 / m_tile) * nc_count + nt) * m_tile * s_count * n_tile +
-                                           static_cast<size_t>(ith) * m_tile * n_tile;
-                        ops.dot_f16acc(spacemit_kernels::fp16_8_8_16_32{}, ks, b_blk, a_blk + mt * m_tile * ks, c_blk,
+                        const spacemit_kernels::ime2::out_type c_blk(
+                            partial_tiles.tile_ptr(((tm0 / m_tile) * nc_count + nt) * s_count +
+                                                   static_cast<size_t>(ith)));
+                        ops.dot_f16acc(ks, b_blk, a_blk + mt * m_tile * ks, c_blk,
                                        std::min(m_tile, M - tm0), nc, s_count * n_tile, false);
                     }
                 }
@@ -2421,15 +2402,13 @@ private:
                 for (size_t t = t0; t < t1; ++t) {
                     const size_t      mt      = t / nt_count;
                     const size_t      nt      = t % nt_count;
-                    const _Float16 *  tile    = partials + t * m_tile * s_count * n_tile;
+                    const spacemit_kernels::ime2::in_type tile(partial_tiles.tile_ptr(t * s_count));
                     const size_t      count_m = std::min(m_tile, M - mt * m_tile);
                     const size_t      count_n = std::min(n_tile, N - nt * n_tile);
                     auto *            out_tile = reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) +
                                                 nt * n_tile;
-                    reduce_func((void *) tile, 0, 0, 0,
-                                (void *) out_tile, 0,
-                                static_cast<int64_t>(out_row_stride),
-                                1, 1, static_cast<int64_t>(s_count),
+                    reduce_func(tile, out_tile, static_cast<int64_t>(out_row_stride),
+                                static_cast<int64_t>(s_count),
                                 static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
                 }
             }
