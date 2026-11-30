@@ -1836,10 +1836,7 @@ private:
     // split-K F16 partials. Quantizing activations changes the M2-4 arithmetic,
     // so restrict this path to the validated fixed-zero Q4_0 mode.
     static bool small_m_fused_supported(const size_t M, const size_t K) {
-        if constexpr (Mode != q41_zero_point_mode::fixed_8) {
-            return false;
-        }
-        return M >= 2 && M <= 4 && K % KB == 0;
+        return std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>> && M >= 2 && M <= 4 && K % KB == 0;
     }
 
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
@@ -1936,8 +1933,8 @@ private:
             const size_t kb0 = k_blks * static_cast<size_t>(ith) / nth;
             const size_t kb1 = k_blks * static_cast<size_t>(ith + 1) / nth;
             if (kb1 > kb0) {
-                spacemit_kernels::ime2::pack_q8_rows_m4_q41(quant_a + kb0 * a_blk_stride, quant_row_stride, M,
-                                   kb1 - kb0, quant_a_m4 + kb0 * 4 * a_blk_stride);
+                spacemit_kernels::ime2::pack_q8_rows_m4(quant_a + kb0 * a_blk_stride, quant_row_stride, M,
+                                                       kb1 - kb0, quant_a_m4 + kb0 * 4 * a_blk_stride);
             }
             ctx.sync();
 
@@ -1948,11 +1945,9 @@ private:
                 const size_t nb_real = std::min(N - static_cast<size_t>(ni), tile_cols);
                 const uint8_t * b_row = b_src + ni * b_row_stride;
                 GGML_ASSERT(out_row_stride % sizeof(float) == 0);
-                const auto gemm_m4 = std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>
-                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40
-                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q41;
-                gemm_m4(quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
-                        M, nb_real, k_blks, out_row_stride / sizeof(float));
+                spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40(
+                    quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
+                    M, nb_real, k_blks, out_row_stride / sizeof(float));
             }
             return true;
         }
