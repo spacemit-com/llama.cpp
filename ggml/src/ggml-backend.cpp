@@ -21,6 +21,7 @@
 #include <string.h>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __APPLE__
@@ -1712,6 +1713,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     // pass 5: split graph, find tensors that need to be copied
+    std::unordered_map<const ggml_tensor *, int> producer_splits;
+    std::unordered_set<const ggml_tensor *> split_exports;
     {
         int i_split = 0;
         struct ggml_backend_sched_split * split = &sched->splits[0];
@@ -1780,6 +1783,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 cur_backend_id = node_backend_id;
             }
             split_has_nodes = true;
+            if (node->view_src == nullptr && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                producer_splits.emplace(node, i_split);
+            }
 
             // find inputs that are not on the same backend
             for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1789,6 +1795,18 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
 
                 size_t src_id = hash_id(src);
+                // Keep the original storage identity before a copied input
+                // replaces this edge. Compatible buffers also cross splits.
+                if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                    const ggml_tensor * root = src;
+                    while (root->view_src) {
+                        root = root->view_src;
+                    }
+                    const auto producer = producer_splits.find(root);
+                    if (producer != producer_splits.end() && producer->second != i_split) {
+                        split_exports.insert(root);
+                    }
+                }
                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
@@ -1894,6 +1912,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
         },
         /* .user_data     = */ &alloc_deps,
+        /* .is_split_export = */ [](const void * exports, const ggml_tensor * tensor) {
+            const auto & roots = *static_cast<const std::unordered_set<const ggml_tensor *> *>(exports);
+            return roots.count(tensor) != 0;
+        },
+        /* .exports = */ &split_exports,
     };
 
     for (int i = 0; i < sched->n_splits; i++) {

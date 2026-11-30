@@ -887,7 +887,7 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
         if (c->op == GGML_OP_GATED_DELTA_NET) {
             ggml_tensor * copy = gdn_state_store_match(graph, i);
             ggml_tensor * gather = copy ? gdn_state_gather_match(graph, i, copy, false) : nullptr;
-            if (gather) {
+            if (gather && params->is_split_export && !params->is_split_export(params->exports, gather)) {
                 params->add_alloc_dep(params->user_data, gather->src[0], c);
                 params->add_alloc_dep(params->user_data, gather->src[1], c);
                 ggml_set_op_params_i32(gather, GDN_STATE_PARAM_INPUT_KEPT, 1);
