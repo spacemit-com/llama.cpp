@@ -1277,6 +1277,12 @@ private:
     }
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
+    return global_spine_env_info.use_ime2 && dk % 8 == 0 && dv % 32 == 0;
+}
+#endif
+
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
@@ -1303,6 +1309,11 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     // Tiled flash attention scratch (tile sizes defined in common.h)
                     // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
                     size_t prefill = spacemit_kernels::rvv::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+#if defined(RISCV64_SPACEMIT_IME2)
+                    if (flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                        prefill = spacemit_kernels::ime2::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+                    }
+#endif
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                     // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
@@ -1737,26 +1748,20 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             return true;
         }
 
-        int64_t nchunk = nth;
+        const int64_t dr = (nr + nth - 1) / nth;
+        const int64_t ir0 = dr * ith;
+        const int64_t ir1 = std::min(ir0 + dr, nr);
 
-        // The number of elements in each chunk
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
-
-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
-        int current_chunk = ith;
-
-        while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
-
-            if (use_tiled) {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled(ctx, dst, ir0, ir1);
-            } else {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
-                    ctx, dst, ir0, ir1);
+        if (use_tiled) {
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
+                return true;
             }
-
-            current_chunk += nth;
+#endif
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_rvv(ctx, dst, ir0, ir1);
+        } else {
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst, ir0, ir1);
         }
 
         return true;
