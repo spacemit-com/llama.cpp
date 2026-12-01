@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <functional>
 
+#include <packed_ptr.hpp>
+
 namespace spacemit_kernels {
 
 #define BLOCK_QNK_LEN 256
@@ -88,6 +90,18 @@ void quantize_a_i8_r4(size_t blk_len, const float * a_ptr, size_t count_k, uint8
 }  // namespace ime1
 
 namespace ime2 {
+namespace f16_gemm {
+using layout = mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>,
+                                       mlir::speir::R<8>, mlir::speir::C<8>>;
+using in_type = mlir::speir::ConstAlignedPackedPtr<
+    _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64, mlir::speir::RowMajor>;
+// Q41 dequantization produces row-major [32][8] tiles.
+using weight_type = mlir::speir::ConstAlignedPackedPtr<
+    _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64, mlir::speir::RowMajor>;
+using out_type = mlir::speir::AlignedPackedPtr<_Float16, layout, 64, mlir::speir::RowMajor>;
+using const_out_type = mlir::speir::ConstAlignedPackedPtr<_Float16, layout, 64, mlir::speir::RowMajor>;
+}  // namespace f16_gemm
+
 size_t gemm_i8i2k_k256(a_pack          ap,
                        size_t          blk_len,
                        const uint8_t * quant_a_ptr,
@@ -195,6 +209,32 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         size_t           count_n,
                                         size_t           ldc,
                                         bool             accumulate);
+
+// Typed output view for conventional FP16 row-major M16xN32.
+void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
+                                        const _Float16 * b_f16_k8,
+                                        _Float16 *       a_f16_k8,
+                                        mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<16, 32>> c_ptr,
+                                        size_t           count_m,
+                                        size_t           count_n,
+                                        size_t           ldc,
+                                        bool             accumulate);
+
+// One padded M16xN32 output tile; m/n are valid extents and kc counts K8 tiles.
+void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type     in,
+                                        f16_gemm::weight_type weight,
+                                        f16_gemm::out_type    out,
+                                        size_t                m,
+                                        size_t                n,
+                                        size_t                kc);
+
+// Reduce read-only split-K tile views into FP32 row-major output.
+void reducesum_f16f32_m16n32(f16_gemm::const_out_type in,
+                             float *              out,
+                             int64_t              out_stride,
+                             int64_t              nth,
+                             int64_t              dst_mc,
+                             int64_t              dst_nc);
 
 // Same packed A/B layouts; accumulate seeds the F32 result from C.
 void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
