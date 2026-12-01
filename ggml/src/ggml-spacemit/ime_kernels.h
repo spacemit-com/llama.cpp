@@ -102,6 +102,46 @@ using out_type = mlir::speir::AlignedPackedPtr<_Float16, layout, 64, mlir::speir
 using const_out_type = mlir::speir::ConstAlignedPackedPtr<_Float16, layout, 64, mlir::speir::RowMajor>;
 }  // namespace f16_gemm
 
+// Concrete implementations use the minimum required alignment. PackedPtr conversions
+// also accept stronger alignment and physically equivalent layouts.
+namespace detail {
+void gemm_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+    mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
+    size_t m, size_t n, size_t kc, size_t out_stride, bool accumulate);
+
+void gemm_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+    mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
+    size_t m, size_t n, size_t kc, size_t out_stride, bool accumulate);
+
+void reduce_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> in,
+    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> out,
+    int64_t out_stride, int64_t slice_count, int64_t m, int64_t n);
+}  // namespace detail
+
+// Types select the implementation; unsupported layouts fail during substitution.
+// m/n are valid extents, kc counts packed K tiles, and out_stride is in bytes.
+// Packed output tiles are contiguous; only row-major output uses out_stride.
+template <typename in_type, typename weight_type, typename out_type>
+auto gemm_kernel(in_type in, weight_type weight, out_type out,
+                 size_t m, size_t n, size_t kc, size_t out_stride, bool accumulate = false)
+    -> decltype(detail::gemm_kernel(in, weight, out, m, n, kc, out_stride, accumulate)) {
+    detail::gemm_kernel(in, weight, out, m, n, kc, out_stride, accumulate);
+}
+
+template <typename in_type, typename out_type>
+auto reduce_kernel(in_type in, out_type out,
+                   int64_t out_stride, int64_t slice_count, int64_t m, int64_t n)
+    -> decltype(detail::reduce_kernel(in, out, out_stride, slice_count, m, n)) {
+    detail::reduce_kernel(in, out, out_stride, slice_count, m, n);
+}
+
 size_t gemm_i8i2k_k256(a_pack          ap,
                        size_t          blk_len,
                        const uint8_t * quant_a_ptr,
@@ -235,6 +275,29 @@ void reducesum_f16f32_m16n32(f16_gemm::const_out_type in,
                              int64_t              nth,
                              int64_t              dst_mc,
                              int64_t              dst_nc);
+
+// Original v1 split-K ABIs; retained as adapters during the typed-kernel migration.
+void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
+                                              const _Float16 * b,
+                                              _Float16 *       a,
+                                              _Float16 *       c,
+                                              size_t           m,
+                                              size_t           n,
+                                              size_t           ldc,
+                                              bool             accumulate);
+
+void reducesum_f16f32_m16n32_tile8(void *  in,
+                                   int64_t lhs_offset,
+                                   int64_t lhs_stride0,
+                                   int64_t lhs_stride1,
+                                   void *  out,
+                                   int64_t out_offset,
+                                   int64_t out_stride,
+                                   int64_t src_mc,
+                                   int64_t src_nc,
+                                   int64_t nth,
+                                   int64_t dst_mc,
+                                   int64_t dst_nc);
 
 // Same packed A/B layouts; accumulate seeds the F32 result from C.
 void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,

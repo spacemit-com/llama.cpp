@@ -5145,22 +5145,35 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
     }
 }
 
+void detail::gemm_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+    mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
+    size_t m, size_t n, size_t kc, size_t out_stride, bool accumulate) {
+    GGML_ASSERT(m > 0 && m <= decltype(in)::tile_r);
+    GGML_ASSERT(n > 0 && n <= decltype(weight)::tile_r);
+    GGML_ASSERT(!accumulate);
+    mlir::speir::spekernel::ime2::_spe_hpgemm_impl_m16n32k8_none(
+        m, n, kc, in.data(), weight.data(), reinterpret_cast<int8_t *>(out.data()), out_stride);
+}
+
 // Private split-K layout: [slice][2][4][8][8]. Final C stays row-major.
 // A/B packing, FP32 dot accumulation and FP16 narrowing are unchanged.
 // offset(slice,r,c) = slice*512 + ((r/8)*4+c/8)*64 + (r%8)*8+c%8.
 // The caller reserves M16/N32 padding; only valid rows/columns reach final C.
 // Reduce starts at +0 and adds slices in ascending order, matching the old kernel.
-void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type     in,
-                                        f16_gemm::weight_type weight,
-                                        f16_gemm::out_type    out,
-                                        size_t                m,
-                                        size_t                n,
-                                        size_t                kc) {
-    static_assert(f16_gemm::in_type::tile_c == f16_gemm::weight_type::tile_c, "K tile mismatch");
-    static_assert(f16_gemm::in_type::tile_r == f16_gemm::out_type::tile_r, "M tile mismatch");
-    static_assert(f16_gemm::weight_type::tile_r == f16_gemm::out_type::tile_c, "N tile mismatch");
-    GGML_ASSERT(m > 0 && m <= f16_gemm::out_type::tile_r && n > 0 && n <= f16_gemm::out_type::tile_c);
-    GGML_ASSERT(kc > 0);
+void detail::gemm_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+    mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
+    size_t m, size_t n, size_t kc, size_t out_stride, bool accumulate) {
+    static_assert(decltype(in)::tile_c == decltype(weight)::tile_c, "K tile mismatch");
+    static_assert(decltype(in)::tile_r == decltype(out)::tile_r, "M tile mismatch");
+    static_assert(decltype(weight)::tile_r == decltype(out)::tile_c, "N tile mismatch");
+    GGML_ASSERT(m > 0 && m <= decltype(out)::tile_r && n > 0 && n <= decltype(out)::tile_c);
+    GGML_ASSERT(kc > 0 && !accumulate);
+    (void) out_stride;  // The packed output tile is contiguous.
     const auto * a = in.data();
     const auto * b = weight.data();
     auto *       c = reinterpret_cast<int8_t *>(out.data());
@@ -5199,6 +5212,15 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type     in,
           "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
 
+void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type     in,
+                                        f16_gemm::weight_type weight,
+                                        f16_gemm::out_type    out,
+                                        size_t                m,
+                                        size_t                n,
+                                        size_t                kc) {
+    gemm_kernel(in, weight, out, m, n, kc, f16_gemm::out_type::tile_c * sizeof(_Float16), false);
+}
+
 void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         const _Float16 * b_f16_k8,
                                         _Float16 *       a_f16_k8,
@@ -5210,16 +5232,15 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
     gemm_kernel_f16f16f16_m16_vfwmadot(gemm_k, b_f16_k8, a_f16_k8, c_ptr.data(), count_m, count_n, ldc, accumulate);
 }
 
-void reducesum_f16f32_m16n32(f16_gemm::const_out_type input,
-                             float *              output,
-                             int64_t              out_stride,
-                             int64_t              slice_count,
-                             int64_t              dst_m,
-                             int64_t              dst_n) {
+void detail::reduce_kernel(
+    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> input,
+    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> output,
+    int64_t out_stride, int64_t slice_count, int64_t dst_m, int64_t dst_n) {
     GGML_ASSERT(slice_count > 0);
     GGML_ASSERT(dst_m > 0 && dst_m <= 16 && dst_n > 0 && dst_n <= 32);
     auto *       in  = reinterpret_cast<const int8_t *>(input.data());
-    auto *       out = reinterpret_cast<int8_t *>(output);
+    auto *       out = reinterpret_cast<int8_t *>(output.data());
     size_t       nth = static_cast<size_t>(slice_count);
     size_t       m   = static_cast<size_t>(dst_m);
     const size_t n   = static_cast<size_t>(dst_n);
@@ -5337,6 +5358,56 @@ void reducesum_f16f32_m16n32(f16_gemm::const_out_type input,
         : "memory", "cc", "t0", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
           "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28",
           "v29", "v30", "v31");
+}
+
+void reducesum_f16f32_m16n32(f16_gemm::const_out_type input,
+                             float *              output,
+                             int64_t              out_stride,
+                             int64_t              slice_count,
+                             int64_t              dst_m,
+                             int64_t              dst_n) {
+    using out_type = mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>;
+    reduce_kernel(input, out_type(output), out_stride, slice_count, dst_m, dst_n);
+}
+
+void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
+                                              const _Float16 * b,
+                                              _Float16 *       a,
+                                              _Float16 *       c,
+                                              size_t           m,
+                                              size_t           n,
+                                              size_t           ldc,
+                                              bool             accumulate) {
+    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>>;
+    using weight_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>>;
+    using out_type = mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>>;
+    GGML_ASSERT(gemm_k > 0 && gemm_k % in_type::tile_c == 0);
+    gemm_kernel(in_type(a), weight_type(b), out_type(c), m, n, gemm_k / in_type::tile_c,
+                ldc * sizeof(_Float16), accumulate);
+}
+
+void reducesum_f16f32_m16n32_tile8(void *  input,
+                                   int64_t lhs_offset,
+                                   int64_t lhs_stride0,
+                                   int64_t lhs_stride1,
+                                   void *  output,
+                                   int64_t out_offset,
+                                   int64_t out_stride,
+                                   int64_t src_mc,
+                                   int64_t src_nc,
+                                   int64_t slice_count,
+                                   int64_t dst_m,
+                                   int64_t dst_n) {
+    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<
+        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>>;
+    using out_type = mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>;
+    GGML_ASSERT(src_mc == 1 && src_nc == 1);
+    (void) lhs_stride0;
+    (void) lhs_stride1;
+    const auto * in = reinterpret_cast<const _Float16 *>(static_cast<const int8_t *>(input) + lhs_offset);
+    auto * out = reinterpret_cast<float *>(static_cast<int8_t *>(output) + out_offset);
+    reduce_kernel(in_type(in), out_type(out), out_stride, slice_count, dst_m, dst_n);
 }
 
 }  // namespace ime2

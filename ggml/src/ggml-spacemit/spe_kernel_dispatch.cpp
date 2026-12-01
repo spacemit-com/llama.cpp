@@ -351,10 +351,11 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
     GGML_ASSERT(gemm_k % 8 == 0);
     GGML_ASSERT(!accumulate);
 
-    // Align c_ptr to 64 bytes so each FP16 row store stays within one DDR bank.
-    mlir::speir::spekernel::ime2::_spe_hpgemm_impl_m16n32k8_none(
-        count_m, count_n, gemm_k / 8, a_f16_k8, b_f16_k8, reinterpret_cast<int8_t *>(c_ptr),
-        ldc * sizeof(_Float16));
+    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>>;
+    using weight_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>>;
+    using out_type = mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>>;
+    gemm_kernel(in_type(a_f16_k8), weight_type(b_f16_k8), out_type(c_ptr),
+                count_m, count_n, gemm_k / in_type::tile_c, ldc * sizeof(_Float16), accumulate);
 }
 
 }  // namespace spacemit_kernels::ime2
