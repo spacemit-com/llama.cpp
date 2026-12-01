@@ -92,17 +92,6 @@ void quantize_a_i8_r4(size_t blk_len, const float * a_ptr, size_t count_k, uint8
 }  // namespace ime1
 
 namespace ime2 {
-namespace f16_gemm {
-using layout = mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>,
-                                       mlir::speir::R<8>, mlir::speir::C<8>>;
-using in_type = mlir::speir::ConstAlignedPackedPtr<
-    _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64, mlir::speir::RowMajor>;
-// Q41 dequantization produces row-major [32][8] tiles.
-using weight_type = mlir::speir::ConstAlignedPackedPtr<
-    _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64, mlir::speir::RowMajor>;
-using out_type = mlir::speir::AlignedPackedPtr<_Float16, layout, 64, mlir::speir::RowMajor>;
-using const_out_type = mlir::speir::ConstAlignedPackedPtr<_Float16, layout, 64, mlir::speir::RowMajor>;
-}  // namespace f16_gemm
 
 // Concrete implementations accept the minimum alignment and equivalent layouts.
 namespace detail {
@@ -111,35 +100,51 @@ void gemm_kernel(
     const std::array<int64_t, 2> & in_stride,
     mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
     const std::array<int64_t, 2> & weight_stride,
-    mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
-        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k);
+    mlir::speir::PackedPtr<
+        _Float16,
+        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
+    const std::array<int64_t, 2> & out_stride,
+    int64_t m,
+    int64_t n,
+    int64_t k);
 
-void gemm_kernel(
-    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
-    const std::array<int64_t, 2> & in_stride,
-    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
-    const std::array<int64_t, 2> & weight_stride,
-    mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k);
+void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+                 const std::array<int64_t, 2> & in_stride,
+                 mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+                 const std::array<int64_t, 2> & weight_stride,
+                 mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
+                 const std::array<int64_t, 2> & out_stride,
+                 int64_t m,
+                 int64_t n,
+                 int64_t k);
 
 void reduce_kernel(
-    mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<
-        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> in,
+    mlir::speir::ConstPackedPtr<
+        _Float16,
+        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> in,
     const std::array<int64_t, 2> & in_stride,
     mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t slice_count, int64_t m, int64_t n);
+    const std::array<int64_t, 2> & out_stride,
+    int64_t slice_count,
+    int64_t m,
+    int64_t n);
 }  // namespace detail
 
 // Byte strides follow the v2 MMT4D contract: inputs [M/N panel, K tile];
 // dense output [M panel, row]; packed output [M panel, N tile]. K is in elements.
-// K-tail inputs must be zero-padded to full tiles; inner K tiles are contiguous.
-// Packed output always writes full tiles. These F16 kernels overwrite C.
+// Input panels reserve full M/N/K tiles; K tails must be zero-padded, and inner K tiles are contiguous.
+// Both layouts compute full tiles; dense tails are cropped on writeback, packed output keeps full tiles.
+// These F16 kernels overwrite C.
 template <typename in_type, typename weight_type, typename out_type>
-auto gemm_kernel(in_type in, const std::array<int64_t, 2> & in_stride,
-                 weight_type weight, const std::array<int64_t, 2> & weight_stride,
-                 out_type out, const std::array<int64_t, 2> & out_stride,
-                 int64_t m, int64_t n, int64_t k)
+auto gemm_kernel(in_type in,
+                 const std::array<int64_t, 2> & in_stride,
+                 weight_type weight,
+                 const std::array<int64_t, 2> & weight_stride,
+                 out_type out,
+                 const std::array<int64_t, 2> & out_stride,
+                 int64_t m,
+                 int64_t n,
+                 int64_t k)
     -> decltype(detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k)) {
     detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
 }
@@ -147,10 +152,13 @@ auto gemm_kernel(in_type in, const std::array<int64_t, 2> & in_stride,
 // Each [M panel, N tile] input cell holds slice_count contiguous packed tiles.
 // in_stride locates cells in bytes; dense out_stride is [M panel, row] in bytes.
 template <typename in_type, typename out_type>
-auto reduce_kernel(in_type in, const std::array<int64_t, 2> & in_stride,
-                   out_type out, const std::array<int64_t, 2> & out_stride,
-                   int64_t slice_count, int64_t m, int64_t n)
-    -> decltype(detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n)) {
+auto reduce_kernel(in_type in,
+                   const std::array<int64_t, 2> & in_stride,
+                   out_type out,
+                   const std::array<int64_t, 2> & out_stride,
+                   int64_t slice_count,
+                   int64_t m,
+                   int64_t n) -> decltype(detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n)) {
     detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n);
 }
 
