@@ -5266,17 +5266,6 @@ void detail::gemm_kernel(
     gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
 }
 
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<16, 32>> c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate) {
-    gemm_kernel_f16f16f16_m16_vfwmadot(gemm_k, b_f16_k8, a_f16_k8, c_ptr.data(), count_m, count_n, ldc, accumulate);
-}
-
 namespace {
 void reduce_tile(
     mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<

@@ -252,26 +252,6 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
                            size_t          count_n,
                            size_t          k_blks);
 
-// A/B layouts: [K/8][M16|N32][K8]; gemm_k is the K extent.
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        _Float16 *       c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate);
-
-// Typed output view for conventional FP16 row-major M16xN32.
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<16, 32>> c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate);
-
 void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
                                               const _Float16 * b,
                                               _Float16 *       a,

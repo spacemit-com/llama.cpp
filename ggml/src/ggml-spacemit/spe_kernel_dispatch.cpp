@@ -335,32 +335,3 @@ spe_reducesum_mxn_function_def get_spe_reducesum_mxn_function(const uint64_t    
 }
 
 }  // namespace mlir::speir::spekernel::rvv
-
-namespace spacemit_kernels::ime2 {
-
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        _Float16 *       c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate) {
-    GGML_ASSERT(count_m > 0 && count_m <= 16);
-    GGML_ASSERT(count_n > 0 && count_n <= 32);
-    GGML_ASSERT(gemm_k > 0 && gemm_k % 8 == 0);
-    GGML_ASSERT(!accumulate && "F16 GEMM only supports overwrite; use reduce_kernel for split-K");
-
-    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>>;
-    using weight_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>>;
-    using out_type = mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>>;
-    const int64_t kc = gemm_k / in_type::tile_c;
-    constexpr int64_t in_tile_bytes = in_type::tile_elems * sizeof(_Float16);
-    constexpr int64_t weight_tile_bytes = weight_type::tile_elems * sizeof(_Float16);
-    const int64_t out_stride_bytes = ldc * sizeof(_Float16);
-    gemm_kernel(in_type(a_f16_k8), {kc * in_tile_bytes, in_tile_bytes},
-                weight_type(b_f16_k8), {kc * weight_tile_bytes, weight_tile_bytes},
-                out_type(c_ptr), {16 * out_stride_bytes, out_stride_bytes}, count_m, count_n, gemm_k);
-}
-
-}  // namespace spacemit_kernels::ime2
