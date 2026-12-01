@@ -272,23 +272,6 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         size_t           ldc,
                                         bool             accumulate);
 
-// One padded M16xN32 output tile; m/n are valid extents and kc counts K8 tiles.
-void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type    in,
-                                        f16_gemm::weight_type    weight,
-                                        f16_gemm::out_type    out,
-                                        size_t                m,
-                                        size_t                n,
-                                        size_t                kc);
-
-// Reduce read-only split-K tile views into FP32 row-major output.
-void reducesum_f16f32_m16n32(f16_gemm::const_out_type in,
-                             float *              out,
-                             int64_t              out_stride,
-                             int64_t              nth,
-                             int64_t              dst_mc,
-                             int64_t              dst_nc);
-
-// Original v1 split-K ABIs; retained as adapters during the typed-kernel migration.
 void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
                                               const _Float16 * b,
                                               _Float16 *       a,

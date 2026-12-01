@@ -5266,21 +5266,6 @@ void detail::gemm_kernel(
     gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
 }
 
-void gemm_kernel_f16f16f16_m16_vfwmadot(f16_gemm::in_type    in,
-                                        f16_gemm::weight_type    weight,
-                                        f16_gemm::out_type    out,
-                                        size_t                m,
-                                        size_t                n,
-                                        size_t                kc) {
-    constexpr int64_t in_tile_bytes = f16_gemm::in_type::tile_elems * sizeof(_Float16);
-    constexpr int64_t weight_tile_bytes = f16_gemm::weight_type::tile_elems * sizeof(_Float16);
-    constexpr int64_t out_tile_bytes = f16_gemm::out_type::tile_elems * sizeof(_Float16);
-    GGML_ASSERT(m > 0 && m <= f16_gemm::out_type::tile_r && n > 0 && n <= f16_gemm::out_type::tile_c);
-    gemm_kernel(in, {int64_t(kc) * in_tile_bytes, in_tile_bytes},
-                weight, {int64_t(kc) * weight_tile_bytes, weight_tile_bytes},
-                out, {out_tile_bytes, out_tile_bytes}, m, n, kc * f16_gemm::in_type::tile_c);
-}
-
 void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         const _Float16 * b_f16_k8,
                                         _Float16 *       a_f16_k8,
@@ -5445,19 +5430,6 @@ void detail::reduce_kernel(
                         std::min(m - mi, mb), std::min(n - ni, nb));
         }
     }
-}
-
-void reducesum_f16f32_m16n32(f16_gemm::const_out_type input,
-                             float *              output,
-                             int64_t              out_stride,
-                             int64_t              slice_count,
-                             int64_t              dst_m,
-                             int64_t              dst_n) {
-    using out_type = mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>;
-    const int64_t in_stride_bytes = slice_count * decltype(input)::tile_elems * sizeof(_Float16);
-    GGML_ASSERT(dst_m > 0 && dst_m <= int64_t(decltype(input)::tile_r) && dst_n > 0 && dst_n <= int64_t(decltype(input)::tile_c));
-    reduce_kernel(input, {in_stride_bytes, in_stride_bytes}, out_type(output),
-                  {int64_t(decltype(input)::tile_r) * out_stride, out_stride}, slice_count, dst_m, dst_n);
 }
 
 void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
