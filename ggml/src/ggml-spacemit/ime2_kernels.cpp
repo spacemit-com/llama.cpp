@@ -5421,56 +5421,5 @@ void detail::reduce_kernel(
     }
 }
 
-void gemm_kernel_f16f16f16_m16_vfwmadot_tile8(size_t           gemm_k,
-                                              const _Float16 * b,
-                                              _Float16 *       a,
-                                              _Float16 *       c,
-                                              size_t           m,
-                                              size_t           n,
-                                              size_t           ldc,
-                                              bool             accumulate) {
-    GGML_ASSERT(!accumulate && "F16 GEMM only supports overwrite; use reduce_kernel for split-K");
-    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>>;
-    using weight_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>>;
-    using out_type = mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
-        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>>;
-    GGML_ASSERT(gemm_k > 0 && gemm_k % in_type::tile_c == 0);
-    GGML_ASSERT(m > 0 && m <= out_type::tile_r && n > 0 && n <= out_type::tile_c);
-    const int64_t kc = gemm_k / in_type::tile_c;
-    constexpr int64_t in_tile_bytes = in_type::tile_elems * sizeof(_Float16);
-    constexpr int64_t weight_tile_bytes = weight_type::tile_elems * sizeof(_Float16);
-    constexpr int64_t out_tile_bytes = out_type::tile_elems * sizeof(_Float16);
-    (void) ldc;  // The v1 packed output is one contiguous tile.
-    gemm_kernel(in_type(a), {kc * in_tile_bytes, in_tile_bytes},
-                weight_type(b), {kc * weight_tile_bytes, weight_tile_bytes},
-                out_type(c), {out_tile_bytes, out_tile_bytes}, m, n, gemm_k);
-}
-
-void reducesum_f16f32_m16n32_tile8(void *  input,
-                                   int64_t lhs_offset,
-                                   int64_t lhs_stride0,
-                                   int64_t lhs_stride1,
-                                   void *  output,
-                                   int64_t out_offset,
-                                   int64_t out_stride,
-                                   int64_t src_mc,
-                                   int64_t src_nc,
-                                   int64_t slice_count,
-                                   int64_t dst_m,
-                                   int64_t dst_n) {
-    using in_type = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::TileLayout<
-        mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>>;
-    using out_type = mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>;
-    GGML_ASSERT(src_mc == 1 && src_nc == 1);
-    (void) lhs_stride0;
-    (void) lhs_stride1;
-    const auto * in = reinterpret_cast<const _Float16 *>(static_cast<const int8_t *>(input) + lhs_offset);
-    auto * out = reinterpret_cast<float *>(static_cast<int8_t *>(output) + out_offset);
-    GGML_ASSERT(dst_m > 0 && dst_m <= int64_t(in_type::tile_r) && dst_n > 0 && dst_n <= int64_t(in_type::tile_c));
-    const int64_t in_stride_bytes = slice_count * in_type::tile_elems * sizeof(_Float16);
-    reduce_kernel(in_type(in), {in_stride_bytes, in_stride_bytes}, out_type(out),
-                  {int64_t(in_type::tile_r) * out_stride, out_stride}, slice_count, dst_m, dst_n);
-}
-
 }  // namespace ime2
 }  // namespace spacemit_kernels
