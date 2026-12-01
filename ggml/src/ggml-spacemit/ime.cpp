@@ -238,14 +238,12 @@ struct gemm_path_f16 {
     using dot_f32acc_def = decltype(&spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot);
     dot_gemv_def   dot_gemv;
     // F16 partial output in [2][4][8][8] order.
-    void (*dot_f16acc)(size_t,
-                       const _Float16 *,
-                       _Float16 *,
+    void (*dot_f16acc)(spacemit_kernels::ime2::in_type,
+                       spacemit_kernels::ime2::weight_type,
                        spacemit_kernels::ime2::out_type,
                        size_t,
                        size_t,
-                       size_t,
-                       bool);
+                       size_t);
     dot_f32acc_def dot_f32acc;  // F32 output, optionally accumulated.
 };
 
@@ -2136,6 +2134,7 @@ private:
             if (!route_split_k && K % (KB * g) == 0 && m_fit >= m_tile &&
                 partial_workspace >= metadata_size &&
                 g <= (partial_workspace - metadata_size) / sizeof(_Float16) / slice_stride) {
+                GGML_ASSERT(spacemit_kernels::ime2::in_type::is_aligned(tcm_buffer));
                 const size_t group    = (size_t) ith / 2;
                 const size_t intra    = (size_t) ith % 2;
                 const size_t sib      = (size_t) ith ^ 1;
@@ -2215,9 +2214,11 @@ private:
                                 const size_t tm0 = row0 + mt * m_tile;
                                 const spacemit_kernels::ime2::out_type c_blk(
                                     partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt) * g + group));
-                                ops.dot_f16acc(ks, b_blk + (j % slots) * b_slot,
-                                               a_blk + mt * m_tile * ks, c_blk, std::min(m_tile, rows_t - mt * m_tile),
-                                               nc, g * n_tile, false);
+                                ops.dot_f16acc(
+                                    spacemit_kernels::ime2::in_type(a_blk + mt * m_tile * ks),
+                                    spacemit_kernels::ime2::weight_type(b_blk + (j % slots) * b_slot),
+                                    c_blk, std::min(m_tile, rows_t - mt * m_tile), nc,
+                                    ks / spacemit_kernels::ime2::in_type::tile_c);
                             }
                         }
                         while (*sib_ready < seq) ;
@@ -2228,9 +2229,11 @@ private:
                                 const size_t tm0 = row0 + mt * m_tile;
                                 const spacemit_kernels::ime2::out_type c_blk(
                                     partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt_s) * g + group));
-                                ops.dot_f16acc(ks, sib_b_blk + (j % slots) * b_slot,
-                                               a_blk + mt * m_tile * ks, c_blk, std::min(m_tile, rows_t - mt * m_tile),
-                                               nc, g * n_tile, false);
+                                ops.dot_f16acc(
+                                    spacemit_kernels::ime2::in_type(a_blk + mt * m_tile * ks),
+                                    spacemit_kernels::ime2::weight_type(sib_b_blk + (j % slots) * b_slot),
+                                    c_blk, std::min(m_tile, rows_t - mt * m_tile), nc,
+                                    ks / spacemit_kernels::ime2::in_type::tile_c);
                             }
                         }
                         __sync_synchronize();
@@ -2257,7 +2260,7 @@ private:
                     for (size_t ti = t0; ti < t1; ++ti) {
                         const size_t     mt      = ti / nt_count;
                         const size_t     nt      = ti % nt_count;
-                        const spacemit_kernels::ime2::in_type tile(partial_tiles.tile_ptr(ti * g));
+                        const spacemit_kernels::ime2::const_out_type tile(partial_tiles.tile_ptr(ti * g));
                         const size_t     count_m = std::min(m_tile, M - mt * m_tile);
                         const size_t     count_n = std::min(n_tile, N - nt * n_tile);
                         auto *           out_tile =
@@ -2332,6 +2335,7 @@ private:
             return true;
         }
 
+        GGML_ASSERT(spacemit_kernels::ime2::in_type::is_aligned(tcm_buffer));
         const size_t a_budget = tcm_size - n_tile * ks * sizeof(_Float16);
         const size_t m_fit    = (a_budget / (ks * sizeof(_Float16))) & ~size_t{ 15 };
         // Reserve all padded M16 rows before B to prevent A/B overlap in TCM.
@@ -2382,8 +2386,10 @@ private:
                         const spacemit_kernels::ime2::out_type c_blk(
                             partial_tiles.tile_ptr(((tm0 / m_tile) * nc_count + nt) * s_count +
                                                    static_cast<size_t>(ith)));
-                        ops.dot_f16acc(ks, b_blk, a_blk + mt * m_tile * ks, c_blk,
-                                       std::min(m_tile, M - tm0), nc, s_count * n_tile, false);
+                        ops.dot_f16acc(spacemit_kernels::ime2::in_type(a_blk + mt * m_tile * ks),
+                                       spacemit_kernels::ime2::weight_type(b_blk), c_blk,
+                                       std::min(m_tile, M - tm0), nc,
+                                       ks / spacemit_kernels::ime2::in_type::tile_c);
                     }
                 }
             }
@@ -2402,7 +2408,7 @@ private:
                 for (size_t t = t0; t < t1; ++t) {
                     const size_t      mt      = t / nt_count;
                     const size_t      nt      = t % nt_count;
-                    const spacemit_kernels::ime2::in_type tile(partial_tiles.tile_ptr(t * s_count));
+                    const spacemit_kernels::ime2::const_out_type tile(partial_tiles.tile_ptr(t * s_count));
                     const size_t      count_m = std::min(m_tile, M - mt * m_tile);
                     const size_t      count_n = std::min(n_tile, N - nt * n_tile);
                     auto *            out_tile = reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) +

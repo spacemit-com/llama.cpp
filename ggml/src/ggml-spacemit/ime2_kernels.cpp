@@ -5150,19 +5150,20 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
 // offset(slice,r,c) = slice*512 + ((r/8)*4+c/8)*64 + (r%8)*8+c%8.
 // The caller reserves M16/N32 padding; only valid rows/columns reach final C.
 // Reduce starts at +0 and adds slices in ascending order, matching the old kernel.
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           k,
-                                        const _Float16 * b,
-                                        _Float16 *       a,
-                                        out_type   output,
-                                        size_t           m,
-                                        size_t           n,
-                                        size_t           ldc,
-                                        bool             accumulate) {
-    GGML_ASSERT(m > 0 && m <= 16 && n > 0 && n <= 32);
-    GGML_ASSERT(k > 0 && k % 8 == 0 && !accumulate);
-    (void) ldc;
-    const size_t kc = k / 8;
-    auto *       c  = reinterpret_cast<int8_t *>(output.data());
+void gemm_kernel_f16f16f16_m16_vfwmadot(in_type     in,
+                                        weight_type weight,
+                                        out_type    out,
+                                        size_t      m,
+                                        size_t      n,
+                                        size_t      kc) {
+    static_assert(in_type::tile_c == weight_type::tile_c, "K tile mismatch");
+    static_assert(in_type::tile_r == out_type::tile_r, "M tile mismatch");
+    static_assert(weight_type::tile_r == out_type::tile_c, "N tile mismatch");
+    GGML_ASSERT(m > 0 && m <= out_type::tile_r && n > 0 && n <= out_type::tile_c);
+    GGML_ASSERT(kc > 0);
+    const auto * a = in.data();
+    const auto * b = weight.data();
+    auto *       c = reinterpret_cast<int8_t *>(out.data());
     __asm__ volatile(
         MMT4D_FP16_M16N32K8_INIT
         MMT4D_FP16_M16N32K8_COMPUTE_LOOP
@@ -5209,7 +5210,7 @@ void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
     gemm_kernel_f16f16f16_m16_vfwmadot(gemm_k, b_f16_k8, a_f16_k8, c_ptr.data(), count_m, count_n, ldc, accumulate);
 }
 
-void reducesum_f16f32_m16n32(in_type input,
+void reducesum_f16f32_m16n32(const_out_type input,
                              float *              output,
                              int64_t              out_stride,
                              int64_t              slice_count,
