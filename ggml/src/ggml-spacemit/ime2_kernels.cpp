@@ -5193,41 +5193,42 @@ void gemm_kernel_impl(in_type in,
                       const std::array<int64_t, 2> & weight_stride,
                       out_type out,
                       const std::array<int64_t, 2> & out_stride,
-                      int64_t m,
-                      int64_t n,
-                      int64_t k,
+                      int64_t M,
+                      int64_t N,
+                      int64_t K,
                       bool accumulate = false) {
     constexpr int64_t mb = in_type::tile_r, nb = weight_type::tile_r, kb = in_type::tile_c;
     constexpr bool dense = out_type::tile_r == 1 && out_type::tile_c == 1;
     static_assert(kb == weight_type::tile_c, "K tile mismatch");
     static_assert(dense || (out_type::tile_r == mb && out_type::tile_c == nb), "Output tile mismatch");
-    GGML_ASSERT(m > 0 && n > 0 && k > 0);
-    const int64_t kc = 1 + (k - 1) / kb;
+    GGML_ASSERT(M > 0 && N > 0 && K > 0);
+    // Only the assembly microkernel consumes a K tile count.
+    const int64_t k_tiles = 1 + (K - 1) / kb;
     // The assembly walks consecutive K tiles; outer panel pitches may be padded.
     GGML_ASSERT(in_stride[1] == int64_t(in_type::tile_elems * sizeof(typename in_type::elem_t)));
     GGML_ASSERT(weight_stride[1] == int64_t(weight_type::tile_elems * sizeof(typename weight_type::elem_t)));
-    GGML_ASSERT(m <= mb || in_stride[0] >= kc * in_stride[1]);
-    GGML_ASSERT(n <= nb || weight_stride[0] >= kc * weight_stride[1]);
+    GGML_ASSERT(M <= mb || in_stride[0] >= k_tiles * in_stride[1]);
+    GGML_ASSERT(N <= nb || weight_stride[0] >= k_tiles * weight_stride[1]);
     if constexpr (dense) {
-        GGML_ASSERT(out_stride[1] >= int64_t(n * sizeof(typename out_type::elem_t)));
-        GGML_ASSERT(m <= mb || out_stride[0] >= mb * out_stride[1]);
+        GGML_ASSERT(out_stride[1] >= int64_t(N * sizeof(typename out_type::elem_t)));
+        GGML_ASSERT(M <= mb || out_stride[0] >= mb * out_stride[1]);
     } else {
         GGML_ASSERT(out_stride[1] >= int64_t(out_type::tile_elems * sizeof(typename out_type::elem_t)));
-        GGML_ASSERT(m <= mb || out_stride[0] >= (1 + (n - 1) / nb) * out_stride[1]);
+        GGML_ASSERT(M <= mb || out_stride[0] >= (1 + (N - 1) / nb) * out_stride[1]);
     }
-    for (int64_t mi = 0; mi < m; mi += mb) {
+    for (int64_t mi = 0; mi < M; mi += mb) {
         const in_type a(byte_offset(in.data(), mi / mb * in_stride[0]));
         auto * dst = byte_offset(out.data(), mi / mb * out_stride[0]);
-        for (int64_t ni = 0; ni < n; ni += nb) {
+        for (int64_t ni = 0; ni < N; ni += nb) {
             const weight_type b(byte_offset(weight.data(), ni / nb * weight_stride[0]));
             if constexpr (dense) {
-                const int64_t tile_m = std::min(m - mi, mb), tile_n = std::min(n - ni, nb);
+                const int64_t tile_m = std::min(M - mi, mb), tile_n = std::min(N - ni, nb);
                 if (tile_m == mb && tile_n == nb && !accumulate) {
-                    gemm_tile(a, b, out_type(dst + ni), kc, out_stride[1]);
+                    gemm_tile(a, b, out_type(dst + ni), k_tiles, out_stride[1]);
                 } else {
                     // Final dense output need not be padded; only the scratch tile is fully written.
                     alignas(128) typename out_type::elem_t tile[mb * nb];
-                    gemm_tile(a, b, out_type(tile), kc, nb * sizeof(typename out_type::elem_t));
+                    gemm_tile(a, b, out_type(tile), k_tiles, nb * sizeof(typename out_type::elem_t));
                     for (int64_t row = 0; row < tile_m; ++row) {
                         auto * out_row = byte_offset(dst, row * out_stride[1]) + ni;
                         if constexpr (std::is_same_v<typename out_type::elem_t, float>) {
@@ -5242,7 +5243,7 @@ void gemm_kernel_impl(in_type in,
                     }
                 }
             } else {
-                gemm_tile(a, b, out_type(byte_offset(dst, ni / nb * out_stride[1])), kc, out_stride[1]);
+                gemm_tile(a, b, out_type(byte_offset(dst, ni / nb * out_stride[1])), k_tiles, out_stride[1]);
             }
         }
     }
@@ -5255,8 +5256,8 @@ void detail::gemm_kernel(
     mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k) {
-    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
 }
 
 void detail::gemm_kernel(
@@ -5266,8 +5267,8 @@ void detail::gemm_kernel(
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
         mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k) {
-    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
 }
 
 void detail::gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
@@ -5276,11 +5277,11 @@ void detail::gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile
                          const std::array<int64_t, 2> & weight_stride,
                          mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> out,
                          const std::array<int64_t, 2> & out_stride,
-                         int64_t m,
-                         int64_t n,
-                         int64_t k,
+                         int64_t M,
+                         int64_t N,
+                         int64_t K,
                          bool accumulate) {
-    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k, accumulate);
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, accumulate);
 }
 
 namespace {
