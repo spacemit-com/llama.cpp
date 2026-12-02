@@ -241,24 +241,7 @@ struct gemm_path_f16 {
     // Decode uses INT32 GEMV directly over Q41Block.
     spacemit_kernels::quantize_a_row_def quantize_a_gemv;
     using dot_gemv_def   = decltype(&spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41);
-    using dot_f32acc_def = decltype(&spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot);
-    dot_gemv_def   dot_gemv;
-    // F16 partial output in [2][4][8][8] order.
-    decltype(&spacemit_kernels::ime2::gemm_kernel<
-             mlir::speir::ConstAlignedPackedPtr<_Float16,
-                                                mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
-                                                64,
-                                                mlir::speir::RowMajor>,
-             mlir::speir::ConstAlignedPackedPtr<_Float16,
-                                                mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
-                                                64,
-                                                mlir::speir::RowMajor>,
-             mlir::speir::AlignedPackedPtr<
-                 _Float16,
-                 mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>,
-                 64,
-                 mlir::speir::RowMajor>>) dot_f16acc;
-    dot_f32acc_def dot_f32acc;  // F32 output, optionally accumulated.
+    dot_gemv_def dot_gemv;
 };
 
 using q41_zero_point_mode = mlir::speir::spekernel::ime2::q41_zero_point_mode;
@@ -282,8 +265,6 @@ static gemm_path_f16 resolve_gemm_f16() {
     o.reducesum      = &spacemit_kernels::ime2::reduce_kernel;
     o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
     o.dot_gemv        = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
-    o.dot_f16acc     = &spacemit_kernels::ime2::gemm_kernel;
-    o.dot_f32acc      = &spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot;
     if (!o.castpack_a || !o.dequantpack_b || !o.reducesum) {
         GGML_ABORT("f16 link: spe dispatch getter returned null (pack=%d q41=%d reduce=%d)",
                    o.castpack_a ? 1 : 0, o.dequantpack_b ? 1 : 0, o.reducesum ? 1 : 0);
@@ -1995,9 +1976,17 @@ private:
                         for (size_t mt = 0; mt < m_tiles; ++mt) {
                             const size_t tm0    = mt * m_tile;
                             float *     c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                            ops.dot_f32acc(
-                                kk, b_tile, a_tile + mt * m_tile * kb_a, c_tile,
-                                std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                            spacemit_kernels::ime2::gemm_kernel(
+                                mlir::speir::ConstAlignedPackedPtr<
+                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                    mlir::speir::RowMajor>(a_tile + mt * m_tile * kb_a),
+                                { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                mlir::speir::ConstAlignedPackedPtr<
+                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                    mlir::speir::RowMajor>(b_tile),
+                                { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                         }
                     }
                 }
@@ -2039,9 +2028,17 @@ private:
                                           static_cast<int64_t>(kk),
                                           1, static_cast<int64_t>(kk / 8));
                                 float * c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                ops.dot_f32acc(
-                                    kk, b_tile, a_tile + mt * m_tile * kb, c_tile,
-                                    std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                                spacemit_kernels::ime2::gemm_kernel(
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
+                                    { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(b_tile),
+                                    { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                    std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                             }
                         }
                     }
@@ -2114,9 +2111,17 @@ private:
                                 for (size_t mt = 0; mt < m_tiles; ++mt) {
                                     const size_t tm0   = mb + mt * m_tile;
                                     float *       c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                    ops.dot_f32acc(
-                                        kk, b_tile, a_tile + mt * m_tile * kb, c_tile,
-                                        std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                                    spacemit_kernels::ime2::gemm_kernel(
+                                        mlir::speir::ConstAlignedPackedPtr<
+                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
+                                            64, mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
+                                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                        mlir::speir::ConstAlignedPackedPtr<
+                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
+                                            64, mlir::speir::RowMajor>(b_tile),
+                                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                        std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                                 }
                             }
                         }
@@ -2263,7 +2268,7 @@ private:
                                                             mlir::speir::C<8>>,
                                     64, mlir::speir::RowMajor>
                                     c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt) * g + group));
-                                ops.dot_f16acc(
+                                spacemit_kernels::ime2::gemm_kernel(
                                     mlir::speir::ConstAlignedPackedPtr<
                                         _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
                                         mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
@@ -2287,7 +2292,7 @@ private:
                                                             mlir::speir::C<8>>,
                                     64, mlir::speir::RowMajor>
                                     c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt_s) * g + group));
-                                ops.dot_f16acc(
+                                spacemit_kernels::ime2::gemm_kernel(
                                     mlir::speir::ConstAlignedPackedPtr<
                                         _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
                                         mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
@@ -2397,8 +2402,17 @@ private:
                              static_cast<int64_t>(kk / 8) * 512,
                              1, static_cast<int64_t>(kk / KB),
                              1, static_cast<int64_t>(kk / 8));
-                    ops.dot_f32acc(kk, b_tile, a_tile, c_tile, mc, nc,
-                                   out_row_stride / sizeof(float), k0 != 0);
+                    spacemit_kernels::ime2::gemm_kernel(
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(a_tile),
+                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(b_tile),
+                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride, mc, nc, kk,
+                        k0 != 0);
                 }
             }
             return true;
@@ -2471,14 +2485,15 @@ private:
                             64, mlir::speir::RowMajor>
                             c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nc_count + nt) * s_count +
                                                          static_cast<size_t>(ith)));
-                        ops.dot_f16acc(mlir::speir::ConstAlignedPackedPtr<
-                                           _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                           mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
-                                       in_stride,
-                                       mlir::speir::ConstAlignedPackedPtr<
-                                           _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                           mlir::speir::RowMajor>(b_blk),
-                                       weight_stride, c_blk, partial_stride, std::min(m_tile, M - tm0), nc, ks);
+                        spacemit_kernels::ime2::gemm_kernel(
+                            mlir::speir::ConstAlignedPackedPtr<
+                                _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
+                            in_stride,
+                            mlir::speir::ConstAlignedPackedPtr<
+                                _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                mlir::speir::RowMajor>(b_blk),
+                            weight_stride, c_blk, partial_stride, std::min(m_tile, M - tm0), nc, ks);
                     }
                 }
             }

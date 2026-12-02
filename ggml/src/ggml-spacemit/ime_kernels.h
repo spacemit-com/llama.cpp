@@ -118,6 +118,17 @@ void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8
                  int64_t n,
                  int64_t k);
 
+void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+                 const std::array<int64_t, 2> & in_stride,
+                 mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+                 const std::array<int64_t, 2> & weight_stride,
+                 mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> out,
+                 const std::array<int64_t, 2> & out_stride,
+                 int64_t m,
+                 int64_t n,
+                 int64_t k,
+                 bool accumulate = false);
+
 void reduce_kernel(
     mlir::speir::ConstPackedPtr<
         _Float16,
@@ -134,7 +145,7 @@ void reduce_kernel(
 // dense output [M panel, row]; packed output [M panel, N tile]. K is in elements.
 // Input panels reserve full M/N/K tiles; K tails must be zero-padded, and inner K tiles are contiguous.
 // Both layouts compute full tiles; dense tails are cropped on writeback, packed output keeps full tiles.
-// These F16 kernels overwrite C.
+// F16 kernels overwrite C. F32 output also supports accumulation across K chunks.
 template <typename in_type, typename weight_type, typename out_type>
 auto gemm_kernel(in_type in,
                  const std::array<int64_t, 2> & in_stride,
@@ -147,6 +158,22 @@ auto gemm_kernel(in_type in,
                  int64_t k)
     -> decltype(detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k)) {
     detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
+}
+
+// Accumulation is available for row-major F32 output; add C after computing each tile.
+template <typename in_type, typename weight_type, typename out_type>
+auto gemm_kernel(in_type in,
+                 const std::array<int64_t, 2> & in_stride,
+                 weight_type weight,
+                 const std::array<int64_t, 2> & weight_stride,
+                 out_type out,
+                 const std::array<int64_t, 2> & out_stride,
+                 int64_t m,
+                 int64_t n,
+                 int64_t k,
+                 bool accumulate)
+    -> decltype(detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k, accumulate)) {
+    detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, m, n, k, accumulate);
 }
 
 // Each [M panel, N tile] input cell holds slice_count contiguous packed tiles.
@@ -260,14 +287,5 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
                            size_t          count_n,
                            size_t          k_blks);
 
-// Same packed A/B layouts; accumulate seeds the F32 result from C.
-void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        float *          c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate = false);
 }  // namespace ime2
 }  // namespace spacemit_kernels
