@@ -829,7 +829,14 @@ private:
 
         bool pad8_all = false;
         if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> && INTER_SIZE == 256) {
-            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned();
+            // Skip M8 tail padding for the validated K=2048, N=512 projection
+            // with broadcast activations and 2-4 tokens. Full M8 groups remain
+            // eligible. Wider projections retain their existing padding policy.
+            const bool small_token_batch = ids->ne[1] >= 2 && ids->ne[1] <= 4;
+            const bool narrow_broadcast_shape = ne00 == 2048 && ne01 == 512 && ne11 == 1;
+            const bool skip_m8_tail_padding = small_token_batch && narrow_broadcast_shape;
+            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned() &&
+                       !skip_m8_tail_padding;
         }
 
         if (!pad8_all && ne11 == 1) {
@@ -1277,6 +1284,12 @@ private:
     }
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
+    return global_spine_env_info.use_ime2 && dk % 8 == 0 && dv % 32 == 0;
+}
+#endif
+
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
@@ -1288,6 +1301,13 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     const size_t bytes = row_size * op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3];
                         if (op->src[1]->type != traits->vec_dot_type) {
                             size = bytes;
+#if defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+                            if (op->src[0]->type == GGML_TYPE_BF16 &&
+                                traits->vec_dot_type == GGML_TYPE_BF16 && traits->nrows == 1 && op->src[1]->ne[1] >= 8) {
+                                const size_t panel_bytes = GGML_PAD(op->src[0]->ne[0] * 32 * sizeof(float), 64);
+                                size = GGML_PAD(bytes, 64) + 63 + n_threads * panel_bytes;
+                            }
+#endif
                             return true;
                         }
                     }
@@ -1302,11 +1322,12 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
                     // Tiled flash attention scratch (tile sizes defined in common.h)
                     // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                    size_t prefill = sizeof(float) *
-                                     (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK +
-                                      ggml::spacemit::cache_line_size_f32) *
-                                     n_tasks;
+                    size_t prefill = spacemit_kernels::rvv::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+#if defined(RISCV64_SPACEMIT_IME2)
+                    if (flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                        prefill = spacemit_kernels::ime2::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+                    }
+#endif
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                     // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
@@ -1709,8 +1730,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
         const bool supported_prec  = (dst->op_params[3] == GGML_PREC_F32 || dst->op_params[3] == GGML_PREC_UNDEFINED);
         const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-        const bool supported_shape = (DK > 0 && DK <= 256 && DV > 0 && DV <= 256);
-        const bool supported_vlen  = (__riscv_vlenb() == 128);
+        const bool supported_shape = (DK > 0 && DK <= 512 && DV > 0 && DV <= 512);
+        const size_t vlenb = __riscv_vlenb();
+        const bool use_tiled = neq1 >= ggml_fa_tile_config::Q;
+        const bool supported_vlen = vlenb == 128 || (vlenb == 32 && use_tiled);
 
         if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
             return false;
@@ -1722,9 +1745,6 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         // rows per thread
         const int ith = ctx.ith;
         const int nth = ctx.nth;
-
-        static constexpr int64_t Q_TILE_SZ = ggml_fa_tile_config::Q;
-        const bool               use_tiled = neq1 >= Q_TILE_SZ;
 
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;
@@ -1749,27 +1769,20 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             return true;
         }
 
-        int64_t nchunk = nth;
+        const int64_t dr = (nr + nth - 1) / nth;
+        const int64_t ir0 = dr * ith;
+        const int64_t ir1 = std::min(ir0 + dr, nr);
 
-        // The number of elements in each chunk
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
-
-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
-        int current_chunk = ith;
-
-        while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
-
-            if (use_tiled) {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
-                    ctx, dst, ir0, ir1);
-            } else {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
-                    ctx, dst, ir0, ir1);
+        if (use_tiled) {
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
+                return true;
             }
-
-            current_chunk += nth;
+#endif
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_rvv(ctx, dst, ir0, ir1);
+        } else {
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst, ir0, ir1);
         }
 
         return true;
@@ -2755,6 +2768,12 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
             return true;
         case SPACEMIT_OP_SSM_CONV_STATE_STORE:
             spacemit_kernels::rvv::forward_ssm_conv_state_store(ctx, node.extra_dsts[0], node.node);
+            return true;
+        case SPACEMIT_OP_GDN_STATE_GATHER:
+            spacemit_kernels::rvv::forward_gdn_state_gather(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
+            return true;
+        case SPACEMIT_OP_GDN_STATE_STORE:
+            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
             return true;
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)
