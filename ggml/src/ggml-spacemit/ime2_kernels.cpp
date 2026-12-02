@@ -1948,13 +1948,13 @@ void gemm_kernel_i8i4_m1(const uint8_t * quant_a_ptr,
 
 // A stores (dA, -sum(qA), qA); B has a uint8 zero point per row and K32 block.
 // Compute dot(qA,qB) - zpB*sum(qA) in INT32 before applying FP32 scales.
-template <typename block_type>
+template <bool fixed_8>
 static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
                            float *         c_ptr,
                            size_t          count_n,
                            size_t          k_blks) {
-    constexpr bool compact = std::is_same_v<block_type, ggml::cpu::riscv64_spacemit::Q40Block<32, 32, 2>>;
+    using block_type = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
     constexpr size_t a_sum_off     = sizeof(float);
     constexpr size_t a_data_off    = a_sum_off + sizeof(int16_t);
     constexpr size_t a_block_bytes = a_data_off + 32 * sizeof(int8_t);
@@ -2008,7 +2008,7 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "vpack.vv v26, v20, v22, 2\n\t"
             "vpack.vv v16, v24, v26, 3\n\t"
             "vsetvli t0, x0, e16, mf2\n\t"
-            ".if %[compact]\n\t"
+            ".if %[fixed_8]\n\t"
             "vmv.v.i v26, 8\n\t"
             ".else\n\t"
             "addi s4, s5, 512\n\t"
@@ -2030,7 +2030,7 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "vse32.v v2, (s6)\n\t"
             :
             : [BCK] "r"(k_blks), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(b), [pC] "r"(c),
-              [block_bytes] "i"(sizeof(block_type)), [compact] "i"(compact),
+              [block_bytes] "i"(sizeof(block_type)), [fixed_8] "i"(fixed_8),
               [b_scale_off] "i"(offsetof(block_type, scale)), [a_sum_off] "i"(a_sum_off),
               [a_data_off] "i"(a_data_off), [a_block_bytes] "i"(a_block_bytes)
             : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
@@ -2039,11 +2039,11 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
 }
 
 void gemm_kernel_i8i4_m1_q41(const uint8_t * a, const uint8_t * b, float * c, size_t n, size_t k) {
-    gemm_kernel_i8i4_m1_q4<ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>>(a, b, c, n, k);
+    gemm_kernel_i8i4_m1_q4<false>(a, b, c, n, k);
 }
 
 void gemm_kernel_i8i4_m1_q40(const uint8_t * a, const uint8_t * b, float * c, size_t n, size_t k) {
-    gemm_kernel_i8i4_m1_q4<ggml::cpu::riscv64_spacemit::Q40Block<32, 32, 2>>(a, b, c, n, k);
+    gemm_kernel_i8i4_m1_q4<true>(a, b, c, n, k);
 }
 
 // Interleave existing GEMV blocks rather than quantizing a second time. Each
@@ -2079,7 +2079,7 @@ void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
                            size_t          count_n,
                            size_t          k_blks,
                            size_t          ldc) {
-    using block_type = ggml::cpu::riscv64_spacemit::Q40Block<32, 32, 2>;
+    using block_type = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
     GGML_ASSERT(count_m >= 1 && count_m <= 4);
     GGML_ASSERT(k_blks > 0);
     for (size_t ni = 0; ni < count_n; ni += 32) {

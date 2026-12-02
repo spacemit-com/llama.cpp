@@ -246,7 +246,7 @@ using q41_zero_point_mode = mlir::speir::spekernel::ime2::q41_zero_point_mode;
 
 template <typename BLOC_TYPE, size_t NB, size_t KB, q41_zero_point_mode Mode>
 static gemm_path_f16 resolve_gemm_f16() {
-    static_assert((std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>> || std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>), "unsupported f16 weight layout");
+    static_assert(std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>>, "the f16 link has a single B layout");
     // A100 dispatch requires IME2, 128-byte vectors and RVV.
     SpineArchInfoDef march{};
     march.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
@@ -263,8 +263,7 @@ static gemm_path_f16 resolve_gemm_f16() {
     o.reducesum = mlir::speir::spekernel::rvv::get_spe_reducesum_mxn_function(
         march.value, typeid(_spe_fp16_), typeid(float), 16, 32, 1, 1);
     o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
-    if constexpr (std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>) {
-        static_assert(Mode == q41_zero_point_mode::fixed_8);
+    if constexpr (Mode == q41_zero_point_mode::fixed_8) {
         o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40;
     } else {
         o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
@@ -1803,7 +1802,7 @@ static bool q4_0_f16_split_n(const size_t K, const size_t M) {
 // Q4_1/Q4_K retain nibbles but round offsets to uint8 zero points; the 608B mapping is lossy.
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, q41_zero_point_mode Mode>
 class tensor_traits_f16 : public ggml::spacemit::tensor_traits_base {
-    static_assert((std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>> || std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>), "unsupported f16 weight layout");
+    static_assert(std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>>, "f16 traits expect a Q41Block weight layout");
     const gemm_path_f16 ops_;
 
 public:
@@ -1836,7 +1835,7 @@ private:
     // split-K F16 partials. Quantizing activations changes the M2-4 arithmetic,
     // so restrict this path to the validated fixed-zero Q4_0 mode.
     static bool small_m_fused_supported(const size_t M, const size_t K) {
-        return std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>> && M >= 2 && M <= 4 && K % KB == 0;
+        return Mode == q41_zero_point_mode::fixed_8 && M >= 2 && M <= 4 && K % KB == 0;
     }
 
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
@@ -2480,13 +2479,9 @@ private:
     }
 
     int repack(ggml_tensor * t, const void * data, size_t data_size) const override {
-        GGML_LOG_DEBUG("%s: repack tensor %s (type %s) with q4_%sblock_f16\n", __func__, t->name, ggml_type_name(t->type),
-                       std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>> ? "0_compact_576" : "1_affine_608");
+        GGML_LOG_DEBUG("%s: repack tensor %s (type %s) with q4_0_q41block_f16\n", __func__, t->name, ggml_type_name(t->type));
         switch (t->type) {
             case GGML_TYPE_Q4_0:
-                if constexpr (std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>) {
-                    return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q40(t, data, data_size);
-                }
                 return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_1:
                 return ggml::cpu::riscv64_spacemit::repack_q4_1_to_q41(t, data, data_size);
@@ -2499,12 +2494,7 @@ private:
 
     void unpack(const ggml_tensor * t, void * data, size_t data_size) const override {
         GGML_LOG_DEBUG("%s: unpack tensor %s from q4_0_q41block_f16\n", __func__, t->name);
-        int ok;
-        if constexpr (std::is_same_v<BLOC_TYPE, Q40Block<32, 32, 2>>) {
-            ok = ggml::cpu::riscv64_spacemit::unpack_q40_to_q4_0(t, data, data_size);
-        } else {
-            ok = ggml::cpu::riscv64_spacemit::unpack_q41_to_q4_0_common(t, data, data_size);
-        }
+        auto ok = ggml::cpu::riscv64_spacemit::unpack_q41_to_q4_0_common(t, data, data_size);
         GGML_ASSERT(ok == 0);
     }
 };
@@ -2539,9 +2529,7 @@ static const auto & i8_traits() {
 
 template <q41_zero_point_mode Mode>
 static const auto & f16_traits() {
-    using block_type = std::conditional_t<Mode == q41_zero_point_mode::fixed_8,
-                                          Q40Block<32, 32, 2>, Q41Block<32, 32, 2>>;
-    return traits_instance<tensor_traits_f16<block_type, 32, 32, Mode>>();
+    return traits_instance<tensor_traits_f16<Q41Block<32, 32, 2>, 32, 32, Mode>>();
 }
 
 // Impl By RVV
@@ -2798,9 +2786,9 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             }
             break;
         case GGML_TYPE_Q4_0:
-            // Implicit zp=8 uses 18 B per row/K32, padded to 32 rows.
+            // Q41Block needs 19 B per row/K32, padded to 32 rows.
             nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
-                         ? remap_block_nbytes(sizeof(block_q4_0), sizeof(ggml::cpu::riscv64_spacemit::Q40Block<32, 32, 2>) / 32, 32)
+                         ? remap_block_nbytes(sizeof(block_q4_0), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
         case GGML_TYPE_Q4_1:

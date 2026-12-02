@@ -197,7 +197,7 @@ void pack_q8_rows_m4(const uint8_t * quant_a_rows,
                      uint8_t *       quant_a_m4);
 
 // Q4_0 INT32 GEMM for 1..4 A rows packed by pack_q8_rows_m4.
-// B = [N32 tiles][K32 blocks] of Q40Block<32,32,2>; K must be nonzero.
+// B = [N32 tiles][K32 blocks] of Q41Block<32,32,2> with fixed zp=8; K must be nonzero.
 // All four padded A rows are read, only count_m rows are stored. ldc is in F32
 // elements; count_n may have an N32 tail, with B physically padded to N32.
 void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
