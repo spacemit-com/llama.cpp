@@ -21,6 +21,7 @@ enum spacemit_op_code {
     SPACEMIT_OP_RMS_NORM,
     SPACEMIT_OP_RMS_NORM_MUL,
     SPACEMIT_OP_CONCAT_STATE,    // concat writing only the trailing columns (fused with a later SSM_CONV)
+    SPACEMIT_OP_SSM_CONV_STATE_STORE,
     SPACEMIT_OP_SSM_CONV_CONCAT, // ssm_conv reading the concat inputs directly (the concat was partial)
     SPACEMIT_OP_GDN_STATE_GATHER,
     SPACEMIT_OP_GDN_STATE_STORE,
@@ -34,6 +35,7 @@ enum spacemit_op_code {
     SPACEMIT_OP_PERMUTE,
     SPACEMIT_OP_TRANSPOSE,
     SPACEMIT_OP_NONE,
+    SPACEMIT_OP_SSM_CONV_PERSISTENT,
 };
 
 #define SPACEMIT_OP_MAX_KERN_PARAMS 32
