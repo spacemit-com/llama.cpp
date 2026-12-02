@@ -829,7 +829,14 @@ private:
 
         bool pad8_all = false;
         if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> && INTER_SIZE == 256) {
-            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned();
+            // Skip M8 tail padding for the validated K=2048, N=512 projection
+            // with broadcast activations and 2-4 tokens. Full M8 groups remain
+            // eligible. Wider projections retain their existing padding policy.
+            const bool small_token_batch = ids->ne[1] >= 2 && ids->ne[1] <= 4;
+            const bool narrow_broadcast_shape = ne00 == 2048 && ne01 == 512 && ne11 == 1;
+            const bool skip_m8_tail_padding = small_token_batch && narrow_broadcast_shape;
+            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned() &&
+                       !skip_m8_tail_padding;
         }
 
         if (!pad8_all && ne11 == 1) {
