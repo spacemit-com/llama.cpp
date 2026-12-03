@@ -5342,6 +5342,110 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                                  count_m, count_n, ldc, accumulate);
 }
 
+// Decode QK: A is [K/8][8][8], B is [K/8][32][8].
+// Only the eight useful query heads are evaluated. Paired K8 panels keep
+// the same ascending depth order as the M16 kernel, without unused rows.
+void fa_qk_f16f16f32_m8n32(size_t depth, const _Float16 * b, const _Float16 * a,
+                           float * out, size_t ldc) {
+    GGML_ASSERT(depth > 0 && depth % 8 == 0 && ldc >= 32);
+    const _Float16 * b0 = b;
+    const _Float16 * b1 = b + 64;
+    const _Float16 * b2 = b + 128;
+    const _Float16 * b3 = b + 192;
+    size_t kc = depth / 8;
+    const size_t stride = ldc * sizeof(float);
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8, tu, mu\n\t"
+        "vxor.vv v16, v16, v16\n\t"
+        "vsetvli t0, zero, e16, m1, tu, mu\n\t"
+        "vle16.v v0, (%[a])\n\t"
+        "addi %[a], %[a], 128\n\t"
+        "vle16.v v2, (%[b0])\n\t"
+        "addi %[b0], %[b0], 512\n\t"
+        "vle16.v v3, (%[b1])\n\t"
+        "addi %[b1], %[b1], 512\n\t"
+        "vle16.v v4, (%[b2])\n\t"
+        "addi %[b2], %[b2], 512\n\t"
+        "vle16.v v5, (%[b3])\n\t"
+        "addi %[b3], %[b3], 512\n\t"
+        "addi %[kc], %[kc], -1\n\t"
+        "beqz %[kc], .L_qk8_cur_%=\n\t"
+        ".L_qk8_loop_%=:\n\t"
+        "vle16.v v1, (%[a])\n\t"
+        "addi %[a], %[a], 128\n\t"
+        "vle16.v v6, (%[b0])\n\t"
+        "addi %[b0], %[b0], 512\n\t"
+        "vfwmadot v16, v0, v2\n\t"
+        "vle16.v v7, (%[b1])\n\t"
+        "addi %[b1], %[b1], 512\n\t"
+        "vfwmadot v18, v0, v3\n\t"
+        "vle16.v v8, (%[b2])\n\t"
+        "addi %[b2], %[b2], 512\n\t"
+        "vfwmadot v20, v0, v4\n\t"
+        "vle16.v v9, (%[b3])\n\t"
+        "addi %[b3], %[b3], 512\n\t"
+        "vfwmadot v22, v0, v5\n\t"
+        "addi %[kc], %[kc], -1\n\t"
+        "beqz %[kc], .L_qk8_next_%=\n\t"
+        "vle16.v v0, (%[a])\n\t"
+        "addi %[a], %[a], 128\n\t"
+        "vle16.v v2, (%[b0])\n\t"
+        "addi %[b0], %[b0], 512\n\t"
+        "vfwmadot v16, v1, v6\n\t"
+        "vle16.v v3, (%[b1])\n\t"
+        "addi %[b1], %[b1], 512\n\t"
+        "vfwmadot v18, v1, v7\n\t"
+        "vle16.v v4, (%[b2])\n\t"
+        "addi %[b2], %[b2], 512\n\t"
+        "vfwmadot v20, v1, v8\n\t"
+        "vle16.v v5, (%[b3])\n\t"
+        "addi %[b3], %[b3], 512\n\t"
+        "vfwmadot v22, v1, v9\n\t"
+        "addi %[kc], %[kc], -1\n\t"
+        "bnez %[kc], .L_qk8_loop_%=\n\t"
+        ".L_qk8_cur_%=:\n\t"
+        "vfwmadot v16, v0, v2\n\t"
+        "vfwmadot v18, v0, v3\n\t"
+        "vfwmadot v20, v0, v4\n\t"
+        "vfwmadot v22, v0, v5\n\t"
+        "j .L_qk8_pack_%=\n\t"
+        ".L_qk8_next_%=:\n\t"
+        "vfwmadot v16, v1, v6\n\t"
+        "vfwmadot v18, v1, v7\n\t"
+        "vfwmadot v20, v1, v8\n\t"
+        "vfwmadot v22, v1, v9\n\t"
+        ".L_qk8_pack_%=:\n\t"
+        "vsetvli t0, zero, e32, m1, tu, mu\n\t"
+        "vpack.vv v0, v16, v18, 2\n\t"
+        "vpack.vv v2, v20, v22, 2\n\t"
+        "vpack.vv v4, v17, v19, 2\n\t"
+        "vpack.vv v6, v21, v23, 2\n\t"
+        "vpack.vv v16, v0, v2, 3\n\t"
+        "vpack.vv v18, v1, v3, 3\n\t"
+        "vpack.vv v20, v4, v6, 3\n\t"
+        "vpack.vv v22, v5, v7, 3\n\t"
+        "vse32.v v16, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v17, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v18, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v19, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v20, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v21, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v22, (%[out])\n\t"
+        "add %[out], %[out], %[stride]\n\t"
+        "vse32.v v23, (%[out])\n\t"
+        : [a] "+&r"(a), [b0] "+&r"(b0), [b1] "+&r"(b1), [b2] "+&r"(b2),
+          [b3] "+&r"(b3), [kc] "+&r"(kc), [out] "+&r"(out)
+        : [stride] "r"(stride)
+        : "memory", "t0", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
+}
+
 void fa_pv_f16f16f32_m16n32_k64_accumulate(const _Float16 * b_f16_k8,
                                             _Float16 *       a_f16_k8,
                                             float *          c_ptr,
@@ -5355,7 +5459,7 @@ void fa_pv_f16f16f32_m16n32_k64_accumulate(const _Float16 * b_f16_k8,
 
 // Pack row-major F16 rows into IME2 [K/8][panel rows][8] panels.
 // Callers zero the destination for padding rows before packing.
-static void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
+void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
                            int rows, int depth, int panel_rows) {
     if (depth >= 128) {
         // Treat K8 as two 64-bit words. Strided segmented loads gather one
