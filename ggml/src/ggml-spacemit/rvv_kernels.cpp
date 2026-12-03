@@ -3599,7 +3599,7 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
 }
 
 void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
-                             const float * state_input, float * state_output) {
+                             const float * state_input, float * state_output, bool cache_only) {
     const ggml_tensor * src_q     = op->src[0];
     const ggml_tensor * src_k     = op->src[1];
     const ggml_tensor * src_v     = op->src[2];
@@ -3623,7 +3623,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float *       attn_out_base       = (float *) op->data;
-    float *       state_out_base      = attn_out_base + attn_score_elems;
+    float *       state_out_base      = cache_only ? state_output : attn_out_base + attn_score_elems;
     const float * state_in_base       = state_input ? state_input : (const float *) src_state->data;
 
     const float scale = 1.0f / sqrtf((float) S_v);
@@ -3704,7 +3704,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         const float * s_in  = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
         if (transposed) {
             gdn_transpose(S_v, S_v, s_in, S_v, s_out, S_v);
-        } else if (!fused) {
+        } else if (!fused && s_out != s_in) {
             memcpy(s_out, s_in, (size_t) (S_v * S_v) * sizeof(float));
         }
         // In the fused form the first token is fused with the state copy: it
@@ -3811,7 +3811,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         if (transposed && K == 1) {
             gdn_transpose(S_v, S_v, s_out, S_v, state_out_base + (iv3 * H + iv1) * S_v * S_v, S_v);
         }
-        if (state_output) {
+        if (state_output && state_output != state_out_base) {
             // Publish this head to the persistent cache without eliding the
             // original tail, which can be read from another scheduler split.
             const int64_t offset = (iv3 * H + iv1) * S_v * S_v;
@@ -3831,7 +3831,11 @@ static bool gdn_state_ranges_overlap(const void * a, size_t na, const void * b, 
 
 static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * copy,
                                    const ggml_tensor * gather) {
-    constexpr size_t state_bytes = 128 * 128 * 16 * sizeof(float);
+    const int64_t heads = gdn->src[2]->ne[1];
+    if (heads != 16 && heads != 32) {
+        return false;
+    }
+    const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
     if (!gdn->data || !copy->data || !gdn->src[5]->data ||
         !ggml_is_contiguous(copy) || ggml_nbytes(copy) != state_bytes ||
         gdn_state_ranges_overlap(copy->data, state_bytes, gdn->data, ggml_nbytes(gdn))) {
@@ -3863,11 +3867,12 @@ void forward_gdn_state_gather(ggml::spacemit::context & ctx, ggml_tensor * gathe
 }
 
 void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn,
-                             ggml_tensor * copy, ggml_tensor * gather) {
-    if (gdn_state_direct_valid(gdn, copy, gather)) {
+                             ggml_tensor * copy, ggml_tensor * gather, bool cache_only) {
+    const bool direct = gdn_state_direct_valid(gdn, copy, gather);
+    if (direct) {
         // Each head owns disjoint rows; the lookahead kernel loads each row before its store.
         forward_gated_delta_net(ctx, gdn, gather ? (const float *) gather->src[0]->data : nullptr,
-                                (float *) copy->data);
+                                (float *) copy->data, cache_only && gather);
     } else {
         forward_gated_delta_net(ctx, gdn);
         ctx.sync();

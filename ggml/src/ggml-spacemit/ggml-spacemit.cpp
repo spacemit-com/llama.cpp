@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define GGML_COMMON_IMPL_CPP
@@ -404,6 +405,7 @@ static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need
 
 static constexpr int SSM_PERSISTENT_PARAM_INPUTS_KEPT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2;
 static constexpr int GDN_STATE_PARAM_INPUT_KEPT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
+static constexpr int GDN_PARAM_CACHE_ONLY = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
 
 static const ggml_tensor * tensor_storage_root(const ggml_tensor * t) {
     while (t && t->view_src) {
@@ -488,7 +490,7 @@ static ggml_tensor * ssm_conv_state_store_match(const ggml_cgraph * graph, int c
 }
 
 // Match the cache write and ensure merging its execution into GDN preserves
-// the local ordering. The full GDN output is always materialized.
+// the local ordering. Cross-split readers are checked separately during planning.
 static ggml_tensor * gdn_state_store_match(const ggml_cgraph * graph, int gi, int * copy_index = nullptr) {
     ggml_tensor * gdn = graph->nodes[gi];
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
@@ -502,11 +504,15 @@ static ggml_tensor * gdn_state_store_match(const ggml_cgraph * graph, int gi, in
     }
     const ggml_tensor * v = gdn->src[2];
     const ggml_tensor * st = gdn->src[5];
-    constexpr size_t attention_bytes = 128 * 16 * sizeof(float);
-    constexpr size_t state_bytes = 128 * 128 * 16 * sizeof(float);
-    if (v->ne[0] != 128 || v->ne[1] != 16 || v->ne[2] != 1 || v->ne[3] != 1 ||
+    const int64_t heads = v->ne[1];
+    if (heads != 16 && heads != 32) {
+        return nullptr;
+    }
+    const size_t attention_bytes = 128 * (size_t) heads * sizeof(float);
+    const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
+    if (v->ne[0] != 128 || v->ne[2] != 1 || v->ne[3] != 1 ||
         gdn->src[3]->ne[0] != 1 || !ggml_is_contiguous(gdn) || !ggml_is_contiguous(st) ||
-        st->ne[0] != 128 || st->ne[1] != 128 || st->ne[2] != 16 || st->ne[3] != 1 ||
+        st->ne[0] != 128 || st->ne[1] != 128 || st->ne[2] != heads || st->ne[3] != 1 ||
         ggml_nbytes(gdn) != attention_bytes + state_bytes) {
         return nullptr;
     }
@@ -790,6 +796,9 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
             ggml_tensor * gather = gdn_state_gather_match(graph, i, copy, true);
             nodes.emplace_back(n, std::vector<ggml_tensor *>{}, SPACEMIT_OP_GDN_STATE_STORE,
                                std::vector<ggml_tensor *>{copy, gather});
+            // Eval callbacks use uid-zero graph slices and may inspect an unmarked tail.
+            nodes.back().kernel_params[0] = graph->uid != 0 && gather &&
+                                            ggml_get_op_params_i32(n, GDN_PARAM_CACHE_ONLY) == 1;
             i = copy_index;
             return true;
         }
@@ -1157,6 +1166,9 @@ static void ggml_backend_spacemit_synchronize(ggml_backend_t backend) {
 static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph,
                                                  ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < graph->n_nodes; ++i) {
+        if (graph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_set_op_params_i32(graph->nodes[i], GDN_PARAM_CACHE_ONLY, 0);
+        }
         if (graph->nodes[i]->op == GGML_OP_GET_ROWS) {
             ggml_set_op_params_i32(graph->nodes[i], GDN_STATE_PARAM_INPUT_KEPT, 0);
         }
@@ -1168,6 +1180,15 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
     if (params == nullptr || params->add_alloc_dep == nullptr || params->is_split_export == nullptr) {
         return;
     }
+    // A terminal output view can live outside this split without a compute edge
+    // for the scheduler to report as an export. The hash set spans the full graph.
+    std::unordered_set<const ggml_tensor *> output_roots;
+    const auto & tensors = graph->visited_hash_set;
+    for (size_t i = 0; i < tensors.size; ++i) {
+        if (ggml_bitset_get(tensors.used, i) && (tensors.keys[i]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            output_roots.insert(tensor_storage_root(tensors.keys[i]));
+        }
+    }
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * c = graph->nodes[i];
         if (c->op == GGML_OP_GATED_DELTA_NET) {
@@ -1177,6 +1198,10 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
                 params->add_alloc_dep(params->user_data, gather->src[0], c);
                 params->add_alloc_dep(params->user_data, gather->src[1], c);
                 ggml_set_op_params_i32(gather, GDN_STATE_PARAM_INPUT_KEPT, 1);
+                if (c->src[2]->ne[1] == 32 && tensors.size && output_roots.count(c) == 0 &&
+                        !params->is_split_export(params->exports, c)) {
+                    ggml_set_op_params_i32(c, GDN_PARAM_CACHE_ONLY, 1);
+                }
             }
         }
         ggml_tensor * ssm     = nullptr;
