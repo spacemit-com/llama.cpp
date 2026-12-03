@@ -223,6 +223,13 @@ void gemm_kernel_i8i4_m1_q40(const uint8_t * quant_a_ptr,
                            size_t          count_n,
                            size_t          k_blks);
 
+// Expand the two IME2 nibble operands once per K32 block; destination is k_blks * 512 bytes.
+void expand_q8_gemv_a(const uint8_t * a, uint8_t * expanded, size_t k_blks);
+void gemm_kernel_i8i4_m1_q41_expanded(const uint8_t * a, const uint8_t * b, float * c,
+                                    size_t n, size_t k, const uint8_t * expanded);
+void gemm_kernel_i8i4_m1_q40_expanded(const uint8_t * a, const uint8_t * b, float * c,
+                                    size_t n, size_t k, const uint8_t * expanded);
+
 // A/B layouts: [K/8][M16|N32][K8]; gemm_k is the K extent.
 void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
                                         const _Float16 * b_f16_k8,
