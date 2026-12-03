@@ -2,6 +2,7 @@
 #define GGML_COMMON_DECL_CPP
 
 #include "scalar_kernels.h"
+#include "rvv_kernels.h"
 #include "ggml-common.h"
 #include "ggml-impl.h"
 #include "ggml.h"
@@ -484,10 +485,84 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
 }
 #endif
 
+// Only a complete, lossless F32 repack publishes this tag.
+static constexpr uint32_t f32_repack_tag_value = 0x53504531;
+static constexpr size_t f32_repack_alignment = 128;
+
+static uint8_t * f32_repack_tag(const ggml_tensor * tensor) {
+    return static_cast<uint8_t *>(tensor->data) + ggml_nbytes(tensor);
+}
+
+static uint16_t * f32_repacked_data(const ggml_tensor * tensor) {
+    const uintptr_t end = reinterpret_cast<uintptr_t>(f32_repack_tag(tensor)) + sizeof(uint32_t);
+    return reinterpret_cast<uint16_t *>(GGML_PAD(end, f32_repack_alignment));
+}
+
+size_t repack_size_f32(const ggml_tensor * tensor) {
+    // The tensor base is 64-byte aligned. The tag and padding take up to 128 bytes.
+    const size_t raw = ggml_nbytes(tensor);
+    return raw + f32_repack_alignment + raw / sizeof(float) * sizeof(uint16_t);
+}
+
+int repack_f32(ggml_tensor * tensor, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(tensor));
+    std::memmove(tensor->data, data, size);
+    auto * tag = f32_repack_tag(tensor);
+    std::memset(tag, 0, sizeof(uint32_t));
+    const auto * original = static_cast<const uint8_t *>(tensor->data);
+    auto * packed = f32_repacked_data(tensor);
+    for (size_t i = 0; i < size / sizeof(float); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, original + i * sizeof(float), sizeof(bits));
+        if ((bits & 0xffffu) != 0 || (bits & 0x7f800000u) == 0x7f800000u) {
+            return 0;
+        }
+        packed[i] = uint16_t(bits >> 16);
+    }
+    std::memcpy(tag, &f32_repack_tag_value, sizeof(f32_repack_tag_value));
+    return 0;
+}
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+static const uint16_t * f32_repacked_weights(const ggml_tensor * tensor) {
+    uint32_t tag;
+    std::memcpy(&tag, f32_repack_tag(tensor), sizeof(tag));
+    return tag == f32_repack_tag_value ? f32_repacked_data(tensor) : nullptr;
+}
+#endif
+
+static constexpr size_t bf16_block_cols = 128;
+
+static uint16_t * bf16_repacked_data(const ggml_tensor * tensor) {
+    const uintptr_t end = reinterpret_cast<uintptr_t>(tensor->data) + ggml_nbytes(tensor);
+    return reinterpret_cast<uint16_t *>(GGML_PAD(end, 128));
+}
+
+size_t repack_size_bf16(const ggml_tensor * tensor) {
+    // Keep the original weights and reserve padding for 128-byte alignment.
+    return ggml_nbytes(tensor) * 2 + 127;
+}
+
+int repack_bf16(ggml_tensor * weight, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(weight));
+    std::memmove(weight->data, data, size);
+    const auto * original = static_cast<const uint16_t *>(weight->data);
+    auto * packed = bf16_repacked_data(weight);
+    const size_t k = weight->ne[0];
+    for (size_t col = 0; col < (size_t) weight->ne[1]; col += bf16_block_cols) {
+        for (size_t i = 0; i < k; ++i) {
+            for (size_t lane = 0; lane < bf16_block_cols; ++lane) {
+                packed[col*k + i*bf16_block_cols + lane] = original[(col + lane)*k + i];
+            }
+        }
+    }
+    return 0;
+}
+
 // Generic CPU MUL_MAT fallback. This follows ggml_compute_forward_mul_mat:
 // source-1 is quantized to the source-0 dot type in the shared spert
 // workspace, then the CPU type-trait dot kernel computes tiled output chunks.
-void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
+void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repacked_weights) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -544,6 +619,18 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
     ctx.sync();
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 &&
+        src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && ne11 == 1) {
+        if (const auto * packed = f32_repacked_weights(src0)) {
+            rvv::forward_mul_mat_f32_rvv(ctx, dst, packed);
+            return;
+        }
+    }
+    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 &&
+        src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_BF16 && ne11 == 1) {
+        rvv::forward_mul_mat_bf16_rvv(ctx, dst, bf16_repacked_data(src0), bf16_block_cols, wdata, row_size);
+        return;
+    }
     if (__riscv_vlenb() == 128 &&
         src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
         vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1 && ne11 >= 8) {

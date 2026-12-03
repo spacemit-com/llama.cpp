@@ -871,9 +871,8 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                       size_t                size) {
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
-    // Quantized tensors with tensor traits are physically repacked, so they
-    // must be uploaded atomically. Plain tensors preserve the ggml layout and
-    // support the partial writes used by test-backend-ops and graph inputs.
+    // Repacked tensors require a complete upload. Tensors without a repack trait
+    // can be updated byte by byte.
     if (tensor->extra) {
         GGML_ASSERT(offset == 0);
         GGML_ASSERT(size == ggml_nbytes(tensor));

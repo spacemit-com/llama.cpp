@@ -31,6 +31,126 @@
 
 namespace spacemit_kernels::rvv {
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+__attribute__((noinline)) static void vec_dot_f32_columns(
+        int n, float * out0, float * out1, const float * shared_rhs, const uint16_t * weight0, const uint16_t * weight1) {
+    float sum0, sum1;
+    // Four m8 groups fill all registers; explicit scheduling avoids compiler vector spills.
+    // Keep the native dot's lane grouping, tail retention and max-VL reduction.
+    asm volatile(
+        "vsetvli t0, zero, e32, m8, tu, ma\n\t"
+        "vmv.v.i v0, 0\n\t"
+        "vmv.v.i v8, 0\n\t"
+        "blez %[n], 2f\n\t"
+        "1:\n\t"
+        "vsetvli t0, %[n], e32, m8, tu, ma\n\t"
+        "vle32.v v16, (%[w])\n\t"
+        "vle16.v v28, (%[y0])\n\t"
+        "vzext.vf2 v24, v28\n\t"
+        "vsll.vi v24, v24, 16\n\t"
+        "vfmacc.vv v0, v16, v24\n\t"
+        "vle16.v v28, (%[y1])\n\t"
+        "vzext.vf2 v24, v28\n\t"
+        "vsll.vi v24, v24, 16\n\t"
+        "vfmacc.vv v8, v16, v24\n\t"
+        "slli t1, t0, 2\n\t"
+        "add %[w], %[w], t1\n\t"
+        "slli t1, t0, 1\n\t"
+        "add %[y0], %[y0], t1\n\t"
+        "add %[y1], %[y1], t1\n\t"
+        "sub %[n], %[n], t0\n\t"
+        "bnez %[n], 1b\n\t"
+        "2:\n\t"
+        "vsetivli zero, 1, e32, m1, ta, ma\n\t"
+        "vmv.v.i v16, 0\n\t"
+        "vsetvli t0, zero, e32, m8, tu, ma\n\t"
+        "vfredusum.vs v0, v0, v16\n\t"
+        "vfredusum.vs v8, v8, v16\n\t"
+        "vfmv.f.s %[s0], v0\n\t"
+        "vfmv.f.s %[s1], v8\n\t"
+        : [n] "+&r" (n), [w] "+&r" (shared_rhs), [y0] "+&r" (weight0), [y1] "+&r" (weight1),
+          [s0] "=f" (sum0), [s1] "=f" (sum1)
+        :
+        : "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+    *out0 = 0.0f + sum0;
+    *out1 = 0.0f + sum1;
+}
+
+void forward_mul_mat_f32_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst, const uint16_t * packed) {
+    const ggml_tensor * src1 = dst->src[1];
+    const int64_t k = src1->ne[0];
+    const int64_t n = dst->ne[0];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    const size_t nb12 = src1->nb[2];
+    const size_t nb13 = src1->nb[3];
+    const size_t nb2 = dst->nb[2];
+    const size_t nb3 = dst->nb[3];
+
+    const int64_t per_thread = (n + ctx.nth - 1) / ctx.nth;
+    const int64_t begin = per_thread * ctx.ith;
+    const int64_t end = std::min(n, begin + per_thread);
+    for (int64_t i3 = 0; i3 < ne13; ++i3) {
+        for (int64_t i2 = 0; i2 < ne12; ++i2) {
+            const auto * rhs = (const float *) ((const char *) src1->data + i2 * nb12 + i3 * nb13);
+            auto * output = (float *) ((char *) dst->data + i2 * nb2 + i3 * nb3);
+            for (int64_t col = begin; col < end; col += 2) {
+                const int64_t second = col + 1 < end ? col + 1 : col;
+                float unused;
+                vec_dot_f32_columns(k, output + col, col + 1 < end ? output + second : &unused,
+                    rhs, packed + col * k, packed + second * k);
+            }
+        }
+    }
+}
+
+static inline float bf16_exact(uint16_t v) {
+    uint32_t bits = uint32_t(v) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// Repacked weights retain the original BF16 values. Each vector lane computes one
+// output with the same rounded F32 products and K-ordered F64 additions as CPU.
+__attribute__((noinline)) static void vec_dot_bf16_columns(
+        int k, int columns, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
+    const size_t vl = __riscv_vsetvl_e32m4(columns);
+    vfloat64m8_t sum = __riscv_vfmv_v_f_f64m8(0.0, vl);
+    for (int i = 0; i < k; ++i) {
+        const vuint16m2_t packed = __riscv_vle16_v_u16m2(packed_weights + i*columns, vl);
+        const vuint32m4_t bits = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(packed, vl), 16, vl);
+        const vfloat32m4_t weight = __riscv_vreinterpret_v_u32m4_f32m4(bits);
+        const vfloat32m4_t product = __riscv_vfmul_vf_f32m4(weight, bf16_exact(rhs[i]), vl);
+        sum = __riscv_vfwadd_wv_f64m8(sum, product, vl);
+    }
+    __riscv_vse32_v_f32m4(out, __riscv_vfncvt_f_f_w_f32m4(sum, vl), vl);
+}
+
+void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
+                              const uint16_t * packed_weights, size_t block_cols,
+                              const char * rhs_data, size_t rhs_row_size) {
+    const size_t k = dst->src[0]->ne[0];
+    const size_t n = dst->ne[0];
+    const size_t batches2 = dst->ne[2];
+    const size_t batches3 = dst->ne[3];
+    const size_t nb2 = dst->nb[2];
+    const size_t nb3 = dst->nb[3];
+
+    const size_t tiles = n / block_cols;
+    for (size_t job = ctx.ith; job < tiles * batches2 * batches3; job += ctx.nth) {
+        const size_t col = (job % tiles) * block_cols;
+        const size_t batch = job / tiles;
+        const auto * rhs = reinterpret_cast<const uint16_t *>(rhs_data + batch * rhs_row_size);
+        auto * row = static_cast<char *>(dst->data) + (batch % batches2) * nb2 + (batch / batches2) * nb3;
+        vec_dot_bf16_columns(k, block_cols, packed_weights + col * k, rhs, reinterpret_cast<float *>(row) + col);
+    }
+}
+#endif
+
 namespace {
 
 using namespace detail;
