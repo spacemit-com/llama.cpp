@@ -2586,10 +2586,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
                 cur->op == GGML_OP_NONE && (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
                 cur->ne[0] == 1536 && cur->ne[1] == 8960 &&
                 cur->ne[2] == 1 && cur->ne[3] == 1 && ggml_is_contiguous(cur)) {
-                const size_t len = std::strlen(cur->name);
-                if (len >= 7 && std::strcmp(cur->name + len - 7, ".weight") == 0) {
-                    return &ggml::cpu::riscv64_spacemit::bf16_impl;
-                }
+                return &ggml::cpu::riscv64_spacemit::bf16_impl;
             }
 #endif
             break;
@@ -2743,8 +2740,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
                 if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
                     !cur->view_src && cur->op == GGML_OP_NONE && (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
                     ggml_n_dims(cur) == 2 && ggml_is_contiguous(cur) &&
-                    ((cur->ne[0] == 256 && cur->ne[1] == 1536) || (cur->ne[0] == 1536 && cur->ne[1] == 256)) &&
-                    nl >= 7 && strcmp(cur->name + nl - 7, ".weight") == 0) {
+                    ((cur->ne[0] == 256 && cur->ne[1] == 1536) || (cur->ne[0] == 1536 && cur->ne[1] == 256))) {
                     return &ggml::cpu::riscv64_spacemit::f32_impl;
                 }
 #endif
