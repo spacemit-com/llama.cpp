@@ -2583,8 +2583,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_BF16:
 #if defined(RISCV64_SPACEMIT_IME2)
             if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && !cur->view_src &&
-                cur->op == GGML_OP_NONE && (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
-                cur->ne[0] == 1536 && cur->ne[1] == 8960 &&
+                cur->op == GGML_OP_NONE &&
+                (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                 (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                cur->ne[0] > 0 && cur->ne[1] > 0 && cur->ne[1] % 128 == 0 &&
                 cur->ne[2] == 1 && cur->ne[3] == 1 && ggml_is_contiguous(cur)) {
                 return &ggml::cpu::riscv64_spacemit::bf16_impl;
             }
@@ -2738,9 +2740,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
                     return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_f32_as_q8_0>();
                 }
                 if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
-                    !cur->view_src && cur->op == GGML_OP_NONE && (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
-                    ggml_n_dims(cur) == 2 && ggml_is_contiguous(cur) &&
-                    ((cur->ne[0] == 256 && cur->ne[1] == 1536) || (cur->ne[0] == 1536 && cur->ne[1] == 256))) {
+                    !cur->view_src && cur->op == GGML_OP_NONE &&
+                    (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                     (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                    cur->ne[0] > 0 && cur->ne[1] > 0 && ggml_is_matrix(cur) && ggml_is_contiguous(cur)) {
                     return &ggml::cpu::riscv64_spacemit::f32_impl;
                 }
 #endif
@@ -2912,7 +2915,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
         case GGML_OP_MUL_MAT:
-            if (op->src[0] && op->src[1] && ggml_n_dims(op->src[0]) == 2 &&
+            if (op->src[0] && op->src[1] &&
+                (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
                 op->src[1]->type == GGML_TYPE_F32) {
                 const auto * traits = static_cast<const ggml::spacemit::tensor_traits_base *>(op->src[0]->extra);
                 if (traits) return traits;

@@ -871,6 +871,12 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                       size_t                size) {
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
+    if (!tensor->extra && (tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_F32) &&
+        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        tensor->extra =
+            (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
+    }
+
     // Repacked tensors require a complete upload. Tensors without a repack trait
     // can be updated byte by byte.
     if (tensor->extra) {

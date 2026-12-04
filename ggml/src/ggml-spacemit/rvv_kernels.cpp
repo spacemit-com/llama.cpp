@@ -33,7 +33,7 @@ namespace spacemit_kernels::rvv {
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
 __attribute__((noinline)) static void vec_dot_f32_columns(
-        int n, float * out0, float * out1, const float * shared_rhs, const uint16_t * weight0, const uint16_t * weight1) {
+        int64_t n, float * out0, float * out1, const float * shared_rhs, const uint16_t * weight0, const uint16_t * weight1) {
     float sum0, sum1;
     // Four m8 groups fill all registers; explicit scheduling avoids compiler vector spills.
     // Keep the native dot's lane grouping, tail retention and max-VL reduction.
@@ -117,10 +117,10 @@ static inline float bf16_exact(uint16_t v) {
 // Repacked weights retain the original BF16 values. Each vector lane computes one
 // output with the same rounded F32 products and K-ordered F64 additions as CPU.
 __attribute__((noinline)) static void vec_dot_bf16_columns(
-        int k, int columns, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
+        size_t k, size_t columns, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
     const size_t vl = __riscv_vsetvl_e32m4(columns);
     vfloat64m8_t sum = __riscv_vfmv_v_f_f64m8(0.0, vl);
-    for (int i = 0; i < k; ++i) {
+    for (size_t i = 0; i < k; ++i) {
         const vuint16m2_t packed = __riscv_vle16_v_u16m2(packed_weights + i*columns, vl);
         const vuint32m4_t bits = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(packed, vl), 16, vl);
         const vfloat32m4_t weight = __riscv_vreinterpret_v_u32m4_f32m4(bits);
