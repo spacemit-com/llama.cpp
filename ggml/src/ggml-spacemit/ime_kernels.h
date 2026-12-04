@@ -243,6 +243,14 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                         size_t           ldc,
                                         bool             accumulate = false);
 
+// Pack row-major F16 rows into IME2 [K/8][panel rows][8] panels.
+void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
+                    int rows, int depth, int panel_rows);
+
+// Decode QK: full M8/N32, packed K8 panels, row-major F32 output.
+void fa_qk_f16f16f32_m8n32(size_t depth, const _Float16 * b, const _Float16 * a,
+                           float * out, size_t ldc);
+
 // Flash-attention PV: K64/N32 packed operands, direct F32 accumulation into valid M rows.
 void fa_pv_f16f16f32_m16n32_k64_accumulate(const _Float16 * b_f16_k8,
                                             _Float16 *       a_f16_k8,
