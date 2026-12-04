@@ -1949,12 +1949,13 @@ void gemm_kernel_i8i4_m1(const uint8_t * quant_a_ptr,
 
 // A stores (dA, -sum(qA), qA); B has a uint8 zero point per row and K32 block.
 // Compute dot(qA,qB) - zpB*sum(qA) in INT32 before applying FP32 scales.
-template <bool fixed_8>
+template <bool fixed_8, bool expanded_a = false>
 static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
                            float *         c_ptr,
                            size_t          count_n,
-                           size_t          k_blks) {
+                           size_t          k_blks,
+                           const uint8_t * expanded = nullptr) {
     using block_type = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
     constexpr size_t a_sum_off     = sizeof(float);
     constexpr size_t a_data_off    = a_sum_off + sizeof(int16_t);
@@ -1969,7 +1970,11 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "mv t4, %[NBLKS]\n\t"
             "vsetvli t0, x0, e32, m1\n\t"
             "mv s2, %[pA]\n\t"
+            ".if %[expanded_a]\n\t"
+            "mv s3, %[pExpanded]\n\t"
+            ".else\n\t"
             "addi s3, %[pA], %[a_data_off]\n\t"
+            ".endif\n\t"
             "mv s5, %[pB]\n\t"
             "mv s6, %[pC]\n\t"
             "vxor.vv v2, v0, v0\n\t"
@@ -1977,16 +1982,23 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "Q4_AFFINE_GEMV_K%=:\n\t"
             "vsetvli t0, x0, e8, m1\n\t"
             "vl4r.v v4, (s5)\n\t"
+            ".if %[expanded_a]\n\t"
+            "vl4r.v v8, (s3)\n\t"
+            "addi s3, s3, 512\n\t"
+            ".else\n\t"
             "vsetvli t0, x0, e8, mf4\n\t"
             "vle8.v v3, (s3)\n\t"
             "addi s3, s3, %[a_block_bytes]\n\t"
+            ".endif\n\t"
             "flw f0, (s2)\n\t"
             "lh t2, %[a_sum_off](s2)\n\t"
             "addi s2, s2, %[a_block_bytes]\n\t"
+            ".if !%[expanded_a]\n\t"
             "vsetvli t0, x0, e8, m1\n\t"
             "vsrl.vi v24, v3, 4\n\t"
             "vnpack4.vv v8, v3, v3, 3\n\t"
             "vnpack4.vv v10, v24, v24, 3\n\t"
+            ".endif\n\t"
             "vsetvli t0, x0, e32, m1\n\t"
             "vxor.vv v16, v16, v16\n\t"
             "vxor.vv v18, v18, v18\n\t"
@@ -2031,6 +2043,7 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "vse32.v v2, (s6)\n\t"
             :
             : [BCK] "r"(k_blks), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(b), [pC] "r"(c),
+              [expanded_a] "i"(expanded_a), [pExpanded] "r"(expanded),
               [block_bytes] "i"(sizeof(block_type)), [fixed_8] "i"(fixed_8),
               [b_scale_off] "i"(offsetof(block_type, scale)), [a_sum_off] "i"(a_sum_off),
               [a_data_off] "i"(a_data_off), [a_block_bytes] "i"(a_block_bytes)
@@ -2045,6 +2058,32 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * a, const uint8_t * b, float * c, si
 
 void gemm_kernel_i8i4_m1_q40(const uint8_t * a, const uint8_t * b, float * c, size_t n, size_t k) {
     gemm_kernel_i8i4_m1_q4<true>(a, b, c, n, k);
+}
+
+void expand_q8_gemv_a(const uint8_t * a, uint8_t * expanded, size_t k_blks) {
+    for (size_t k = 0; k < k_blks; ++k) {
+        const uint8_t * q = a + k * 38 + 6;
+        uint8_t * out = expanded + k * 512;
+        __asm__ volatile(
+            "vsetvli t0, x0, e8, mf4\n\t"
+            "vle8.v v3, (%[q])\n\t"
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vsrl.vi v24, v3, 4\n\t"
+            "vnpack4.vv v8, v3, v3, 3\n\t"
+            "vnpack4.vv v10, v24, v24, 3\n\t"
+            "vs4r.v v8, (%[out])\n\t"
+            : : [q] "r"(q), [out] "r"(out) : "t0", "memory");
+    }
+}
+
+void gemm_kernel_i8i4_m1_q40_expanded(const uint8_t * a, const uint8_t * b, float * c,
+                                    size_t n, size_t k, const uint8_t * expanded) {
+    gemm_kernel_i8i4_m1_q4<true, true>(a, b, c, n, k, expanded);
+}
+
+void gemm_kernel_i8i4_m1_q41_expanded(const uint8_t * a, const uint8_t * b, float * c,
+                                    size_t n, size_t k, const uint8_t * expanded) {
+    gemm_kernel_i8i4_m1_q4<false, true>(a, b, c, n, k, expanded);
 }
 
 // Interleave existing GEMV blocks rather than quantizing a second time. Each

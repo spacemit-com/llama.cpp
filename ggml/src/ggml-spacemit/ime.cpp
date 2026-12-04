@@ -1986,7 +1986,7 @@ private:
             return true;
         }
 
-        // Decode quantizes A once; workers compute separate N32 tiles without TCM staging.
+        // Decode quantizes A once; workers compute separate N32 weight tiles.
         if (M == 1 && K % KB == 0) {
             constexpr size_t a_blk_len      = 32;
             const size_t     a_blk_stride   = spacemit_kernels::q8_blk_size(a_blk_len, true);
@@ -2007,6 +2007,27 @@ private:
 
                 ctx.sync();
 
+                uint8_t * expanded = nullptr;
+                if (K <= 2048 && N >= 1024 && k_blks <= tcm_size / 512) {
+                    expanded = reinterpret_cast<uint8_t *>(tcm_buffer);
+                    spacemit_kernels::ime2::expand_q8_gemv_a(quant_a, expanded, k_blks);
+                }
+                const auto expanded_gemv = Mode == q41_zero_point_mode::fixed_8
+                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40_expanded
+                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41_expanded;
+
+                const uint8_t * gemv_a = quant_a;
+                const size_t stage_offset = expanded ? GGML_PAD(k_blks * 512, 128) : 0;
+                if ((!expanded || Mode != q41_zero_point_mode::fixed_8) &&
+                    K >= 256 && N >= 256 && stage_offset <= tcm_size &&
+                    gemv_ws_needed <= tcm_size - stage_offset) {
+                    auto * local_a = reinterpret_cast<uint8_t *>(tcm_buffer) + stage_offset;
+                    // Retain the compact 38-byte layout and all scale/sum bits.
+                    // The optional expanded operand occupies a disjoint prefix.
+                    memcpy(local_a, quant_a, gemv_ws_needed);
+                    gemv_a = local_a;
+                }
+
                 const size_t b_row_stride = k_blks * ROW_PITCH;
                 constexpr size_t tile_cols = 32;
                 for (int64_t ni = (int64_t) ith * tile_cols; ni < (int64_t) N;
@@ -2014,7 +2035,11 @@ private:
                     const int64_t nb_real = std::min((int64_t) N - ni, (int64_t) tile_cols);
                     const uint8_t * b_row = b_src + ni * b_row_stride;
                     auto *          c_row = reinterpret_cast<float *>(out) + ni;
-                    gemv_func(quant_a, b_row, c_row, (size_t) nb_real, k_blks);
+                    if (expanded) {
+                        expanded_gemv(gemv_a, b_row, c_row, (size_t) nb_real, k_blks, expanded);
+                    } else {
+                        gemv_func(gemv_a, b_row, c_row, (size_t) nb_real, k_blks);
+                    }
                 }
                 return true;
             }
