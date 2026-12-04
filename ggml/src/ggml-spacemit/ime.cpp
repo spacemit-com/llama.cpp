@@ -1390,7 +1390,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 }
                 if (op->src[1]->type == GGML_TYPE_F32 &&
                     ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot != nullptr) {
-                    spacemit_kernels::scalar::forward_mul_mat(ctx, op);
+                    spacemit_kernels::scalar::forward_mul_mat(ctx, op, op->src[0]->extra == this);
                     return true;
                 }
                 return false;
@@ -1812,6 +1812,14 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         return 0;
     }
 };
+
+class tensor_traits_bf16 : public tensor_traits_common {
+    int repack(ggml_tensor * weight, const void * data, size_t size) const override {
+        return spacemit_kernels::scalar::repack_bf16(weight, data, size);
+    }
+};
+
+static const tensor_traits_bf16 bf16_impl;
 
 // Dense 2-D Q4 uses Q41Block/F16; MoE experts retain the integer path.
 static bool use_f16_link(const ggml_tensor * cur) {
@@ -2717,6 +2725,14 @@ static const auto & f16_traits() {
 // Impl By RVV
 static const tensor_traits_common               rvv_impl;
 
+class tensor_traits_f32 : public tensor_traits_common {
+    int repack(ggml_tensor * t, const void * data, size_t size) const override {
+        return spacemit_kernels::scalar::repack_f32(t, data, size);
+    }
+};
+
+static const tensor_traits_f32 f32_impl;
+
 }  // namespace ggml::cpu::riscv64_spacemit
 
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -2771,6 +2787,18 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
     using ggml::cpu::riscv64_spacemit::traits_instance;
 
     switch (cur->type) {
+        case GGML_TYPE_BF16:
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && !cur->view_src &&
+                cur->op == GGML_OP_NONE &&
+                (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                 (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                cur->ne[0] > 0 && cur->ne[1] > 0 && cur->ne[1] % 128 == 0 &&
+                cur->ne[2] == 1 && cur->ne[3] == 1 && ggml_is_contiguous(cur)) {
+                return &ggml::cpu::riscv64_spacemit::bf16_impl;
+            }
+#endif
+            break;
         case GGML_TYPE_Q2_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -2922,6 +2950,13 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
                     (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
                     return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_f32_as_q8_0>();
                 }
+                if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+                    !cur->view_src && cur->op == GGML_OP_NONE &&
+                    (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                     (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                    cur->ne[0] > 0 && cur->ne[1] > 0 && ggml_is_matrix(cur) && ggml_is_contiguous(cur)) {
+                    return &ggml::cpu::riscv64_spacemit::f32_impl;
+                }
 #endif
             }
             break;
@@ -2951,6 +2986,13 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
 
     const size_t blck_size = ggml_blck_size(tensor->type);
     if (blck_size == 1) {
+        if (tensor->type == GGML_TYPE_BF16 && ggml_spacemit_get_optimal_repack_type(tensor)) {
+            return spacemit_kernels::scalar::repack_size_bf16(tensor);
+        }
+        if (tensor->type == GGML_TYPE_F32 && ggml_spacemit_get_optimal_repack_type(tensor) ==
+                &ggml::cpu::riscv64_spacemit::f32_impl) {
+            return spacemit_kernels::scalar::repack_size_f32(tensor);
+        }
         return plain_nbytes();
     }
 
@@ -3092,7 +3134,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
         case GGML_OP_MUL_MAT:
-            if (op->src[0] && op->src[1] && ggml_n_dims(op->src[0]) == 2 &&
+            if (op->src[0] && op->src[1] &&
+                (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
                 op->src[1]->type == GGML_TYPE_F32) {
                 const auto * traits = static_cast<const ggml::spacemit::tensor_traits_base *>(op->src[0]->extra);
                 if (traits) return traits;
