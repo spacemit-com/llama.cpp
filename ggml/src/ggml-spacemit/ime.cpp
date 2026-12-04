@@ -643,9 +643,11 @@ private:
                 }
             }
         } else if (tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size) {
+            constexpr int64_t staged_n_cols = NB_COLS;
+            const int64_t staged_b_bytes = staged_n_cols * row_stride_b;
             uint8_t * a_row = quant_a_buffer;
             uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
-            if ((gemm_workspace_size + per_nb_cols_wsize) <= tcm_buffer_size) {
+            if ((gemm_workspace_size + staged_b_bytes) <= tcm_buffer_size) {
                 a_row = (uint8_t *) tcm_buffer;
                 b_col = reinterpret_cast<uint8_t *>(tcm_buffer) + gemm_workspace_size;
             }
@@ -670,13 +672,22 @@ private:
 
             const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
 
-            const int64_t ni0     = (int64_t) ith * NB_COLS;
+            const auto staged_columns = [](int64_t count) {
+                if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> || std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                    // K blocks interleave all N32 rows. A partial output tile
+                    // still needs every packed K block, including padded rows.
+                    return (int64_t) GGML_PAD(count, NB_COLS);
+                } else {
+                    return count;
+                }
+            };
+            const int64_t ni0     = (int64_t) ith * staged_n_cols;
             const bool    active0 = ni0 < gemm_n;
-            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, (int64_t) NB_COLS) : 0;
+            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, staged_n_cols) : 0;
 
             if (ith % 2 == 0 && active0) {
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                staged_columns(nb0) * row_stride_b);
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
@@ -691,15 +702,15 @@ private:
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                staged_columns(nb0) * row_stride_b);
             }
 
-            const int64_t base_start = (int64_t) (ith & ~1) * NB_COLS;
-            const int64_t lane_off   = (int64_t) (ith & 1) * NB_COLS;
-            for (int64_t base = base_start; base < gemm_n; base += NB_COLS * nth) {
+            const int64_t base_start = (int64_t) (ith & ~1) * staged_n_cols;
+            const int64_t lane_off   = (int64_t) (ith & 1) * staged_n_cols;
+            for (int64_t base = base_start; base < gemm_n; base += staged_n_cols * nth) {
                 const int64_t ni      = base + lane_off;
                 const bool    active  = ni < gemm_n;
-                const int64_t nb_real = active ? std::min(gemm_n - ni, (int64_t) NB_COLS) : 0;
+                const int64_t nb_real = active ? std::min(gemm_n - ni, staged_n_cols) : 0;
 
                 if (has_pair && ith % 2 != 0) {
                     spine_barrier_wait(cur_barrier);
@@ -720,19 +731,21 @@ private:
 
                         rows_remaining -= rows_handled;
                     }
+
                 }
 
                 if (has_pair && ith % 2 == 0) {
                     spine_barrier_wait(cur_barrier);
                 }
 
-                const int64_t next_ni = ni + NB_COLS * nth;
+                const int64_t next_ni = ni + staged_n_cols * nth;
                 if (next_ni < gemm_n) {
-                    const int64_t next_nb = std::min(gemm_n - next_ni, (int64_t) NB_COLS);
+                    const int64_t next_nb = std::min(gemm_n - next_ni, staged_n_cols);
                     spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + next_ni * row_stride_b,
-                                                    next_nb * row_stride_b);
+                                                    staged_columns(next_nb) * row_stride_b);
                 }
             }
+
         } else {
             const int64_t task_count_m = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
             const int64_t task_count_n = spacemit_kernels::div_round_up(gemm_n, gemm_n_stride);
