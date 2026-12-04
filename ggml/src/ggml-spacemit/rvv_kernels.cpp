@@ -1025,6 +1025,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                         }
                     }
                     if (all_visible) {
+#if defined(RISCV64_SPACEMIT_IME2)
                         if (decode_m8) {
                             const char * tile_src = k_data_row + ic * nbk1;
                             if (k_stage) {
@@ -1032,7 +1033,9 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                                 tile_src = k_stage;
                             }
                             ime2::fa_pack_f16_k8(k_tile_pack, tile_src, nbk1, ic_tile_step, DK, 32);
-                        } else {
+                        } else
+#endif
+                        {
                             rvv_transposed_s16_mn_to_nm((int8_t *) k_tile_pack, k_tile_byte_stride,
                                                        (int8_t *) k_data_row + ic * nbk1, nbk1, ic_tile_step, DK);
                         }
