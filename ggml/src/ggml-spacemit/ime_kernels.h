@@ -142,6 +142,10 @@ size_t gemm_i8i4_k256(a_pack          ap,
                       size_t          k_blks,
                       size_t          ldc);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+void q6_compact_dot_tile(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks);
+#endif
+
 size_t gemm_i8i8_k32(a_pack          ap,
                      size_t          blk_len,
                      const uint8_t * quant_a_ptr,

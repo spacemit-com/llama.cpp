@@ -846,6 +846,9 @@ static void * ggml_backend_spacemit_buffer_get_base(ggml_backend_buffer_t buffer
 
 static enum ggml_status ggml_backend_spacemit_buffer_init_tensor(ggml_backend_buffer_t buffer,
                                                                    ggml_tensor *         tensor) {
+    if (!ggml_spacemit_q6_compact_view_supported(tensor)) {
+        GGML_ABORT("SPACEMIT: unsupported view into compact Q6_K tensor %s", tensor->name);
+    }
     tensor->extra =
         (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
 

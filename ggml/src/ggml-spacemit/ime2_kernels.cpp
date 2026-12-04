@@ -4164,6 +4164,85 @@ static void gemm_kernel_i8i8_m4(const uint8_t * quant_a_ptr,
     }
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+#define Q6_DOT_HALF(A) \
+    "vl1r.v v12, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vl1r.v v13, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vl1r.v v14, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vsetvli t0, zero, e8, m1, ta, ma\n\t" \
+    "vsra.vi v8, v12, 2\n\t" \
+    "vsra.vi v9, v13, 2\n\t" \
+    "vsra.vi v10, v14, 2\n\t" \
+    "vsll.vi v11, v14, 6\n\t" \
+    "vand.vi v15, v13, 3\n\t" \
+    "vsll.vi v15, v15, 4\n\t" \
+    "vor.vv v11, v11, v15\n\t" \
+    "vand.vi v15, v12, 3\n\t" \
+    "vsll.vi v15, v15, 2\n\t" \
+    "vor.vv v11, v11, v15\n\t" \
+    "vsra.vi v11, v11, 2\n\t" \
+    "vsetvli t0, zero, e8, mf4, ta, ma\n\t" \
+    "vle8.v v5, (%[b])\n\t" \
+    "addi %[b], %[b], 32\n\t" \
+    "vsetvli t0, zero, e32, m1, ta, ma\n\t" \
+    "vxor.vv v16, v16, v16\n\t" \
+    "vxor.vv v18, v16, v16\n\t" \
+    "vxor.vv v20, v16, v16\n\t" \
+    "vxor.vv v22, v16, v16\n\t" \
+    "vmadot v16, " A ", v8, i8\n\t" \
+    "vmadot v18, " A ", v9, i8\n\t" \
+    "vmadot v20, " A ", v10, i8\n\t" \
+    "vmadot v22, " A ", v11, i8\n\t" \
+    "vpack.vv v24, v16, v18, 2\n\t" \
+    "vpack.vv v26, v20, v22, 2\n\t" \
+    "vpack.vv v16, v24, v26, 3\n\t" \
+    "vsext.vf4 v6, v5\n\t"
+
+void q6_compact_dot_tile(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks) {
+    assert(k256_blocks > 0);
+    asm volatile(
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        "vmv.v.i v2, 0\n\t"
+        "1:\n\t"
+        "vsetvli t0, zero, e16, mf2, ta, ma\n\t"
+        "vle16.v v28, (%[b])\n\t"
+        "vfwcvt.f.f.v v30, v28\n\t"
+        "addi %[b], %[b], 64\n\t"
+        "addi t3, %[b], 576\n\t"
+        "li t2, 8\n\t"
+        "2:\n\t"
+        "flw ft0, (%[a])\n\t"
+        "addi t1, %[a], 6\n\t"
+        "vsetvli t0, zero, e8, mf4, ta, ma\n\t"
+        "vle8.v v3, (t1)\n\t"
+        "addi %[a], %[a], 38\n\t"
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        "vslidedown.vi v4, v3, 4\n\t"
+        Q6_DOT_HALF("v3")
+        "vmul.vv v7, v16, v6\n\t"
+        Q6_DOT_HALF("v4")
+        "vmacc.vv v7, v16, v6\n\t"
+        "vfcvt.f.x.v v7, v7\n\t"
+        "vfmul.vf v1, v30, ft0\n\t"
+        "vfmacc.vv v2, v1, v7\n\t"
+        "addi t2, t2, -1\n\t"
+        "bnez t2, 2b\n\t"
+        "mv %[b], t3\n\t"
+        "addi %[n], %[n], -1\n\t"
+        "bnez %[n], 1b\n\t"
+        "vse32.v v2, (%[out])\n\t"
+        : [a] "+&r"(quant_a), [b] "+&r"(packed), [n] "+&r"(k256_blocks)
+        : [out] "r"(output)
+        : "memory", "t0", "t1", "t2", "t3", "ft0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",
+          "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v30");
+}
+#undef Q6_DOT_HALF
+#endif
+
 static void gemm_kernel_i8i8_m1(const uint8_t * quant_a_ptr,
                                 const uint8_t * quant_b_data,
                                 float *         c_ptr,
