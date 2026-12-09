@@ -3,15 +3,10 @@
 
 ## Build llama.cpp locally (for riscv64)
 
-The Linux build options and dependency versions below follow [the SpacemiT MTMD workflow](../.github/workflows/build-spacemit-mtmd.yml) and its [shared variables](../.github/variables.env). For the full SMT-enabled server build, including the ORT dependency, see [spacemit-mtmd.md](spacemit-mtmd.md).
-
 1. Prepare Toolchain For RISCV
-```bash
-wget https://github.com/spacemit-com/toolchain/releases/download/v1.1.2/spacemit-toolchain-linux-glibc-x86_64-v1.1.2.tar.xz
-mkdir -p spacemit_toolchain
-tar -xJf spacemit-toolchain-linux-glibc-x86_64-v1.1.2.tar.xz -C spacemit_toolchain --strip-components=1
-export RISCV_ROOT_PATH=${PWD}/spacemit_toolchain
-```
+~~~
+wget https://github.com/spacemit-com/toolchain/releases/download/v1.2.4/spacemit-toolchain-linux-glibc-x86_64-v1.2.4.tar.xz
+~~~
 
 2. Build
 Below is the build script: it requires utilizing RISC-V vector instructions for acceleration.
@@ -29,13 +24,17 @@ export SPERT_DIR=${PWD}/spine-runtime.riscv64.0.6.3
 
 The backend detects the IME (`.vmadot`) instructions your compiler supports and sets
 `RISCV64_SPACEMIT_IME_SPEC` (`RISCV64_SPACEMIT_IME1` / `RISCV64_SPACEMIT_IME2`) automatically.
-The CI configuration also enables `-DGGML_CPU_RISCV64_SPACEMIT=ON` for the existing SpacemiT CPU kernels; this can be used together with the standalone backend.
-Compiler configurations are defined in `cmake/riscv64-spacemit-linux-gnu-gcc.cmake`, which uses `RISCV_ROOT_PATH` to locate the toolchain.
+`-DGGML_CPU_RISCV64_SPACEMIT` is the legacy in-CPU path and is deprecated: when `GGML_SPACEMIT=ON`
+is set, it is disabled automatically (do not enable both). Compiler configurations are defined in
+the `riscv64-spacemit-linux-gnu-gcc.cmake` file. Please ensure you have installed the RISC-V compiler
+and set the environment variable via `export RISCV_ROOT_PATH={your_compiler_path}`.
 ```bash
+
 cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SPACEMIT=ON \
     -DGGML_CPU_RISCV64_SPACEMIT=ON \
+    -DSPERT_DIR=${SPERT_DIR} \
     -DGGML_CPU_REPACK=OFF \
     -DGGML_OPENMP=OFF \
     -DLLAMA_CURL=OFF \
@@ -45,13 +44,14 @@ cmake -B build \
     -DGGML_RV_ZICBOP=ON \
     -DGGML_RV_ZIHINTPAUSE=ON \
     -DGGML_RV_ZBA=ON \
-    -DCMAKE_INSTALL_PREFIX=build/installed \
     -DCMAKE_TOOLCHAIN_FILE=${PWD}/cmake/riscv64-spacemit-linux-gnu-gcc.cmake \
-    -DSPERT_DIR=${SPERT_DIR}
+    -DCMAKE_INSTALL_PREFIX=build/installed
 
-cmake --build build --parallel "$(nproc)" --config Release
+cmake --build build --parallel $(nproc) --config Release
 
-cmake --install build --config Release
+pushd build
+make install
+popd
 ```
 
 ## Simulation
