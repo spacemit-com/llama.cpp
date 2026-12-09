@@ -3090,17 +3090,10 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
         case SPACEMIT_OP_SSM_CONV_PERSISTENT:
-            spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
-            return true;
-        case SPACEMIT_OP_SSM_CONV_STATE_STORE:
-            spacemit_kernels::rvv::forward_ssm_conv_state_store(ctx, node.extra_dsts[0], node.node);
-            return true;
-        case SPACEMIT_OP_GDN_STATE_GATHER:
-            spacemit_kernels::rvv::forward_gdn_state_gather(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
+            spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
             return true;
         case SPACEMIT_OP_GDN_STATE_STORE:
-            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1],
-                                                           node.kernel_params[0] != 0);
+            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0]);
             return true;
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)

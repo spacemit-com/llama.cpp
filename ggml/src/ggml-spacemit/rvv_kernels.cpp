@@ -4249,7 +4249,7 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
 }
 
 void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
-                             const float * state_input, float * state_output, bool cache_only) {
+                             float * state_output) {
     const ggml_tensor * src_q     = op->src[0];
     const ggml_tensor * src_k     = op->src[1];
     const ggml_tensor * src_v     = op->src[2];
@@ -4273,8 +4273,8 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float *       attn_out_base       = (float *) op->data;
-    float *       state_out_base      = cache_only ? state_output : attn_out_base + attn_score_elems;
-    const float * state_in_base       = state_input ? state_input : (const float *) src_state->data;
+    float *       state_out_base      = state_output ? state_output : attn_out_base + attn_score_elems;
+    const float * state_in_base       = (const float *) src_state->data;
 
     const float scale = 1.0f / sqrtf((float) S_v);
     // Scalar GDN uses g[0]; KDA supplies one gate per state column.
@@ -4461,12 +4461,6 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         if (transposed && K == 1) {
             gdn_transpose(S_v, S_v, s_out, S_v, state_out_base + (iv3 * H + iv1) * S_v * S_v, S_v);
         }
-        if (state_output && state_output != state_out_base) {
-            // Publish this head to the persistent cache without eliding the
-            // original tail, which can be read from another scheduler split.
-            const int64_t offset = (iv3 * H + iv1) * S_v * S_v;
-            memcpy(state_output + offset, state_out_base + offset, S_v * S_v * sizeof(float));
-        }
     }
 }
 
@@ -4479,14 +4473,9 @@ static bool gdn_state_ranges_overlap(const void * a, size_t na, const void * b, 
     return x <= y ? y - x < na : x - y < nb;
 }
 
-static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * copy,
-                                   const ggml_tensor * gather) {
-    const int64_t heads = gdn->src[2]->ne[1];
-    if (heads != 16 && heads != 32) {
-        return false;
-    }
-    const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
-    if (!gdn->data || !copy->data || !gdn->src[5]->data ||
+static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * copy) {
+    const size_t state_bytes = ggml_nbytes(gdn->src[5]);
+    if (!gdn->data || !copy->data || copy->data != gdn->src[5]->data ||
         !ggml_is_contiguous(copy) || ggml_nbytes(copy) != state_bytes ||
         gdn_state_ranges_overlap(copy->data, state_bytes, gdn->data, ggml_nbytes(gdn))) {
         return false;
@@ -4497,32 +4486,13 @@ static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * 
             return false;
         }
     }
-    if (gather) {
-        if (!gather->src[0]->data || !gather->src[1]->data ||
-            gather->src[0]->data != copy->data || *(const int32_t *) gather->src[1]->data != 0 ||
-            gdn_state_ranges_overlap(copy->data, state_bytes, gather->src[1]->data, sizeof(int32_t))) {
-            return false;
-        }
-    } else if (gdn_state_ranges_overlap(copy->data, state_bytes, gdn->src[5]->data, state_bytes)) {
-        return false;
-    }
     return true;
 }
 
-void forward_gdn_state_gather(ggml::spacemit::context & ctx, ggml_tensor * gather,
-                              ggml_tensor * gdn, ggml_tensor * copy) {
-    if (!gdn_state_direct_valid(gdn, copy, gather)) {
-        forward_get_rows<float>(ctx, gather);
-    }
-}
-
-void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn,
-                             ggml_tensor * copy, ggml_tensor * gather, bool cache_only) {
-    const bool direct = gdn_state_direct_valid(gdn, copy, gather);
-    if (direct) {
+void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn, ggml_tensor * copy) {
+    if (gdn_state_direct_valid(gdn, copy)) {
         // Each head owns disjoint rows; the lookahead kernel loads each row before its store.
-        forward_gated_delta_net(ctx, gdn, gather ? (const float *) gather->src[0]->data : nullptr,
-                                (float *) copy->data, cache_only && gather);
+        forward_gated_delta_net(ctx, gdn, (float *) copy->data);
     } else {
         forward_gated_delta_net(ctx, gdn);
         ctx.sync();
@@ -5778,32 +5748,20 @@ static inline vfloat32m2_t ssm_conv_four_taps(vfloat32m2_t x0, vfloat32m2_t x1, 
 // ssm_conv fused with its concat(conv_states, transpose(qkv)) input: reads the conv state (d_conv - 1
 // columns per channel) and the untransposed qkv rows directly, so every token is one contiguous load across
 // channels instead of a strided gather. Same arithmetic order as forward_ssm_conv_f32 (bitwise identical).
-void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm,
-                                  ggml_tensor * copy, ggml_tensor * gather) {
+void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy) {
     ggml_tensor * cat = ssm->src[0];
     const ggml_tensor * q = cat->src[1];
     const ggml_tensor * w = ssm->src[1];
-    const ggml_tensor * cache = gather->src[0];
-    const ggml_tensor * index = gather->src[1];
+    const float * old = (const float *) cat->src[0]->data;
     const int64_t nr = ssm->ne[0];
     const size_t bytes = 3 * nr * sizeof(float);
-    const int32_t row = index->data ? *(const int32_t *) index->data : -1;
-    const float * old = row >= 0 && row < cache->ne[1] && cache->data ?
-        (const float *) ((const char *) cache->data + row * cache->nb[1]) : nullptr;
-    bool direct = old && copy->data && q->data && w->data && ssm->data &&
-        ggml_is_contiguous(copy) && ggml_nbytes(copy) == bytes && q->nb[1] == sizeof(float) &&
-        w->nb[1] == 4 * sizeof(float) &&
-        (old == copy->data || !gdn_state_ranges_overlap(old, bytes, copy->data, bytes));
-    for (const ggml_tensor * t : {q, w, index, static_cast<const ggml_tensor *>(ssm)}) {
-        direct = direct && t->data &&
-            !gdn_state_ranges_overlap(copy->data, bytes, t->data, ggml_nbytes(t)) &&
-            !gdn_state_ranges_overlap(old, bytes, t->data, ggml_nbytes(t));
+    bool direct = old && old == copy->data && ggml_is_contiguous(copy) && ggml_nbytes(copy) == bytes &&
+        q->nb[1] == sizeof(float) && w->nb[1] == 4 * sizeof(float);
+    for (const ggml_tensor * t : {q, w, static_cast<const ggml_tensor *>(ssm)}) {
+        direct = direct && t->data && !gdn_state_ranges_overlap(old, bytes, t->data, ggml_nbytes(t));
     }
     if (!direct) {
-        // Reconstruct the full original CONCAT before CPY. The gather output and both
-        // CONCAT inputs remain allocated through SSM for this conservative path.
-        forward_get_rows<float>(ctx, gather);
-        ctx.sync();
+        // The CONCAT inputs remain allocated through the convolution for this fallback.
         if (!forward_concat_dim0_transposed_f32(ctx, cat, 0)) {
             GGML_ABORT("ssm persistent fallback: unsupported concat");
         }
@@ -5832,42 +5790,6 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         state = __riscv_vset_v_f32m2_f32m2x3(state, 0, x1);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 1, x2);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 2, x3);
-        __riscv_vsseg3e32_v_f32m2x3((float *) copy->data + 3 * c, state, vl);
-        c += vl;
-    }
-}
-
-// The old gathered state remains live until SSM; only its persistent destination changes here.
-void forward_ssm_conv_state_store(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy) {
-    ggml_tensor * cat = ssm->src[0];
-    const ggml_tensor * st = cat->src[0];
-    const ggml_tensor * q = cat->src[1];
-    const int64_t nr = cat->ne[1];
-    const size_t state_bytes = 3 * nr * sizeof(float);
-    const bool direct = st->nb[1] == 3 * sizeof(float) && q->nb[1] == sizeof(float) &&
-        ggml_is_contiguous(copy) && ggml_nbytes(copy) == state_bytes && copy->data && st->data && q->data &&
-        !gdn_state_ranges_overlap(copy->data, state_bytes, st->data, ggml_nbytes(st)) &&
-        !gdn_state_ranges_overlap(copy->data, state_bytes, q->data, ggml_nbytes(q));
-    if (!direct) {
-        if (!forward_concat_dim0_transposed_f32(ctx, cat, 1)) {
-            GGML_ABORT("fused ssm state store: unsupported concat");
-        }
-        ctx.sync();
-        forward_cpy_strided_f32(ctx, copy);
-        return;
-    }
-    const int64_t dr = (nr + (int64_t) ctx.nth - 1) / (int64_t) ctx.nth;
-    const int64_t c0 = dr * (int64_t) ctx.ith;
-    const int64_t c1 = std::min(c0 + dr, nr);
-    for (int64_t c = c0; c < c1;) {
-        const size_t vl = __riscv_vsetvl_e32m2(c1 - c);
-        vfloat32m2x3_t state = __riscv_vlseg3e32_v_f32m2x3((const float *) st->data + 3 * c, vl);
-        const vfloat32m2_t s1 = __riscv_vget_v_f32m2x3_f32m2(state, 1);
-        const vfloat32m2_t s2 = __riscv_vget_v_f32m2x3_f32m2(state, 2);
-        const vfloat32m2_t x = __riscv_vle32_v_f32m2((const float *) q->data + c, vl);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 0, s1);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 1, s2);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 2, x);
         __riscv_vsseg3e32_v_f32m2x3((float *) copy->data + 3 * c, state, vl);
         c += vl;
     }

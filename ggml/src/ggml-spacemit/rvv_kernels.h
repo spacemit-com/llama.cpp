@@ -412,11 +412,8 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
 
 template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
-                             const float * state_input = nullptr, float * state_output = nullptr, bool cache_only = false);
-void forward_gdn_state_gather(ggml::spacemit::context & ctx, ggml_tensor * gather,
-                              ggml_tensor * gdn, ggml_tensor * copy);
-void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn,
-                             ggml_tensor * copy, ggml_tensor * gather, bool cache_only);
+                             float * state_output = nullptr);
+void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn, ggml_tensor * copy);
 // dim-0 concat of a contiguous src0 and a transposed src1 (channels contiguous), vectorized over rows;
 // writes columns >= col0 only
 bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tensor * op, int64_t col0);
@@ -424,9 +421,7 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
 bool forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 // ssm_conv reading its concat(conv_states, transpose(qkv)) inputs directly (fused conv)
 bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
-void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy,
-                                  ggml_tensor * gather);
-void forward_ssm_conv_state_store(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy);
+void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy);
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 
