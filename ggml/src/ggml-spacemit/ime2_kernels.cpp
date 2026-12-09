@@ -4741,14 +4741,14 @@ size_t gemm_i8i5_k32_rows(a_pack           ap,
 }
 
 // A/B use [K/8][M16|N32][K8]; the output is row-major FP32.
-void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        float *          c_ptr,
-                                        size_t           count_m,
-                                        size_t          count_n,
-                                        size_t           ldc,
-                                        bool             accumulate) {
+void detail::gemm_f32_tile(size_t           gemm_k,
+                           const _Float16 * b_f16_k8,
+                           const _Float16 * a_f16_k8,
+                           float *          c_ptr,
+                           size_t           count_m,
+                           size_t           count_n,
+                           size_t           ldc,
+                           bool             accumulate) {
     GGML_ASSERT(count_m > 0 && count_m <= 16);
     GGML_ASSERT(count_n > 0 && count_n <= 32);
     GGML_ASSERT(gemm_k > 0 && gemm_k % 8 == 0);
@@ -4757,19 +4757,19 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
     GGML_ASSERT(count_m == 16 || count_n == 32 || !accumulate);
 
     alignas(128) float tile[16 * 32];
-    const _Float16 * a0            = a_f16_k8;
-    const _Float16 * a1            = a_f16_k8 + 64;
-    const _Float16 * b0            = b_f16_k8;
-    const _Float16 * b1            = b_f16_k8 + 64;
-    const _Float16 * b2            = b_f16_k8 + 128;
-    const _Float16 * b3            = b_f16_k8 + 192;
-    size_t           kc_left       = gemm_k / 8;
+    const _Float16 *   a0            = a_f16_k8;
+    const _Float16 *   a1            = a_f16_k8 + 64;
+    const _Float16 *   b0            = b_f16_k8;
+    const _Float16 *   b1            = b_f16_k8 + 64;
+    const _Float16 *   b2            = b_f16_k8 + 128;
+    const _Float16 *   b3            = b_f16_k8 + 192;
+    size_t             kc_left       = gemm_k / 8;
     // Accumulator register pairs are not row-major; add existing C only after unpacking.
     // The local tile also avoids writing beyond a partial-M output.
-    const bool       via_tile      = accumulate || count_m != 16;
-    const bool       store_vs8r    = count_m == 16 && count_n == 32 && ldc == 32 && !accumulate;
-    float *          out           = via_tile ? tile : c_ptr;
-    const size_t     out_row_bytes = (via_tile ? size_t{ 32 } : ldc) * sizeof(float);
+    const bool         via_tile      = accumulate || count_m != 16;
+    const bool         store_vs8r    = count_m == 16 && count_n == 32 && ldc == 32 && !accumulate;
+    float *            out           = via_tile ? tile : c_ptr;
+    const size_t       out_row_bytes = (via_tile ? size_t{ 32 } : ldc) * sizeof(float);
 
     asm volatile(
         "vsetvli   t0, zero, e32, m4, tu, mu\n\t"
@@ -5130,12 +5130,12 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
         "addi      %[out], %[out], 1024\n\t"
         "vs8r.v    v24, (%[out])\n\t"
         ".L_f16_store_done_%=:\n\t"
-        : [a0] "+&r"(a0), [a1] "+&r"(a1), [b0] "+&r"(b0), [b1] "+&r"(b1),
-          [b2] "+&r"(b2), [b3] "+&r"(b3), [kc] "+&r"(kc_left), [out] "+&r"(out)
+        : [a0] "+&r"(a0), [a1] "+&r"(a1), [b0] "+&r"(b0), [b1] "+&r"(b1), [b2] "+&r"(b2), [b3] "+&r"(b3),
+          [kc] "+&r"(kc_left), [out] "+&r"(out)
         : [count_n] "r"(count_n), [out_stride] "r"(out_row_bytes), [store_vs8r] "r"(store_vs8r)
-        : "cc", "memory", "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
-          "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28",
-          "v29", "v30", "v31");
+        : "cc", "memory", "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
+          "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+          "v28", "v29", "v30", "v31");
 
     if (via_tile) {
         for (size_t m = 0; m < count_m; ++m) {
@@ -5208,47 +5208,104 @@ void gemm_tile(in_type in, weight_type weight, out_type out,
 }
 
 template <typename in_type, typename weight_type, typename out_type>
-void gemm_kernel_impl(in_type in, const std::array<int64_t, 2> & in_stride,
-                      weight_type weight, const std::array<int64_t, 2> & weight_stride,
-                      out_type out, const std::array<int64_t, 2> & out_stride,
-                      int64_t m, int64_t n, int64_t k) {
+void gemm_kernel_impl(in_type in,
+                      const std::array<int64_t, 2> & in_stride,
+                      weight_type weight,
+                      const std::array<int64_t, 2> & weight_stride,
+                      out_type out,
+                      const std::array<int64_t, 2> & out_stride,
+                      int64_t M,
+                      int64_t N,
+                      int64_t K,
+                      bool accumulate = false) {
     constexpr int64_t mb = in_type::tile_r, nb = weight_type::tile_r, kb = in_type::tile_c;
     constexpr bool dense = out_type::tile_r == 1 && out_type::tile_c == 1;
     static_assert(kb == weight_type::tile_c, "K tile mismatch");
     static_assert(dense || (out_type::tile_r == mb && out_type::tile_c == nb), "Output tile mismatch");
-    GGML_ASSERT(m > 0 && n > 0 && k > 0);
-    const int64_t kc = 1 + (k - 1) / kb;
+    GGML_ASSERT(M > 0 && N > 0 && K > 0);
+    // Only the assembly microkernel consumes a K tile count.
+    const int64_t k_tiles = 1 + (K - 1) / kb;
     // The assembly walks consecutive K tiles; outer panel pitches may be padded.
     GGML_ASSERT(in_stride[1] == int64_t(in_type::tile_elems * sizeof(typename in_type::elem_t)));
     GGML_ASSERT(weight_stride[1] == int64_t(weight_type::tile_elems * sizeof(typename weight_type::elem_t)));
-    GGML_ASSERT(m <= mb || in_stride[0] >= kc * in_stride[1]);
-    GGML_ASSERT(n <= nb || weight_stride[0] >= kc * weight_stride[1]);
+    GGML_ASSERT(M <= mb || in_stride[0] >= k_tiles * in_stride[1]);
+    GGML_ASSERT(N <= nb || weight_stride[0] >= k_tiles * weight_stride[1]);
     if constexpr (dense) {
-        GGML_ASSERT(out_stride[1] >= int64_t(n * sizeof(typename out_type::elem_t)));
-        GGML_ASSERT(m <= mb || out_stride[0] >= mb * out_stride[1]);
+        GGML_ASSERT(out_stride[1] >= int64_t(N * sizeof(typename out_type::elem_t)));
+        GGML_ASSERT(M <= mb || out_stride[0] >= mb * out_stride[1]);
     } else {
         GGML_ASSERT(out_stride[1] >= int64_t(out_type::tile_elems * sizeof(typename out_type::elem_t)));
-        GGML_ASSERT(m <= mb || out_stride[0] >= (1 + (n - 1) / nb) * out_stride[1]);
+        GGML_ASSERT(M <= mb || out_stride[0] >= (1 + (N - 1) / nb) * out_stride[1]);
     }
-    for (int64_t mi = 0; mi < m; mi += mb) {
+    // The FP32 IME2 call sites already pass one M16/N32 tile at a time.
+    // Keep the typed API, but bypass generic tile traversal and PackedPtr
+    // re-wrapping for that common case, matching the old entry's direct call
+    // shape as closely as possible.
+    if constexpr (dense && std::is_same_v<typename out_type::elem_t, float>) {
+        if (M <= mb && N <= nb) {
+            GGML_ASSERT(out_stride[1] % sizeof(float) == 0);
+            if (N == nb) {
+                detail::gemm_f32_tile(k_tiles * kb, weight.data(), in.data(), out.data(), M, N,
+                                      out_stride[1] / sizeof(float), accumulate);
+            } else {
+                alignas(128) float tile[mb * nb];
+                detail::gemm_f32_tile(k_tiles * kb, weight.data(), in.data(), tile, mb, nb, nb, false);
+                for (int64_t row = 0; row < M; ++row) {
+                    auto * out_row = byte_offset(out.data(), row * out_stride[1]);
+                    for (int64_t col = 0; col < N; ++col) {
+                        out_row[col] = accumulate ? out_row[col] + tile[row * nb + col] : tile[row * nb + col];
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    for (int64_t mi = 0; mi < M; mi += mb) {
         const in_type a(byte_offset(in.data(), mi / mb * in_stride[0]));
-        auto * dst = byte_offset(out.data(), mi / mb * out_stride[0]);
-        for (int64_t ni = 0; ni < n; ni += nb) {
+        auto *        dst = byte_offset(out.data(), mi / mb * out_stride[0]);
+        for (int64_t ni = 0; ni < N; ni += nb) {
             const weight_type b(byte_offset(weight.data(), ni / nb * weight_stride[0]));
-            if constexpr (dense) {
-                const int64_t tile_m = std::min(m - mi, mb), tile_n = std::min(n - ni, nb);
-                if (tile_m == mb && tile_n == nb) {
-                    gemm_tile(a, b, out_type(dst + ni), kc, out_stride[1]);
+            if constexpr (dense && std::is_same_v<typename out_type::elem_t, float>) {
+                const int64_t tile_m = std::min(M - mi, mb), tile_n = std::min(N - ni, nb);
+                GGML_ASSERT(out_stride[1] % sizeof(float) == 0);
+                if (tile_n == nb) {
+                    detail::gemm_f32_tile(k_tiles * kb, b.data(), a.data(), dst + ni, tile_m, tile_n,
+                                          out_stride[1] / sizeof(float), accumulate);
+                } else {
+                    // Keep the typed API's arbitrary-N tail support outside the legacy fast path.
+                    alignas(128) float tile[mb * nb];
+                    detail::gemm_f32_tile(k_tiles * kb, b.data(), a.data(), tile, mb, nb, nb, false);
+                    for (int64_t row = 0; row < tile_m; ++row) {
+                        auto * out_row = byte_offset(dst, row * out_stride[1]) + ni;
+                        for (int64_t col = 0; col < tile_n; ++col) {
+                            out_row[col] = accumulate ? out_row[col] + tile[row * nb + col] : tile[row * nb + col];
+                        }
+                    }
+                }
+            } else if constexpr (dense) {
+                const int64_t tile_m = std::min(M - mi, mb), tile_n = std::min(N - ni, nb);
+                if (tile_m == mb && tile_n == nb && !accumulate) {
+                    gemm_tile(a, b, out_type(dst + ni), k_tiles, out_stride[1]);
                 } else {
                     // Final dense output need not be padded; only the scratch tile is fully written.
-                    alignas(64) typename out_type::elem_t tile[mb * nb];
-                    gemm_tile(a, b, out_type(tile), kc, nb * sizeof(typename out_type::elem_t));
+                    alignas(128) typename out_type::elem_t tile[mb * nb];
+                    gemm_tile(a, b, out_type(tile), k_tiles, nb * sizeof(typename out_type::elem_t));
                     for (int64_t row = 0; row < tile_m; ++row) {
-                        std::copy_n(tile + row * nb, tile_n, byte_offset(dst, row * out_stride[1]) + ni);
+                        auto * out_row = byte_offset(dst, row * out_stride[1]) + ni;
+                        if constexpr (std::is_same_v<typename out_type::elem_t, float>) {
+                            if (accumulate) {
+                                for (int64_t col = 0; col < tile_n; ++col) {
+                                    out_row[col] += tile[row * nb + col];
+                                }
+                                continue;
+                            }
+                        }
+                        std::copy_n(tile + row * nb, tile_n, out_row);
                     }
                 }
             } else {
-                gemm_tile(a, b, out_type(byte_offset(dst, ni / nb * out_stride[1])), kc, out_stride[1]);
+                gemm_tile(a, b, out_type(byte_offset(dst, ni / nb * out_stride[1])), k_tiles, out_stride[1]);
             }
         }
     }
@@ -5261,8 +5318,8 @@ void detail::gemm_kernel(
     mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k) {
-    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
 }
 
 void detail::gemm_kernel(
@@ -5272,8 +5329,21 @@ void detail::gemm_kernel(
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
         mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t m, int64_t n, int64_t k) {
-    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, m, n, k);
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
+}
+
+void detail::gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
+                         const std::array<int64_t, 2> & in_stride,
+                         mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
+                         const std::array<int64_t, 2> & weight_stride,
+                         mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>> out,
+                         const std::array<int64_t, 2> & out_stride,
+                         int64_t M,
+                         int64_t N,
+                         int64_t K,
+                         bool accumulate) {
+    gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, accumulate);
 }
 
 namespace {
