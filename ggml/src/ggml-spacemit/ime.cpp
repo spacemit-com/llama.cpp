@@ -1563,7 +1563,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                         spacemit_kernels::rvv::forward_cpy_strided_f32(ctx, op);
                         return true;
                     }
-                    // row-contiguous F32 copy with arbitrary outer strides (GDN rollback snapshots)
+                    // Row-contiguous F32 copy with arbitrary outer strides.
                     if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
                         op->nb[0] == sizeof(float) && src0->nb[0] == sizeof(float) &&
                         op->ne[0] == src0->ne[0] && op->ne[1] == src0->ne[1] &&
@@ -3090,17 +3090,10 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
         case SPACEMIT_OP_SSM_CONV_PERSISTENT:
-            spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
-            return true;
-        case SPACEMIT_OP_SSM_CONV_STATE_STORE:
-            spacemit_kernels::rvv::forward_ssm_conv_state_store(ctx, node.extra_dsts[0], node.node);
-            return true;
-        case SPACEMIT_OP_GDN_STATE_GATHER:
-            spacemit_kernels::rvv::forward_gdn_state_gather(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1]);
+            spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
             return true;
         case SPACEMIT_OP_GDN_STATE_STORE:
-            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0], node.extra_dsts[1],
-                                                           node.kernel_params[0] != 0);
+            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0]);
             return true;
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)
@@ -3249,7 +3242,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 ggml_is_contiguous(op) && ggml_nelements(op->src[0]) == ggml_nelements(op)) {
                 return common;
             }
-            // row-contiguous F32 copy with arbitrary outer strides (GDN rollback-snapshot copies)
+            // Row-contiguous F32 copy with arbitrary outer strides.
             if (op->src[0] && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                 op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
                 op->ne[0] == op->src[0]->ne[0] && op->ne[1] == op->src[0]->ne[1] &&
@@ -3394,8 +3387,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             break;
         case GGML_OP_GATED_DELTA_NET:
-            if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 ||
-                ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime1) {
+            if (ggml_get_op_params_i32(op, 0) == 1 &&
+                (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 ||
+                 ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime1)) {
                 return common;
             }
             break;

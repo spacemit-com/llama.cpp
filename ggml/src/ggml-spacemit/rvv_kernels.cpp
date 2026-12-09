@@ -3884,6 +3884,7 @@ struct rvv_gdn_decay_dots_f32 {
 // makes this form the faster one once the chunk has enough tokens that the
 // state stays bandwidth-bound (measured crossover vs the fused form: ~8
 // tokens/chunk; prefill chunks are 64, kda chunks 16).
+template <bool with_query>
 static inline rvv_gdn_decay_dots_f32 rvv_gdn_decay_dots_f32_impl(float *       state,
                                                                  const float * decay,
                                                                  float         decay_scalar,
@@ -3905,9 +3906,11 @@ static inline rvv_gdn_decay_dots_f32 rvv_gdn_decay_dots_f32_impl(float *       s
         __riscv_vse32_v_f32m8(state + i, s, vl);
 
         const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k + i, vl);
-        const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q + i, vl);
         sum_k                 = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, kv, vl), sum_k, vl);
-        sum_q                 = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, qv, vl), sum_q, vl);
+        if constexpr (with_query) {
+            const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q + i, vl);
+            sum_q = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, qv, vl), sum_q, vl);
+        }
         i += vl;
     }
     return { __riscv_vfmv_f_s_f32m1_f32(sum_k), __riscv_vfmv_f_s_f32m1_f32(sum_q) };
@@ -3921,6 +3924,40 @@ static inline void rvv_gdn_update_f32(float * state, const float * k, float delt
         s                     = __riscv_vfmacc_vf_f32m8(s, delta, kv, vl);
         __riscv_vse32_v_f32m8(state + i, s, vl);
         i += vl;
+    }
+}
+
+static void gdn_replay_head(const ggml_tensor * op, int64_t seq, int64_t head_k, int64_t head_v,
+                            int64_t n_replay, float * state, float * decay) {
+    const ggml_tensor * pk     = op->src[6];
+    const ggml_tensor * pv     = op->src[7];
+    const ggml_tensor * pgb    = op->src[8];
+    const int64_t       n_pend = ggml_get_op_params_i32(op, 1);
+    const int64_t       width  = pv->ne[0];
+    const bool          kda    = pgb->ne[0] == width;
+    GGML_ASSERT(n_replay > 0 && n_replay <= n_pend);
+
+    const char * ks = (const char *) pk->data  + seq * pk->nb[3]  + head_k * pk->nb[1];
+    const char * vs = (const char *) pv->data  + seq * pv->nb[3]  + head_v * pv->nb[1];
+    const char * gb = (const char *) pgb->data + seq * pgb->nb[3] + head_v * pgb->nb[1];
+    for (int64_t t = 0; t < n_replay; ++t) {
+        const float * k    = (const float *) (ks + t * pk->nb[2]);
+        const float * v    = (const float *) (vs + t * pv->nb[2]);
+        const float * g    = (const float *) (gb + t * pgb->nb[2]);
+        const float   beta = *(const float *) (gb + (n_pend + t) * pgb->nb[2]);
+        float decay_scalar = 0.0f;
+        if (kda) {
+            for (int64_t i = 0; i < width; ++i) {
+                decay[i] = expf(g[i]);
+            }
+        } else {
+            decay_scalar = expf(g[0]);
+        }
+        for (int64_t j = 0; j < width; ++j) {
+            float * row = state + j * width;
+            const float state_k = rvv_gdn_decay_dots_f32_impl<false>(row, decay, decay_scalar, k, nullptr, width, kda).state_k;
+            rvv_gdn_update_f32(row, k, (v[j] - state_k) * beta, width);
+        }
     }
 }
 
@@ -4012,7 +4049,7 @@ struct gdn_chunk_args {
     float              scale;
 };
 
-// One (head, seq): s_in / s_out are the transposed states (S_v x S_v), attn_data the first token's output.
+// One (head, seq). A null s_out leaves the committed state intact.
 static void gdn_chunked_head(const gdn_chunk_args & a,
                              int64_t                iq1,
                              int64_t                ik1,
@@ -4125,7 +4162,9 @@ static void gdn_chunked_head(const gdn_chunk_args & a,
         gdn_gemm(D, D, Cn, KTs, CS, U, D, S, D, S, D, Gam[Cn - 1]);
     }
 
-    gdn_transpose(D, D, S, D, s_out, D);
+    if (s_out) {
+        gdn_transpose(D, D, S, D, s_out, D);
+    }
 }
 
 // Transposed state makes each vector lane an independent output row. Four partial
@@ -4249,7 +4288,7 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
 }
 
 void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
-                             const float * state_input, float * state_output, bool cache_only) {
+                             float * state_output) {
     const ggml_tensor * src_q     = op->src[0];
     const ggml_tensor * src_k     = op->src[1];
     const ggml_tensor * src_v     = op->src[2];
@@ -4261,8 +4300,10 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
-    const int64_t K        = ggml_get_op_params_i32(op, 0);
-    GGML_ASSERT(K >= 1);
+    GGML_ASSERT(ggml_get_op_params_i32(op, 0) == 1);
+
+    const int32_t * replay_counts = op->src[9] ? (const int32_t *) op->src[9]->data : nullptr;
+    const bool      keep          = replay_counts && ggml_get_op_params_i32(op, 2) != 0;
 
     const int64_t nr  = H * n_seqs;
     const int64_t dr  = (nr + ctx.nth - 1) / ctx.nth;
@@ -4271,17 +4312,17 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
 
     const int64_t state_seq_stride    = src_state->nb[3] / sizeof(float);
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
-    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
+    const int64_t state_elems         = S_v * S_v;
     float *       attn_out_base       = (float *) op->data;
-    float *       state_out_base      = cache_only ? state_output : attn_out_base + attn_score_elems;
-    const float * state_in_base       = state_input ? state_input : (const float *) src_state->data;
+    float *       state_out_base      = state_output ? state_output : attn_out_base + attn_score_elems;
+    const float * state_in_base       = (const float *) src_state->data;
 
     const float scale = 1.0f / sqrtf((float) S_v);
     // Scalar GDN uses g[0]; KDA supplies one gate per state column.
     // When S_v == 1 the two forms coincide; retain the existing KDA dispatch.
     const bool  kda   = src_g->ne[0] == S_v;
 
-    // Snapshot outputs remain row-major even when the working state lives transposed
+    // State outputs remain row-major even when the working state lives transposed
     // in TCM. Amortize the TCM transpose over prefill tokens; short tails use the row kernels.
     const uintptr_t shared_begin = reinterpret_cast<uintptr_t>(ctx.shared.data);
     const size_t    tcm_offset   = align_up(shared_begin, GDN_TCM_ALIGNMENT) - shared_begin;
@@ -4295,24 +4336,12 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     float * staged    = transposed ? tcm_state + S_v * S_v : nullptr;
 
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
-    if (!transposed && K == 1 && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
+    const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
         src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
         src_g->type == GGML_TYPE_F32 && src_beta->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src_q) &&
         ggml_is_contiguous_rows(src_k) && ggml_is_contiguous_rows(src_v) && ggml_is_contiguous(src_g) &&
-        ggml_is_contiguous(src_beta) && src_beta->ne[0] == 1) {
-        const int64_t        rq3c = n_seqs / src_q->ne[3];
-        const int64_t        rk3c = n_seqs / src_k->ne[3];
-        const gdn_chunk_args args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
-        for (int64_t ir = ir0; ir < ir1; ++ir) {
-            const int64_t iv1 = ir % H;
-            const int64_t iv3 = ir / H;
-            gdn_chunked_head(args, iv1 % src_q->ne[1], iv1 % src_k->ne[1], iv1, iv3 / rq3c, iv3 / rk3c, iv3,
-                             state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v,
-                             state_out_base + (iv3 * H + iv1) * S_v * S_v,
-                             attn_out_base + (iv3 * n_tokens * H + iv1) * S_v);
-        }
-        return;
-    }
+        ggml_is_contiguous(src_beta) && src_beta->ne[0] == 1;
+    const gdn_chunk_args chunk_args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
     // Decode (n_tokens == 1, any n_seqs) and prefill tail chunks up to 4 tokens
     // run the fused single-pass row update: the state is read/written once per
     // token instead of once per phase, which halves the kernel time at
@@ -4322,20 +4351,17 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     // there (measured crossover ~8 tokens; chunks are 64, or 16 with kda).
     // The fused form keeps a whole row in registers; wider rows (e.g. S_v = 128
     // at VLEN = 256) take the two-pass form, whose helpers strip-mine the row.
-    const bool         fused = n_tokens <= 4 && S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
-    // KDA needs the per-column decay vector for every state row; the fused
-    // row update consumes it as a vector, so only this small buffer remains
-    // of the reference implementation's scratch space.
-    std::vector<float> kda_decay(kda && fused ? (size_t) S_v : 0);
-    // K > 1 (chunked prefill snapshots) evolves a private working copy.
-    std::vector<float> state_work((fused && K > 1) ? (size_t) (S_v * S_v) : 0);
-    // Two-pass scratch: per-row delta and attention sums, plus its own K > 1
-    // working copy of the state.
-    std::vector<float> scratch(!fused && !transposed ? (size_t) (3 * S_v + (K > 1 ? S_v * S_v : 0)) : 0);
-    float *            delta         = !fused && !transposed ? scratch.data() : nullptr;
-    float *            decay         = !fused && !transposed ? delta + S_v : nullptr;
-    float *            state_q       = !fused && !transposed ? decay + S_v : nullptr;
-    float *            state_work_tp = (!fused && !transposed && K > 1) ? state_q + S_v : nullptr;
+    const bool fused    = n_tokens <= 4 && S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
+    const bool two_pass = !fused && !transposed && !chunked;
+    std::vector<float> scratch(two_pass ? (size_t) (3 * S_v) : kda ? (size_t) S_v : 0);
+    float * decay   = scratch.data();
+    float * delta   = two_pass ? decay + S_v : nullptr;
+    float * state_q = two_pass ? delta + S_v : nullptr;
+
+    static thread_local std::vector<float> state_work;
+    if (keep && !transposed && !chunked && state_work.size() < (size_t) state_elems) {
+        state_work.resize(state_elems);
+    }
 
     const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
     const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
@@ -4348,10 +4374,26 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
 
-        float *       s_out = transposed ? tcm_state :
-                              K > 1      ? (fused ? state_work.data() : state_work_tp) :
-                                           state_out_base + (iv3 * H + iv1) * S_v * S_v;
-        const float * s_in  = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        float *       state_dst = state_out_base + (iv3 * H + iv1) * state_elems;
+        const float * s_in      = state_in_base + iv3 * state_seq_stride + iv1 * state_elems;
+        const int64_t n_replay  = replay_counts ? replay_counts[iv3] : 0;
+        if (n_replay || keep) {
+            if (state_dst != s_in) {
+                memcpy(state_dst, s_in, state_elems * sizeof(float));
+            }
+            if (n_replay) {
+                gdn_replay_head(op, iv3, ik1, iv1, n_replay, state_dst, decay);
+            }
+            s_in = state_dst;
+        }
+        // With keep set, the output is the state before the current ubatch.
+        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        if (chunked) {
+            gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, keep ? nullptr : state_dst, attn_data);
+            continue;
+        }
+
+        float * s_out = transposed ? tcm_state : keep ? state_work.data() : state_dst;
         if (transposed) {
             gdn_transpose(S_v, S_v, s_in, S_v, s_out, S_v);
         } else if (!fused && s_out != s_in) {
@@ -4363,7 +4405,6 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         // copy.
         const float * s_cur = s_in;
 
-        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
         for (int64_t t = 0; t < n_tokens; ++t) {
             const float * q    = (const float *) ((const char *) src_q->data + iq3 * src_q->nb[3] + t * src_q->nb[2] +
                                                iq1 * src_q->nb[1]);
@@ -4392,20 +4433,20 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
                 float decay_scalar = 0.0f;
                 if (kda) {
                     for (int64_t i = 0; i < S_v; ++i) {
-                        kda_decay[i] = expf(g[i]);
+                        decay[i] = expf(g[i]);
                     }
                 } else {
                     decay_scalar = expf(g[0]);
                 }
 
-                if (n_tokens == 1 && K == 1 && !kda && S_v % 2 == 0 && S_v == (int64_t) __riscv_vsetvlmax_e32m4()) {
+                if (n_tokens == 1 && !kda && S_v % 2 == 0 && S_v == (int64_t) __riscv_vsetvlmax_e32m4()) {
                     gdn_recurrent_rows_lookahead(s_out, s_cur, k, q, v, decay_scalar, beta, kq, scale, S_v, attn_data);
                 } else if (S_v <= (int64_t) __riscv_vsetvlmax_e32m4()) {
                     const size_t       vl = __riscv_vsetvl_e32m4(S_v);
                     const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k, vl);
                     const vfloat32m4_t qv = __riscv_vle32_v_f32m4(q, vl);
                     const vfloat32m4_t dv =
-                        kda ? __riscv_vle32_v_f32m4(kda_decay.data(), vl) : __riscv_vfmv_v_f_f32m4(decay_scalar, vl);
+                        kda ? __riscv_vle32_v_f32m4(decay, vl) : __riscv_vfmv_v_f_f32m4(decay_scalar, vl);
                     for (int64_t j = 0; j < S_v; ++j) {
                         attn_data[j] = rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, qv, dv, v[j], beta,
                                                              kq, scale, vl);
@@ -4415,7 +4456,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
                     const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k, vl);
                     const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q, vl);
                     const vfloat32m8_t dv =
-                        kda ? __riscv_vle32_v_f32m8(kda_decay.data(), vl) : __riscv_vfmv_v_f_f32m8(decay_scalar, vl);
+                        kda ? __riscv_vle32_v_f32m8(decay, vl) : __riscv_vfmv_v_f_f32m8(decay_scalar, vl);
                     for (int64_t j = 0; j < S_v; ++j) {
                         attn_data[j] = rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, qv, dv, v[j], beta,
                                                              kq, scale, vl);
@@ -4433,7 +4474,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
                 }
 
                 for (int64_t j = 0; j < S_v; ++j) {
-                    const auto dots = rvv_gdn_decay_dots_f32_impl(s_out + j * S_v, decay, decay_scalar, k, q, S_v, kda);
+                    const auto dots = rvv_gdn_decay_dots_f32_impl<true>(s_out + j * S_v, decay, decay_scalar, k, q, S_v, kda);
                     delta[j]        = (v[j] - dots.state_k) * beta;
                     state_q[j]      = dots.state_q;
                 }
@@ -4443,29 +4484,9 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
                 }
             }
             attn_data += S_v * H;
-
-            if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
-                if (target_slot >= 0 && target_slot < K) {
-                    float * state_snapshot =
-                        state_out_base + target_slot * state_size_per_snap + (iv3 * H + iv1) * S_v * S_v;
-                    if (transposed) {
-                        gdn_transpose(S_v, S_v, s_out, S_v, state_snapshot, S_v);
-                    } else {
-                        memcpy(state_snapshot, s_out, (size_t) (S_v * S_v) * sizeof(float));
-                    }
-                }
-            }
         }
-        // K > 1 already emitted slot0 on the final token above.
-        if (transposed && K == 1) {
-            gdn_transpose(S_v, S_v, s_out, S_v, state_out_base + (iv3 * H + iv1) * S_v * S_v, S_v);
-        }
-        if (state_output && state_output != state_out_base) {
-            // Publish this head to the persistent cache without eliding the
-            // original tail, which can be read from another scheduler split.
-            const int64_t offset = (iv3 * H + iv1) * S_v * S_v;
-            memcpy(state_output + offset, state_out_base + offset, S_v * S_v * sizeof(float));
+        if (transposed && !keep) {
+            gdn_transpose(S_v, S_v, s_out, S_v, state_dst, S_v);
         }
     }
 }
@@ -4479,14 +4500,9 @@ static bool gdn_state_ranges_overlap(const void * a, size_t na, const void * b, 
     return x <= y ? y - x < na : x - y < nb;
 }
 
-static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * copy,
-                                   const ggml_tensor * gather) {
-    const int64_t heads = gdn->src[2]->ne[1];
-    if (heads != 16 && heads != 32) {
-        return false;
-    }
-    const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
-    if (!gdn->data || !copy->data || !gdn->src[5]->data ||
+static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * copy) {
+    const size_t state_bytes = ggml_nbytes(gdn->src[5]);
+    if (!gdn->data || !copy->data || copy->data != gdn->src[5]->data ||
         !ggml_is_contiguous(copy) || ggml_nbytes(copy) != state_bytes ||
         gdn_state_ranges_overlap(copy->data, state_bytes, gdn->data, ggml_nbytes(gdn))) {
         return false;
@@ -4497,32 +4513,13 @@ static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * 
             return false;
         }
     }
-    if (gather) {
-        if (!gather->src[0]->data || !gather->src[1]->data ||
-            gather->src[0]->data != copy->data || *(const int32_t *) gather->src[1]->data != 0 ||
-            gdn_state_ranges_overlap(copy->data, state_bytes, gather->src[1]->data, sizeof(int32_t))) {
-            return false;
-        }
-    } else if (gdn_state_ranges_overlap(copy->data, state_bytes, gdn->src[5]->data, state_bytes)) {
-        return false;
-    }
     return true;
 }
 
-void forward_gdn_state_gather(ggml::spacemit::context & ctx, ggml_tensor * gather,
-                              ggml_tensor * gdn, ggml_tensor * copy) {
-    if (!gdn_state_direct_valid(gdn, copy, gather)) {
-        forward_get_rows<float>(ctx, gather);
-    }
-}
-
-void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn,
-                             ggml_tensor * copy, ggml_tensor * gather, bool cache_only) {
-    const bool direct = gdn_state_direct_valid(gdn, copy, gather);
-    if (direct) {
+void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn, ggml_tensor * copy) {
+    if (gdn_state_direct_valid(gdn, copy)) {
         // Each head owns disjoint rows; the lookahead kernel loads each row before its store.
-        forward_gated_delta_net(ctx, gdn, gather ? (const float *) gather->src[0]->data : nullptr,
-                                (float *) copy->data, cache_only && gather);
+        forward_gated_delta_net(ctx, gdn, (float *) copy->data);
     } else {
         forward_gated_delta_net(ctx, gdn);
         ctx.sync();
@@ -4703,7 +4700,7 @@ void forward_cpy_f32_row_strided(ggml::spacemit::context & ctx, ggml_tensor * op
     }
 
     // each row is contiguous (nb[0] == sizeof(float)); the row strides (nb[1..3]) are arbitrary on
-    // either side, e.g. the GDN rollback-snapshot copies into row-strided cache_s views
+    // either side, including partial writes into recurrent cache views.
     const size_t row_bytes = nc * sizeof(float);
     for (int64_t r = r0; r < r1; ++r) {
         int64_t rem = r;
@@ -5778,32 +5775,20 @@ static inline vfloat32m2_t ssm_conv_four_taps(vfloat32m2_t x0, vfloat32m2_t x1, 
 // ssm_conv fused with its concat(conv_states, transpose(qkv)) input: reads the conv state (d_conv - 1
 // columns per channel) and the untransposed qkv rows directly, so every token is one contiguous load across
 // channels instead of a strided gather. Same arithmetic order as forward_ssm_conv_f32 (bitwise identical).
-void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm,
-                                  ggml_tensor * copy, ggml_tensor * gather) {
+void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy) {
     ggml_tensor * cat = ssm->src[0];
     const ggml_tensor * q = cat->src[1];
     const ggml_tensor * w = ssm->src[1];
-    const ggml_tensor * cache = gather->src[0];
-    const ggml_tensor * index = gather->src[1];
+    const float * old = (const float *) cat->src[0]->data;
     const int64_t nr = ssm->ne[0];
     const size_t bytes = 3 * nr * sizeof(float);
-    const int32_t row = index->data ? *(const int32_t *) index->data : -1;
-    const float * old = row >= 0 && row < cache->ne[1] && cache->data ?
-        (const float *) ((const char *) cache->data + row * cache->nb[1]) : nullptr;
-    bool direct = old && copy->data && q->data && w->data && ssm->data &&
-        ggml_is_contiguous(copy) && ggml_nbytes(copy) == bytes && q->nb[1] == sizeof(float) &&
-        w->nb[1] == 4 * sizeof(float) &&
-        (old == copy->data || !gdn_state_ranges_overlap(old, bytes, copy->data, bytes));
-    for (const ggml_tensor * t : {q, w, index, static_cast<const ggml_tensor *>(ssm)}) {
-        direct = direct && t->data &&
-            !gdn_state_ranges_overlap(copy->data, bytes, t->data, ggml_nbytes(t)) &&
-            !gdn_state_ranges_overlap(old, bytes, t->data, ggml_nbytes(t));
+    bool direct = old && old == copy->data && ggml_is_contiguous(copy) && ggml_nbytes(copy) == bytes &&
+        q->nb[1] == sizeof(float) && w->nb[1] == 4 * sizeof(float);
+    for (const ggml_tensor * t : {q, w, static_cast<const ggml_tensor *>(ssm)}) {
+        direct = direct && t->data && !gdn_state_ranges_overlap(old, bytes, t->data, ggml_nbytes(t));
     }
     if (!direct) {
-        // Reconstruct the full original CONCAT before CPY. The gather output and both
-        // CONCAT inputs remain allocated through SSM for this conservative path.
-        forward_get_rows<float>(ctx, gather);
-        ctx.sync();
+        // The CONCAT inputs remain allocated through the convolution for this fallback.
         if (!forward_concat_dim0_transposed_f32(ctx, cat, 0)) {
             GGML_ABORT("ssm persistent fallback: unsupported concat");
         }
@@ -5832,42 +5817,6 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         state = __riscv_vset_v_f32m2_f32m2x3(state, 0, x1);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 1, x2);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 2, x3);
-        __riscv_vsseg3e32_v_f32m2x3((float *) copy->data + 3 * c, state, vl);
-        c += vl;
-    }
-}
-
-// The old gathered state remains live until SSM; only its persistent destination changes here.
-void forward_ssm_conv_state_store(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy) {
-    ggml_tensor * cat = ssm->src[0];
-    const ggml_tensor * st = cat->src[0];
-    const ggml_tensor * q = cat->src[1];
-    const int64_t nr = cat->ne[1];
-    const size_t state_bytes = 3 * nr * sizeof(float);
-    const bool direct = st->nb[1] == 3 * sizeof(float) && q->nb[1] == sizeof(float) &&
-        ggml_is_contiguous(copy) && ggml_nbytes(copy) == state_bytes && copy->data && st->data && q->data &&
-        !gdn_state_ranges_overlap(copy->data, state_bytes, st->data, ggml_nbytes(st)) &&
-        !gdn_state_ranges_overlap(copy->data, state_bytes, q->data, ggml_nbytes(q));
-    if (!direct) {
-        if (!forward_concat_dim0_transposed_f32(ctx, cat, 1)) {
-            GGML_ABORT("fused ssm state store: unsupported concat");
-        }
-        ctx.sync();
-        forward_cpy_strided_f32(ctx, copy);
-        return;
-    }
-    const int64_t dr = (nr + (int64_t) ctx.nth - 1) / (int64_t) ctx.nth;
-    const int64_t c0 = dr * (int64_t) ctx.ith;
-    const int64_t c1 = std::min(c0 + dr, nr);
-    for (int64_t c = c0; c < c1;) {
-        const size_t vl = __riscv_vsetvl_e32m2(c1 - c);
-        vfloat32m2x3_t state = __riscv_vlseg3e32_v_f32m2x3((const float *) st->data + 3 * c, vl);
-        const vfloat32m2_t s1 = __riscv_vget_v_f32m2x3_f32m2(state, 1);
-        const vfloat32m2_t s2 = __riscv_vget_v_f32m2x3_f32m2(state, 2);
-        const vfloat32m2_t x = __riscv_vle32_v_f32m2((const float *) q->data + c, vl);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 0, s1);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 1, s2);
-        state = __riscv_vset_v_f32m2_f32m2x3(state, 2, x);
         __riscv_vsseg3e32_v_f32m2x3((float *) copy->data + 3 * c, state, vl);
         c += vl;
     }
