@@ -23,7 +23,6 @@ void forward_flash_attn_ext(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_norm_f16       (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_rms_norm_f16   (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_solve_tri_f32 (ggml::spacemit::context & ctx, ggml_tensor * op);
-void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_ssm_conv_f32  (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_argsort_f32  (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_clamp_f32    (ggml::spacemit::context & ctx, ggml_tensor * op);
