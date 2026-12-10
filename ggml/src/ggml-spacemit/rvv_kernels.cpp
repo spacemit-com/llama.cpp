@@ -5801,6 +5801,15 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         }
         return;
     }
+    if (ssm->ne[1] > 1) {
+        if (!forward_concat_dim0_transposed_f32(ctx, cat, ssm->ne[1]) ||
+            !forward_ssm_conv_concat_f32(ctx, ssm)) {
+            GGML_ABORT("ssm persistent prefill: unsupported layout");
+        }
+        ctx.sync();
+        forward_cpy_strided_f32(ctx, copy);
+        return;
+    }
     const int64_t dr = (nr + (int64_t) ctx.nth - 1) / (int64_t) ctx.nth;
     const int64_t c0 = dr * (int64_t) ctx.ith;
     const int64_t c1 = std::min(c0 + dr, nr);
