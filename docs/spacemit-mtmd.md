@@ -38,7 +38,6 @@ export SPACEMIT_ORT_DIR=/path/to/spacemit-ort
 cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SPACEMIT=ON \
-    -DGGML_CPU_RISCV64_SPACEMIT=ON \
     -DSPERT_DIR=${SPERT_DIR} \
     -DGGML_CPU_REPACK=OFF \
     -DGGML_OPENMP=OFF \
@@ -61,11 +60,16 @@ cmake --install build --config Release
 
 ## Run
 
+Building with `GGML_SPACEMIT=ON` alone does not enable the standalone backend at runtime. Before launching the executable, run `export GGML_SPACEMIT_BACKEND=1` and pass `--device SPACEMIT0` to select it.
+
 After installation, you can start `llama-server` with SMT vision like this:
 
 ```bash
+export GGML_SPACEMIT_BACKEND=1
+
 ./build/installed/bin/llama-server \
   -m multimodal_llm_files/fastvlm-text-0.5B-Q4_1.gguf \
+  --device SPACEMIT0 \
   --vision-backend smt \
   --smt-config-dir ./multimodal_llm_files/ \
   -t 8 \
