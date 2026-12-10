@@ -809,6 +809,57 @@ std::unique_ptr<server_media_context> server_media_context::init(
     return nullptr;
 }
 
+#if defined(LLAMA_SERVER_SMT_MTMD)
+static server_tokens server_media_process_smt_prompt(
+        server_media_context::impl & ctx,
+        const std::string & prompt,
+        const std::string & marker,
+        const std::vector<raw_buffer> & files,
+        bool is_placeholder) {
+    if (is_placeholder) {
+        throw std::runtime_error("SMT media placeholder token counting is not implemented");
+    }
+    if (marker.empty()) {
+        throw std::invalid_argument("Chat media marker is not initialized");
+    }
+
+    auto parts = server_media_split_keep_marker(prompt, marker);
+    size_t marker_count = 0;
+    for (const auto & part : parts) {
+        if (part == marker) {
+            marker_count++;
+        }
+    }
+    if (marker_count != files.size()) {
+        throw std::runtime_error("Number of media inputs does not match number of media markers");
+    }
+
+    server_tokens out(llama_tokens{}, true);
+
+    size_t media_idx = 0;
+    bool add_special_once = true;
+    for (const auto & part : parts) {
+        if (part == marker) {
+            const std::vector<uint8_t> & media_data = files[media_idx++];
+            auto chunk = ctx.worker->invoke("smt_encode_media", [&]() {
+                return server_media_encode_smt_media(ctx, media_data);
+            });
+            out.push_back(chunk);
+            add_special_once = false;
+            continue;
+        }
+
+        auto toks = common_tokenize(ctx.vocab, part, add_special_once, /* parse_special */ true);
+        for (auto tok : toks) {
+            out.push_back(tok);
+        }
+        add_special_once = false;
+    }
+
+    return out;
+}
+#endif
+
 server_tokens server_media_context::process_prompt(
         const std::string & prompt_in,
         const std::vector<raw_buffer> & files,
@@ -856,10 +907,6 @@ server_tokens server_media_context::process_prompt(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
     if (pimpl->mode == server_media_backend::smt) {
-        if (is_placeholder) {
-            throw std::runtime_error("SMT media placeholder token counting is not implemented");
-        }
-
         static const std::string marker = "<__media__>";
         static const std::string legacy_marker = "<__image__>";
         std::string prompt = prompt_in;
@@ -871,40 +918,27 @@ server_tokens server_media_context::process_prompt(
             }
         }
 
-        auto parts = server_media_split_keep_marker(prompt, marker);
-        size_t marker_count = 0;
-        for (const auto & part : parts) {
-            if (part == marker) {
-                marker_count++;
-            }
-        }
-        if (marker_count != files.size()) {
-            throw std::runtime_error("Number of media inputs does not match number of media markers");
-        }
+        return server_media_process_smt_prompt(*pimpl, prompt, marker, files, is_placeholder);
+    }
+#endif
 
-        server_tokens out(llama_tokens{}, true);
+    throw std::runtime_error("media backend is not initialized");
+}
 
-        size_t media_idx = 0;
-        bool add_special_once = true;
-        for (const auto & part : parts) {
-            if (part == marker) {
-                const std::vector<uint8_t> & media_data = files[media_idx++];
-                auto chunk = pimpl->worker->invoke("smt_encode_media", [&]() {
-                    return server_media_encode_smt_media(*pimpl, media_data);
-                });
-                out.push_back(chunk);
-                add_special_once = false;
-                continue;
-            }
+server_tokens server_media_context::process_chat_prompt(
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    if (pimpl->mode == server_media_backend::mtmd) {
+        return pimpl->worker->invoke("mtmd_process_prompt", [&]() {
+            return process_mtmd_chat_prompt(pimpl->mtmd_ctx.get(), session, files, init_opt, is_placeholder);
+        });
+    }
 
-            auto toks = common_tokenize(pimpl->vocab, part, add_special_once, /* parse_special */ true);
-            for (auto tok : toks) {
-                out.push_back(tok);
-            }
-            add_special_once = false;
-        }
-
-        return out;
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    if (pimpl->mode == server_media_backend::smt) {
+        return server_media_process_smt_prompt(*pimpl, session.prompt().str(), session.media_marker(), files, is_placeholder);
     }
 #endif
 

@@ -70,6 +70,12 @@ struct server_media_context {
             const mtmd_helper_init_opt & init_opt,
             bool is_placeholder = false);
 
+    server_tokens process_chat_prompt(
+            const common_chat_session & session,
+            const std::vector<raw_buffer> & files,
+            const mtmd_helper_init_opt & init_opt,
+            bool is_placeholder = false);
+
     int32_t encode_mtmd_batch(mtmd_batch * batch) const;
 
     int32_t decode_embd_chunk(
