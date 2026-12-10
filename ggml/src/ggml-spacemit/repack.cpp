@@ -1070,6 +1070,103 @@ static int repack_q4_k_to_q4_1_32_bl(ggml_tensor *              t,
     GGML_UNUSED(data_size);
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+using ggml::cpu::riscv64_spacemit::q6_compact_layout;
+
+static uint8_t q6_signed_bits(const uint8_t * block, size_t k) {
+    const size_t chunk = k / 128;
+    const size_t quarter = k / 32 % 4;
+    const size_t i = k % 32;
+    const uint8_t lo = block[64 * chunk + 32 * (quarter % 2) + i];
+    const uint8_t hi = block[128 + 32 * chunk + i];
+    return ((((lo >> (4 * (quarter / 2))) & 15) | (((hi >> (2 * quarter)) & 3) << 4)) ^ 32);
+}
+
+static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, size_t real_rows, void * packed) {
+    assert(real_rows <= 32 && row_stride_blocks > 0);
+    const auto * src = static_cast<const uint8_t *>(raw);
+    auto * dst = static_cast<uint8_t *>(packed);
+    memset(dst, 0, q6_compact_layout::tile_bytes);
+    for (size_t r = 0; r < real_rows; ++r) {
+        memcpy(dst + 2 * r, src + r * row_stride_blocks * 210 + 208, 2);
+    }
+    for (size_t group = 0; group < 16; ++group) {
+        uint8_t * scales = dst + 64 + group * q6_compact_layout::scale_stride;
+        uint8_t * payload = dst + q6_compact_layout::payload_offset + group * q6_compact_layout::payload_stride;
+        for (size_t r = 0; r < real_rows; ++r) {
+            scales[r] = src[r * row_stride_blocks * 210 + 192 + group];
+        }
+        for (size_t r = 0; r < 8; ++r) {
+            for (size_t k = 0; k < 16; ++k) {
+                uint8_t q[4] = {};
+                for (size_t b = 0; b < 4; ++b) {
+                    const size_t row = 8 * b + r;
+                    if (row < real_rows) {
+                        q[b] = q6_signed_bits(src + row * row_stride_blocks * 210, group * 16 + k);
+                    }
+                }
+                for (size_t b = 0; b < 3; ++b) {
+                    payload[b * 128 + r * 16 + k] = (q[b] << 2) | ((q[3] >> (b * 2)) & 3);
+                }
+            }
+        }
+    }
+}
+
+static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride) {
+    for (size_t r = 0; r < 32; ++r) {
+        block_q6_K & block = raw[r * stride];
+        memset(&block, 0, sizeof(block));
+        memcpy(&block.d, tile + 2 * r, sizeof(block.d));
+        for (size_t group = 0; group < 16; ++group) {
+            const uint8_t * scales = tile + 64 + group * q6_compact_layout::scale_stride;
+            const uint8_t * payload = tile + q6_compact_layout::payload_offset + group * q6_compact_layout::payload_stride;
+            memcpy(&block.scales[group], scales + r, 1);
+            for (size_t i = 0; i < 16; ++i) {
+                const uint8_t * lane = payload + (r % 8) * 16 + i;
+                const uint8_t bits = r < 24 ? lane[(r / 8) * 128] >> 2 :
+                    ((lane[0] & 3) | ((lane[128] & 3) << 2) | ((lane[256] & 3) << 4));
+                const uint8_t code = bits ^ 32;
+                const size_t k = group * 16 + i;
+                const size_t q = k / 32 % 4;
+                block.ql[(k / 128) * 64 + (q % 2) * 32 + k % 32] |= (code & 15) << (4 * (q / 2));
+                block.qh[(k / 128) * 32 + k % 32] |= (code >> 4) << (2 * q);
+            }
+        }
+    }
+}
+
+int ggml::cpu::riscv64_spacemit::repack_q6_head_compact(ggml_tensor * t, const void * data, size_t size) {
+    if (size != ggml_nbytes(t) || !ggml_is_contiguous(t) || t->ne[0] != 2048 || t->ne[1] != 248320) {
+        return -1;
+    }
+    static_assert(sizeof(block_q6_K) == 210);
+    const size_t blocks = t->ne[0] / QK_K;
+    auto * dst = static_cast<uint8_t *>(t->data);
+    const auto * src = static_cast<const block_q6_K *>(data);
+    for (int64_t n = 0; n < t->ne[1]; n += 32) {
+        for (size_t b = 0; b < blocks; ++b) {
+            q6_compact_pack_tile(src + n * blocks + b, blocks, 32, dst);
+            dst += q6_compact_layout::tile_bytes;
+        }
+    }
+    return 0;
+}
+
+void ggml::cpu::riscv64_spacemit::unpack_q6_head_compact(const ggml_tensor * t, void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[0] == 2048 && t->ne[1] == 248320);
+    const size_t blocks = t->ne[0] / QK_K;
+    const auto * src = static_cast<const uint8_t *>(t->data);
+    auto * dst = static_cast<block_q6_K *>(data);
+    for (int64_t n = 0; n < t->ne[1]; n += 32) {
+        for (size_t b = 0; b < blocks; ++b) {
+            q6_compact_unpack_tile(src, dst + n * blocks + b, blocks);
+            src += q6_compact_layout::tile_bytes;
+        }
+    }
+}
+#endif
+
 static int repack_q6_k_to_q8_0_32_bl_ref(ggml_tensor *              t,
                                          int                        interleave_block,
                                          const void * GGML_RESTRICT data,
@@ -1846,6 +1943,30 @@ int repack_f32_to_q8_0_32(ggml_tensor * t, const void * data, size_t data_size) 
         quantize_row_q8_0_ref((const float *) data + r * t->ne[0], q8.data() + r * nb, t->ne[0]);
     }
     return q8_0x32_finish(t, repack_q8_0_to_q8_0_32_bl(t, 32, q8.data(), q8.size() * sizeof(block_q8_0)));
+}
+
+// Exact inverse of Q8 N32 packing plus q8_0x32_lane_arrange; preserve half bits.
+int unpack_q8_0_32_to_q8_0(const ggml_tensor * t, void * data, size_t data_size) {
+    const int64_t nrows = ggml_nrows(t);
+    if (t->type != GGML_TYPE_Q8_0 || t->ne[0] <= 0 || t->ne[0] % QK8_0 != 0 ||
+        data_size != static_cast<size_t>(nrows) * (t->ne[0] / QK8_0) * sizeof(block_q8_0)) {
+        return -1;
+    }
+    const int64_t nblocks = t->ne[0] / QK8_0;
+    const auto * src = static_cast<const block_q8_0x32 *>(t->data);
+    auto * dst = static_cast<uint8_t *>(data);
+    for (int64_t row = 0; row < nrows; ++row) {
+        const int lane = row % 32;
+        for (int64_t kb = 0; kb < nblocks; ++kb) {
+            const auto & block = src[(row / 32) * nblocks + kb];
+            uint8_t * out = dst + (row * nblocks + kb) * sizeof(block_q8_0);
+            memcpy(out, &block.d[lane], sizeof(block.d[lane]));
+            const size_t q = (lane / 8) * 256 + (lane % 8) * 16;
+            memcpy(out + sizeof(block.d[lane]), block.qs + q, 16);
+            memcpy(out + sizeof(block.d[lane]) + 16, block.qs + q + 128, 16);
+        }
+    }
+    return 0;
 }
 
 int unpack_q8_0_32_to_f32(const ggml_tensor * t, void * data, size_t data_size) {

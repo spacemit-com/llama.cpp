@@ -2,6 +2,7 @@
 #define GGML_COMMON_DECL_CPP
 
 #include "scalar_kernels.h"
+#include "rvv_kernels.h"
 #include "ggml-common.h"
 #include "ggml-impl.h"
 #include "ggml.h"
@@ -9,8 +10,13 @@
 #include "vec.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+#    include <riscv_vector.h>
+#endif
 
 namespace spacemit_kernels::scalar {
 
@@ -327,10 +333,236 @@ void forward_set_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+// Expand BF16 bits without native BF16 instructions; keep the CPU reference unchanged.
+// Ordered F64 reduction of F32 products preserves the scalar dot's element order.
+static void vec_dot_bf16_rvv_ordered(int n, float * GGML_RESTRICT s, size_t bs,
+                                   const void * GGML_RESTRICT vx, size_t bx,
+                                   const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_ASSERT(nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    const uint16_t * x = static_cast<const uint16_t *>(vx);
+    const uint16_t * y = static_cast<const uint16_t *>(vy);
+    vfloat64m1_t sum = __riscv_vfmv_v_f_f64m1(0.0, 1);
+    for (int i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m4(n - i);
+        const vuint32m4_t xb = __riscv_vsll_vx_u32m4(
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(x + i, vl), vl), 16, vl);
+        const vuint32m4_t yb = __riscv_vsll_vx_u32m4(
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(y + i, vl), vl), 16, vl);
+        const vfloat32m4_t product = __riscv_vfmul_vv_f32m4(
+            __riscv_vreinterpret_v_u32m4_f32m4(xb), __riscv_vreinterpret_v_u32m4_f32m4(yb), vl);
+        sum = __riscv_vfwredosum_vs_f32m4_f64m1(product, sum, vl);
+        i += vl;
+    }
+    *s = (float) __riscv_vfmv_f_s_f64m1_f64(sum);
+}
+
+// Two output columns for one RHS column. This private helper deliberately does
+// not use the CPU vec_dot nrc/2x2 ABI: s[0] and s[1] are adjacent output columns.
+// Each dot keeps the same F32 products, ordered F64 seed, K chunks and final
+// F32 conversion as vec_dot_bf16_rvv_ordered; only the read-only RHS is shared.
+static void vec_dot_bf16_rvv_ordered_x2(int n, float * GGML_RESTRICT s,
+                                      const void * GGML_RESTRICT vx0,
+                                      const void * GGML_RESTRICT vx1,
+                                      const void * GGML_RESTRICT vy) {
+    const uint16_t * x0 = static_cast<const uint16_t *>(vx0);
+    const uint16_t * x1 = static_cast<const uint16_t *>(vx1);
+    const uint16_t * y  = static_cast<const uint16_t *>(vy);
+    vfloat64m1_t sum0 = __riscv_vfmv_v_f_f64m1(0.0, 1);
+    vfloat64m1_t sum1 = __riscv_vfmv_v_f_f64m1(0.0, 1);
+    for (int i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m4(n - i);
+        const vuint32m4_t yb = __riscv_vsll_vx_u32m4(
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(y + i, vl), vl), 16, vl);
+        const vfloat32m4_t yf = __riscv_vreinterpret_v_u32m4_f32m4(yb);
+        const vuint32m4_t xb0 = __riscv_vsll_vx_u32m4(
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(x0 + i, vl), vl), 16, vl);
+        const vfloat32m4_t product0 = __riscv_vfmul_vv_f32m4(
+            __riscv_vreinterpret_v_u32m4_f32m4(xb0), yf, vl);
+        sum0 = __riscv_vfwredosum_vs_f32m4_f64m1(product0, sum0, vl);
+        const vuint32m4_t xb1 = __riscv_vsll_vx_u32m4(
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(x1 + i, vl), vl), 16, vl);
+        const vfloat32m4_t product1 = __riscv_vfmul_vv_f32m4(
+            __riscv_vreinterpret_v_u32m4_f32m4(xb1), yf, vl);
+        sum1 = __riscv_vfwredosum_vs_f32m4_f64m1(product1, sum1, vl);
+        i += vl;
+    }
+    s[0] = (float) __riscv_vfmv_f_s_f64m1_f64(sum0);
+    s[1] = (float) __riscv_vfmv_f_s_f64m1_f64(sum1);
+}
+
+static inline float bf16_to_f32_exact(uint16_t value) {
+    const uint32_t bits = (uint32_t) value << 16;
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+template <int NR>
+__attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
+        int64_t k, size_t vl, const float * GGML_RESTRICT packed,
+        const uint16_t * const rhs[4], float * const out[4]) {
+    vfloat64m2_t sum0 = __riscv_vfmv_v_f_f64m2(0.0, vl);
+    vfloat64m2_t sum1 = sum0;
+    vfloat64m2_t sum2 = sum0;
+    vfloat64m2_t sum3 = sum0;
+    // Each lane is one output: round the product to F32 before the K-ordered F64 add.
+    for (int64_t i = 0; i < k; ++i) {
+        const vfloat32m1_t weight = __riscv_vle32_v_f32m1(packed + i * 32, vl);
+        sum0 = __riscv_vfwadd_wv_f64m2(sum0, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[0][i]), vl), vl);
+        if constexpr (NR > 1) {
+            sum1 = __riscv_vfwadd_wv_f64m2(sum1, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[1][i]), vl), vl);
+        }
+        if constexpr (NR > 2) {
+            sum2 = __riscv_vfwadd_wv_f64m2(sum2, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[2][i]), vl), vl);
+        }
+        if constexpr (NR > 3) {
+            sum3 = __riscv_vfwadd_wv_f64m2(sum3, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[3][i]), vl), vl);
+        }
+    }
+    __riscv_vse32_v_f32m1(out[0], __riscv_vfncvt_f_f_w_f32m1(sum0, vl), vl);
+    if constexpr (NR > 1) {
+        __riscv_vse32_v_f32m1(out[1], __riscv_vfncvt_f_f_w_f32m1(sum1, vl), vl);
+    }
+    if constexpr (NR > 2) {
+        __riscv_vse32_v_f32m1(out[2], __riscv_vfncvt_f_f_w_f32m1(sum2, vl), vl);
+    }
+    if constexpr (NR > 3) {
+        __riscv_vse32_v_f32m1(out[3], __riscv_vfncvt_f_f_w_f32m1(sum3, vl), vl);
+    }
+}
+
+static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_tensor * dst,
+                                         const char * rhs, size_t rhs_row_size, size_t converted_bytes) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    constexpr int64_t channels = 32;
+    const int64_t k = src0->ne[0];
+    const int64_t n_blocks = (src0->ne[1] + channels - 1) / channels;
+    const int64_t r2 = src1->ne[2] / src0->ne[2];
+    const int64_t r3 = src1->ne[3] / src0->ne[3];
+    const size_t scratch_stride = GGML_PAD(k * channels * sizeof(float), 64);
+    const size_t scratch_offset = GGML_PAD(converted_bytes, 64);
+    GGML_ASSERT(ctx.workspace_size >= scratch_offset + 63 + ctx.nth * scratch_stride);
+    const uintptr_t scratch_base = GGML_PAD((uintptr_t) ctx.workspace + scratch_offset, 64);
+    float * packed = (float *) (scratch_base + ctx.ith * scratch_stride);
+
+    for (int64_t block = ctx.ith; block < n_blocks * src1->ne[2] * src1->ne[3]; block += ctx.nth) {
+        const int64_t batch = block / n_blocks;
+        const int64_t i12 = batch % src1->ne[2];
+        const int64_t i13 = batch / src1->ne[2];
+        const int64_t col = (block % n_blocks) * channels;
+        const size_t vl = __riscv_vsetvl_e32m1(std::min(channels, src0->ne[1] - col));
+        const char * weight = (const char *) src0->data + (i12 / r2) * src0->nb[2] +
+                              (i13 / r3) * src0->nb[3] + col * src0->nb[1];
+        // Private K-major panels include packing cost and preserve the original tensor storage.
+        for (int64_t i = 0; i < k; ++i) {
+            const vuint16mf2_t bf16 = __riscv_vlse16_v_u16mf2((const uint16_t *) (weight + i * src0->nb[0]), src0->nb[1], vl);
+            const vuint32m1_t bits = __riscv_vsll_vx_u32m1(__riscv_vzext_vf2_u32m1(bf16, vl), 16, vl);
+            __riscv_vse32_v_f32m1(packed + i * channels, __riscv_vreinterpret_v_u32m1_f32m1(bits), vl);
+        }
+        const char * rhs_batch = rhs + batch * src1->ne[1] * rhs_row_size;
+        char * out_batch = (char *) dst->data + i12 * dst->nb[2] + i13 * dst->nb[3] + col * dst->nb[0];
+        for (int64_t token = 0; token < src1->ne[1]; token += 4) {
+            const int nr = std::min<int64_t>(4, src1->ne[1] - token);
+            const uint16_t * rows[4] = {};
+            float * out[4] = {};
+            for (int i = 0; i < nr; ++i) {
+                rows[i] = (const uint16_t *) (rhs_batch + (token + i) * rhs_row_size);
+                out[i] = (float *) (out_batch + (token + i) * dst->nb[1]);
+            }
+            switch (nr) {
+                case 4: mul_mat_bf16_blocked_dot<4>(k, vl, packed, rows, out); break;
+                case 3: mul_mat_bf16_blocked_dot<3>(k, vl, packed, rows, out); break;
+                case 2: mul_mat_bf16_blocked_dot<2>(k, vl, packed, rows, out); break;
+                case 1: mul_mat_bf16_blocked_dot<1>(k, vl, packed, rows, out); break;
+            }
+        }
+    }
+}
+#endif
+
+// Only a complete, lossless F32 repack publishes this tag.
+static constexpr uint32_t f32_repack_tag_value = 0x53504531;
+static constexpr size_t f32_repack_alignment = 128;
+
+static uint8_t * f32_repack_tag(const ggml_tensor * tensor) {
+    return static_cast<uint8_t *>(tensor->data) + ggml_nbytes(tensor);
+}
+
+static uint16_t * f32_repacked_data(const ggml_tensor * tensor) {
+    const uintptr_t end = reinterpret_cast<uintptr_t>(f32_repack_tag(tensor)) + sizeof(uint32_t);
+    return reinterpret_cast<uint16_t *>(GGML_PAD(end, f32_repack_alignment));
+}
+
+size_t repack_size_f32(const ggml_tensor * tensor) {
+    // The tensor base is 64-byte aligned. The tag and padding take up to 128 bytes.
+    const size_t raw = ggml_nbytes(tensor);
+    return raw + f32_repack_alignment + raw / sizeof(float) * sizeof(uint16_t);
+}
+
+int repack_f32(ggml_tensor * tensor, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(tensor));
+    std::memmove(tensor->data, data, size);
+    auto * tag = f32_repack_tag(tensor);
+    std::memset(tag, 0, sizeof(uint32_t));
+    const auto * original = static_cast<const uint8_t *>(tensor->data);
+    auto * packed = f32_repacked_data(tensor);
+    for (size_t i = 0; i < size / sizeof(float); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, original + i * sizeof(float), sizeof(bits));
+        if ((bits & 0xffffu) != 0 || (bits & 0x7f800000u) == 0x7f800000u) {
+            return 0;
+        }
+        packed[i] = uint16_t(bits >> 16);
+    }
+    std::memcpy(tag, &f32_repack_tag_value, sizeof(f32_repack_tag_value));
+    return 0;
+}
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+static const uint16_t * f32_repacked_weights(const ggml_tensor * tensor) {
+    uint32_t tag;
+    std::memcpy(&tag, f32_repack_tag(tensor), sizeof(tag));
+    return tag == f32_repack_tag_value ? f32_repacked_data(tensor) : nullptr;
+}
+#endif
+
+static constexpr size_t bf16_block_cols = 128;
+
+static uint16_t * bf16_repacked_data(const ggml_tensor * tensor) {
+    const uintptr_t end = reinterpret_cast<uintptr_t>(tensor->data) + ggml_nbytes(tensor);
+    return reinterpret_cast<uint16_t *>(GGML_PAD(end, 128));
+}
+
+size_t repack_size_bf16(const ggml_tensor * tensor) {
+    // Keep the original weights and reserve padding for 128-byte alignment.
+    return ggml_nbytes(tensor) * 2 + 127;
+}
+
+int repack_bf16(ggml_tensor * weight, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(weight));
+    std::memmove(weight->data, data, size);
+    const auto * original = static_cast<const uint16_t *>(weight->data);
+    auto * packed = bf16_repacked_data(weight);
+    const size_t k = weight->ne[0];
+    for (size_t col = 0; col < (size_t) weight->ne[1]; col += bf16_block_cols) {
+        for (size_t i = 0; i < k; ++i) {
+            for (size_t lane = 0; lane < bf16_block_cols; ++lane) {
+                packed[col*k + i*bf16_block_cols + lane] = original[(col + lane)*k + i];
+            }
+        }
+    }
+    return 0;
+}
+
 // Generic CPU MUL_MAT fallback. This follows ggml_compute_forward_mul_mat:
 // source-1 is quantized to the source-0 dot type in the shared spert
 // workspace, then the CPU type-trait dot kernel computes tiled output chunks.
-void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
+void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repacked_weights) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -344,6 +576,13 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dot_traits && dot_traits->from_float);
     const ggml_from_float_t from_float = dot_traits->from_float;
     const int64_t vec_dot_num_rows = traits->nrows;
+    ggml_vec_dot_t vec_dot = traits->vec_dot;
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 &&
+        vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1) {
+        vec_dot = vec_dot_bf16_rvv_ordered;
+    }
+#endif
 
     GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13);
     GGML_ASSERT(nb00 == ggml_type_size(src0->type) && nb10 == ggml_type_size(src1->type));
@@ -378,6 +617,27 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
         }
     }
     ctx.sync();
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 &&
+        src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && ne11 == 1) {
+        if (const auto * packed = f32_repacked_weights(src0)) {
+            rvv::forward_mul_mat_f32_rvv(ctx, dst, packed);
+            return;
+        }
+    }
+    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 &&
+        src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_BF16 && ne11 == 1) {
+        rvv::forward_mul_mat_bf16_rvv(ctx, dst, bf16_repacked_data(src0), bf16_block_cols, wdata, row_size);
+        return;
+    }
+    if (__riscv_vlenb() == 128 &&
+        src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+        vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1 && ne11 >= 8) {
+        forward_mul_mat_bf16_blocked(ctx, dst, wdata, row_size, needed);
+        return;
+    }
+#endif
 
     const int64_t nr0 = ne0;
     const int64_t nr1 = ne1 * ne2 * ne3;
@@ -426,10 +686,20 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst) {
                              ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                              : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                     float * dst_col = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
-                    for (int64_t col = iir0; col < iir0 + blck0 && col < ir0_end; col += rows_per_dot) {
-                        traits->vec_dot(ne00, &tmp[col - iir0], rows_per_dot > 1 ? 16 : 0,
+                    for (int64_t col = iir0; col < iir0 + blck0 && col < ir0_end; /* increment below */) {
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+                        if (vec_dot == vec_dot_bf16_rvv_ordered && rows_per_dot == 1 &&
+                            col + 1 < std::min(iir0 + blck0, ir0_end)) {
+                            vec_dot_bf16_rvv_ordered_x2(ne00, &tmp[col - iir0], src0_row + col * nb01,
+                                                       src0_row + (col + 1) * nb01, src1_col);
+                            col += 2;
+                            continue;
+                        }
+#endif
+                        vec_dot(ne00, &tmp[col - iir0], rows_per_dot > 1 ? 16 : 0,
                                        src0_row + col * nb01, rows_per_dot > 1 ? nb01 : 0,
                                        src1_col, rows_per_dot > 1 ? src1_col_stride : 0, (int) rows_per_dot);
+                        col += rows_per_dot;
                     }
                     for (int cn = 0; cn < rows_per_dot; ++cn) {
                         memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + cn * 16,
@@ -625,123 +895,6 @@ void forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
                     sumf += s[i0 + i1 * ncs] * c[i0 + i1 * nc];
                 }
                 x[i1] = sumf;
-            }
-        }
-    }
-}
-
-// ── GATED DELTA NET ───────────────────────────────────────────────────────────
-// Ported from ggml_compute_forward_gated_delta_net_one_chunk.
-// Parallelised over heads × sequences (ir = head_index + seq * H).
-void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op) {
-    ggml_tensor * src_q     = op->src[0];
-    ggml_tensor * src_k     = op->src[1];
-    ggml_tensor * src_v     = op->src[2];
-    ggml_tensor * src_g     = op->src[3];
-    ggml_tensor * src_beta  = op->src[4];
-    ggml_tensor * src_state = op->src[5];
-
-    const int64_t S_v      = src_v->ne[0];
-    const int64_t H        = src_v->ne[1];
-    const int64_t n_tokens = src_v->ne[2];
-    const int64_t n_seqs   = src_v->ne[3];
-
-    const int64_t K = ggml_get_op_params_i32(op, 0);
-    GGML_ASSERT(K >= 1);
-
-    const int64_t nr  = H * n_seqs;
-    const int64_t dr  = (nr + ctx.nth - 1) / ctx.nth;
-    const int64_t ir0 = dr * ctx.ith;
-    const int64_t ir1 = std::min(nr, ir0 + dr);
-
-    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
-    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
-    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
-
-    float * attn_out_base  = (float *)op->data;
-    float * state_out_base = (float *)op->data + attn_score_elems;
-    const float * state_in_base = (const float *)src_state->data;
-
-    const float scale = 1.0f / sqrtf((float)S_v);
-    const bool kda = (src_g->ne[0] == S_v);
-
-    // scratch buffer for delta (S_v floats) and optional state_work (S_v*S_v floats)
-    std::vector<float> scratch((size_t)(S_v + (K > 1 ? S_v * S_v : 0)));
-    float * delta      = scratch.data();
-    float * state_work = K > 1 ? (delta + S_v) : nullptr;
-
-    // local tensor nb helpers
-    const size_t nbq1 = src_q->nb[1], nbq2 = src_q->nb[2], nbq3 = src_q->nb[3];
-    const size_t nbk1 = src_k->nb[1], nbk2 = src_k->nb[2], nbk3 = src_k->nb[3];
-    const size_t nbv1 = src_v->nb[1], nbv2 = src_v->nb[2], nbv3 = src_v->nb[3];
-    const size_t nbg1 = src_g->nb[1], nbg2 = src_g->nb[2], nbg3 = src_g->nb[3];
-    const size_t nbb1 = src_beta->nb[1], nbb2 = src_beta->nb[2], nbb3 = src_beta->nb[3];
-    const int64_t neq1 = src_q->ne[1], neq3 = src_q->ne[3];
-    const int64_t nek1 = src_k->ne[1], nek3 = src_k->ne[3];
-    const int64_t nev3 = src_v->ne[3];
-    const int64_t rq3  = nev3 / neq3;
-    const int64_t rk3  = nev3 / nek3;
-
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t iv1 = ir % H;   // head index
-        const int64_t iv3 = ir / H;   // sequence index
-
-        const int64_t iq1 = iv1 % neq1;
-        const int64_t ik1 = iv1 % nek1;
-        const int64_t iq3 = iv3 / rq3;
-        const int64_t ik3 = iv3 / rk3;
-
-        float * s_out = (K > 1)
-            ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
-
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, (size_t)(S_v * S_v) * sizeof(float));
-
-        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
-
-        for (int64_t t = 0; t < n_tokens; t++) {
-            const float * q_d = (const float *)((const char *)src_q->data + iq3*nbq3 + t*nbq2 + iq1*nbq1);
-            const float * k_d = (const float *)((const char *)src_k->data + ik3*nbk3 + t*nbk2 + ik1*nbk1);
-            const float * v_d = (const float *)((const char *)src_v->data + iv3*nbv3 + t*nbv2 + iv1*nbv1);
-            const float   beta_val = *(const float *)((const char *)src_beta->data + iv3*nbb3 + t*nbb2 + iv1*nbb1);
-            const float * g_d      =  (const float *)((const char *)src_g->data    + iv3*nbg3 + t*nbg2 + iv1*nbg1);
-
-            if (kda) {
-                for (int64_t i = 0; i < S_v; ++i) delta[i] = expf(g_d[i]);
-                for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32((int) S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
-                }
-            } else {
-                float eg = expf(g_d[0]);
-                ggml_vec_scale_f32((int) (S_v * S_v), s_out, eg);
-            }
-
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32((int) S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
-
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32((int) S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
-
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32((int) S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
-                attn_data[j] = sum * scale;
-            }
-
-            attn_data += S_v * H;
-
-            if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
-                if (target_slot >= 0 && target_slot < K) {
-                    float * curr_state_o = state_out_base + target_slot * state_size_per_snap
-                                         + (iv3 * H + iv1) * S_v * S_v;
-                    memcpy(curr_state_o, s_out, (size_t)(S_v * S_v) * sizeof(float));
-                }
             }
         }
     }

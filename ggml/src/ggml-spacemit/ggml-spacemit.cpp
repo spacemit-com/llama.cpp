@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -187,10 +188,7 @@ static spacemit_op_code op_remap_to_spacemit(const ggml_tensor * t) {
 // Fused opnodes are dispatched by ggml_spacemit_compute_opnode through the
 // tensor traits of their primary node (compute_forward_fused).
 //
-// try_fuse_node contains ALL fusion matching and emission: Pattern 2 consumes
-// two nodes at different positions (the concat now, the ssm_conv when the loop
-// reaches it — opnode list order is execution order, so the halves keep their
-// original node positions); `emitted` carries the pairing across the gap.
+// SSM fusion is planned once when building the opnode list.
 
 // RMS_NORM followed by MUL (rms, weight) that can run as one fused RVV kernel.
 static bool rms_norm_mul_fusable(const ggml_tensor * rms, const ggml_tensor * mul) {
@@ -236,13 +234,82 @@ static int64_t concat_view_first_col(const ggml_tensor * c, const ggml_tensor * 
 // SSM_CONV op param set by graph_optimize when the concat inputs are kept allocated until the ssm_conv
 static constexpr int SSM_CONV_PARAM_INPUTS_KEPT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
 
+static const ggml_tensor * tensor_storage_root(const ggml_tensor * t);
+static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int ci, int si,
+                                                ggml_tensor * ssm, int * copy_index);
+
+static bool tensor_data_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a->data || !b->data || ggml_is_empty(a) || ggml_is_empty(b)) {
+        return false;
+    }
+    const uintptr_t x = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t y = reinterpret_cast<uintptr_t>(b->data);
+    return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
+}
+
+// build_conv_state_store's rollback window: [3, Kw, channels, sequences],
+// Kw=min(tokens,4). Windows overlap by two columns; their union is exactly
+// [tokens-(Kw-1), tokens+3), in every channel/sequence of the concat. Restrict
+// this extension to the model's four-slot layout rather than accepting
+// arbitrary strided aliases of a partially materialized tensor.
+static int64_t concat_mtp_window_first_col(const ggml_tensor * c, const ggml_tensor * v) {
+    const int64_t tokens = c->src[1]->ne[0];
+    const int64_t kw = std::min<int64_t>(tokens, 4);
+    if (tokens < 1 || v->op != GGML_OP_VIEW || v->view_src != c || v->type != c->type ||
+        v->ne[0] != 3 || v->ne[1] != kw || v->ne[2] != c->ne[1] || v->ne[3] != c->ne[2] ||
+        v->nb[0] != sizeof(float) || v->nb[1] != sizeof(float) ||
+        v->nb[2] != c->nb[1] || v->nb[3] != c->nb[2] ||
+        v->view_offs != (size_t) (tokens - (kw - 1)) * sizeof(float) ||
+        c->ne[0] != tokens + 3 || c->nb[1] < (size_t) c->ne[0] * sizeof(float) ||
+        c->nb[2] < (size_t) c->ne[1] * c->nb[1]) {
+        return -1;
+    }
+    return tokens - (kw - 1);
+}
+
+// SET_ROWS reads src[0] and writes its separate destination src[2]. For the
+// new rollback-window path accept only these read-only consumers; in-place
+// aliases (CPY/SET_ROWS destinations, SCALE_INPLACE, etc.) and further view
+// transformations must retain the full concat. Also reject writes to either
+// concat input between its original copy and the fused convolution: allocation
+// dependencies extend lifetimes, but do not prevent an explicit in-place write.
+static bool concat_mtp_consumers_readonly(const ggml_cgraph * graph, const ggml_tensor * c,
+                                         int ci, int ssm_idx) {
+    const ggml_tensor * input0 = tensor_storage_root(c->src[0]);
+    const ggml_tensor * input1 = tensor_storage_root(c->src[1]);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * t = graph->nodes[i];
+        if (t->view_src == c && concat_mtp_window_first_col(c, t) < 0) {
+            return false;
+        }
+        if (i > ci && i < ssm_idx && !ggml_op_is_empty(t->op) &&
+            (tensor_storage_root(t) == input0 || tensor_storage_root(t) == input1)) {
+            return false;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = t->src[j];
+            if (s && s->view_src == c &&
+                (concat_mtp_window_first_col(c, s) < 0 || t->op != GGML_OP_SET_ROWS || j != 0 ||
+                 t->view_src == c || !t->src[2] || t->src[2]->type != GGML_TYPE_F32 ||
+                 t->src[2]->ne[0] != 3 || t->src[2]->ne[1] != 4 ||
+                 t->src[2]->ne[2] != c->ne[1] || t->src[2]->ne[3] != c->ne[2])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+
+
 // concat -> ssm_conv fusion analysis: SSM_CONV reads the two concat inputs directly and CONCAT only
 // writes the trailing columns that are read back through views (the conv state update). Returns the
 // single ssm_conv consumer (with its graph index) and the first column any view reads back. Fails if
 // the concat has any other consumer (or a second ssm_conv) that needs the full concat output.
 // With need_kept, also fails unless graph_optimize kept the concat inputs allocated for the ssm_conv.
 static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need_kept,
-                                    ggml_tensor ** ssm_out, int * ssm_idx_out, int64_t * col0_out) {
+                                    ggml_tensor ** ssm_out, int * ssm_idx_out, int64_t * col0_out,
+                                    int * cache_copy_idx_out) {
     ggml_tensor * c = graph->nodes[ci];
     if (!is_transposed_concat_f32(c) || c->src[0]->ne[0] != 3) {
         return false;
@@ -252,11 +319,22 @@ static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need
     int           ssm_idx = -1;
     int64_t       col0    = c->ne[0];  // min column read back through views
 
+    bool mtp_window = false;
+    auto view_first_col = [&](const ggml_tensor * v) {
+        const int64_t plain_col = concat_view_first_col(c, v);
+        if (plain_col >= 0) {
+            return plain_col;
+        }
+        const int64_t col = concat_mtp_window_first_col(c, v);
+        mtp_window |= col >= 0;
+        return col;
+    };
+
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * t = graph->nodes[i];
 
         if (t->view_src == c) {
-            const int64_t col = concat_view_first_col(c, t);
+            const int64_t col = view_first_col(t);
             if (col < 0) {
                 return false;
             }
@@ -280,7 +358,7 @@ static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need
                     return false;  // some other consumer needs the full concat output
                 }
             } else if (s->view_src == c) {
-                const int64_t col = concat_view_first_col(c, s);
+                const int64_t col = view_first_col(s);
                 if (col < 0) {
                     return false;
                 }
@@ -291,6 +369,40 @@ static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need
 
     if (ssm == nullptr || ssm_idx <= ci) {
         return false;
+    }
+
+    if (mtp_window && !concat_mtp_consumers_readonly(graph, c, ci, ssm_idx)) {
+        return false;
+    }
+
+    int cache_copy_idx = -1;
+    if (tensor_storage_root(c->src[0])->op == GGML_OP_NONE && (!need_kept || graph->uid != 0)) {
+        ssm_conv_cache_store_match(graph, ci, ssm_idx, ssm, &cache_copy_idx);
+    }
+
+    // Both inputs are now read at SSM instead of at CONCAT. Allocation
+    // dependencies preserve their lifetime, but an intervening in-place write
+    // must retain the ordinary CONCAT snapshot, including external aliases.
+    for (int i = ci + 1; i < ssm_idx; ++i) {
+        const ggml_tensor * t = graph->nodes[i];
+        if (i == cache_copy_idx || !op_is_compute(const_cast<ggml_tensor *>(t))) {
+            continue;
+        }
+        for (const ggml_tensor * input : {c->src[0], c->src[1]}) {
+            if (tensor_storage_root(t) == tensor_storage_root(input) ||
+                (need_kept && tensor_data_overlaps(t, input))) {
+                return false;
+            }
+        }
+        if (cache_copy_idx >= 0 && i > cache_copy_idx) {
+            const ggml_tensor * cache_copy = graph->nodes[cache_copy_idx];
+            for (const auto * input : t->src) {
+                if (input && (tensor_storage_root(input) == tensor_storage_root(cache_copy) ||
+                              (need_kept && tensor_data_overlaps(input, cache_copy)))) {
+                    return false;
+                }
+            }
+        }
     }
 
     // The fused kernels re-check their layouts at compute time and abort on a mismatch (there is no
@@ -307,20 +419,195 @@ static bool ssm_conv_concat_fusable(const ggml_cgraph * graph, int ci, bool need
     *ssm_out     = ssm;
     *ssm_idx_out = ssm_idx;
     *col0_out    = col0;
+    *cache_copy_idx_out = cache_copy_idx;
     return true;
 }
 
-static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes,
-                          std::unordered_set<ggml_tensor *> & emitted) {
-    ggml_tensor * n = graph->nodes[i];
+static constexpr int GDN_PARAM_CACHE_ONLY = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
 
-    // Second half of Pattern 2, arriving here: an ssm_conv paired with an earlier concat.
-    // Emitted at its own position — opnode list order is execution order, and the graph
-    // allocator planned the ssm_conv output buffer on the original node order (see Pattern 2).
-    if (emitted.count(n)) {
-        nodes.emplace_back(n, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_CONCAT);
-        return true;
+static const ggml_tensor * tensor_storage_root(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
     }
+    return t;
+}
+
+static size_t tensor_storage_offset(const ggml_tensor * t) {
+    size_t offset = 0;
+    while (t && t->view_src) {
+        offset += t->view_offs;
+        t = t->view_src;
+    }
+    return offset;
+}
+
+static bool same_storage_range(const ggml_tensor * a, const ggml_tensor * b) {
+    return tensor_storage_root(a) == tensor_storage_root(b) &&
+           tensor_storage_offset(a) == tensor_storage_offset(b) && ggml_nbytes(a) == ggml_nbytes(b);
+}
+
+static int next_compute_index(const ggml_cgraph * graph, int i) {
+    for (++i; i < graph->n_nodes; ++i) {
+        if (op_is_compute(graph->nodes[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int ci, int si,
+                                                ggml_tensor * ssm, int * copy_index) {
+    ggml_tensor * cat = graph->nodes[ci];
+    const ggml_tensor * st = cat->src[0];
+    const ggml_tensor * q = cat->src[1];
+    const ggml_tensor * w = ssm->src[1];
+    const int64_t channels = cat->ne[1];
+    if (channels <= 0 || cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 ||
+        !ggml_is_contiguous(cat) || !ggml_is_contiguous(st) || st->ne[0] != 3 ||
+        st->ne[1] != channels || st->ne[2] != 1 || st->ne[3] != 1 ||
+        q->ne[0] != 1 ||
+        q->ne[1] != channels || q->ne[2] != 1 || q->ne[3] != 1 ||
+        ssm->ne[0] != channels || ssm->ne[1] != 1 || ssm->ne[2] != 1 || ssm->ne[3] != 1 ||
+        !ggml_is_contiguous(ssm) || w->ne[1] != channels || w->ne[2] != 1 || w->ne[3] != 1) {
+        return nullptr;
+    }
+    const int pi = next_compute_index(graph, ci);
+    if (pi < 0 || pi >= si) {
+        return nullptr;
+    }
+    ggml_tensor * copy = graph->nodes[pi];
+    const ggml_tensor * last = copy->src[0];
+    const ggml_tensor * cache = tensor_storage_root(copy);
+    const size_t state_bytes = 3 * channels * sizeof(float);
+    if (copy->op != GGML_OP_CPY || copy->type != GGML_TYPE_F32 || !last || !copy->src[1] ||
+        !ggml_is_contiguous(copy) || ggml_nbytes(copy) != state_bytes ||
+        last->type != GGML_TYPE_F32 || last->ne[0] != 3 || last->ne[1] != channels ||
+        last->ne[2] != 1 || last->ne[3] != 1 || last->nb[0] != sizeof(float) || last->nb[1] != cat->nb[1] ||
+        tensor_storage_root(last) != cat || tensor_storage_offset(last) != sizeof(float) ||
+        !cache || cache->op != GGML_OP_NONE || !cache->buffer || !cache->data ||
+        !same_storage_range(st, copy) || tensor_storage_root(q) == cache ||
+        tensor_storage_root(w) == cache || (copy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return nullptr;
+    }
+    for (int i = 0; i < graph->n_nodes + graph->n_leafs; ++i) {
+        const ggml_tensor * t = i < graph->n_nodes ? graph->nodes[i] : graph->leafs[i - graph->n_nodes];
+        if (tensor_storage_root(t) == cat && (t->flags & GGML_TENSOR_FLAG_OUTPUT) && !ggml_is_empty(t)) {
+            return nullptr;
+        }
+        if (!op_is_compute(const_cast<ggml_tensor *>(t))) {
+            continue;
+        }
+        if (t != cat && tensor_storage_root(t) == cat) {
+            return nullptr;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (t->src[j] && tensor_storage_root(t->src[j]) == cat &&
+                !(t == ssm && j == 0) && !(t == copy && j == 0)) {
+                return nullptr;
+            }
+        }
+    }
+    *copy_index = pi;
+    return copy;
+}
+
+// Match the cache write and ensure merging its execution into GDN preserves
+// the local ordering. Cross-split readers are checked separately during planning.
+static ggml_tensor * gdn_cache_store_match(const ggml_cgraph * graph, int gi, int * copy_index = nullptr) {
+    ggml_tensor * gdn = graph->nodes[gi];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(gdn, 0) != 1 || gdn->src[6]) {
+        return nullptr;
+    }
+    for (int j = 0; j < 6; ++j) {
+        if (!gdn->src[j] || gdn->src[j]->type != GGML_TYPE_F32) {
+            return nullptr;
+        }
+    }
+    const ggml_tensor * v = gdn->src[2];
+    const ggml_tensor * st = gdn->src[5];
+    const int64_t heads = v->ne[1];
+    if (heads != 32) {
+        return nullptr;
+    }
+    const size_t attention_bytes = 128 * (size_t) heads * sizeof(float);
+    const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
+    if (v->ne[0] != 128 || v->ne[2] != 1 || v->ne[3] != 1 ||
+        gdn->src[3]->ne[0] != 1 || !ggml_is_contiguous(gdn) || !ggml_is_contiguous(st) ||
+        st->ne[0] != 128 || st->ne[1] != 128 || st->ne[2] != heads || st->ne[3] != 1 ||
+        ggml_nbytes(gdn) != attention_bytes + state_bytes) {
+        return nullptr;
+    }
+    const int ci = next_compute_index(graph, gi);
+    if (ci < 0) {
+        return nullptr;
+    }
+    ggml_tensor * copy = graph->nodes[ci];
+    const ggml_tensor * cache = tensor_storage_root(copy);
+    if (copy->op != GGML_OP_CPY || copy->type != GGML_TYPE_F32 || !copy->src[0] || !copy->src[1] ||
+        !ggml_is_contiguous(copy) || !ggml_is_contiguous(copy->src[0]) ||
+        ggml_nbytes(copy) != state_bytes || ggml_nbytes(copy->src[0]) != state_bytes ||
+        tensor_storage_root(copy->src[0]) != gdn || tensor_storage_offset(copy->src[0]) != attention_bytes ||
+        !cache || cache->op != GGML_OP_NONE || !cache->buffer || !cache->data || !same_storage_range(st, copy)) {
+        return nullptr;
+    }
+    for (int i = 0; i < graph->n_nodes + graph->n_leafs; ++i) {
+        const ggml_tensor * t = i < graph->n_nodes ? graph->nodes[i] : graph->leafs[i - graph->n_nodes];
+        if (tensor_storage_root(t) == gdn && (t->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            tensor_storage_offset(t) + ggml_nbytes(t) > attention_bytes) {
+            return nullptr;
+        }
+        if (!op_is_compute(const_cast<ggml_tensor *>(t))) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * input = t->src[j];
+            if (input && tensor_storage_root(input) == gdn &&
+                tensor_storage_offset(input) + ggml_nbytes(input) > attention_bytes && !(t == copy && j == 0)) {
+                return nullptr;
+            }
+        }
+    }
+    if (copy_index) {
+        *copy_index = ci;
+    }
+    return copy;
+}
+
+// A null node in this plan marks an operation consumed by the fusion. Keep
+// the convolution at its original position so allocator lifetimes still hold.
+static std::unordered_map<int, spacemit_opnode> build_ssm_fusion_plan(const ggml_cgraph * graph) {
+    std::unordered_map<int, spacemit_opnode> plan;
+    for (int ci = 0; ci < graph->n_nodes; ++ci) {
+        ggml_tensor * cat = graph->nodes[ci];
+        if (cat->op != GGML_OP_CONCAT || !op_is_compute(cat)) {
+            continue;
+        }
+        ggml_tensor * ssm = nullptr;
+        int si = -1;
+        int64_t col0 = 0;
+        int cache_copy_idx = -1;
+        if (!ssm_conv_concat_fusable(graph, ci, true, &ssm, &si, &col0, &cache_copy_idx)) {
+            continue;
+        }
+        if (cache_copy_idx >= 0) {
+            plan.try_emplace(ci);
+            plan.try_emplace(cache_copy_idx);
+            plan.try_emplace(si, ssm, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_PERSISTENT,
+                             std::vector<ggml_tensor *>{graph->nodes[cache_copy_idx]});
+            continue;
+        }
+
+        auto & node = plan.try_emplace(ci, cat, std::vector<ggml_tensor *>{}, SPACEMIT_OP_CONCAT_STATE).first->second;
+        node.kernel_params[0] = (int32_t) col0;
+        plan.try_emplace(si, ssm, std::vector<ggml_tensor *>{}, SPACEMIT_OP_SSM_CONV_CONCAT);
+    }
+    return plan;
+}
+
+static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
+    ggml_tensor * n = graph->nodes[i];
 
     // Find the next compute node, skipping empty (NONE) nodes. test-backend-ops
     // inserts NONE sentinels between ops for out-of-bounds detection, which must
@@ -334,6 +621,17 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
     }
     ggml_tensor * next_node = (next_idx >= 0) ? graph->nodes[next_idx] : nullptr;
 
+    // Eval callbacks use uid-zero graph slices and may inspect an unmarked tail.
+    if (n->op == GGML_OP_GATED_DELTA_NET && graph->uid != 0 && ggml_get_op_params_i32(n, GDN_PARAM_CACHE_ONLY) == 1) {
+        int copy_index = -1;
+        if (ggml_tensor * copy = gdn_cache_store_match(graph, i, &copy_index)) {
+            nodes.emplace_back(n, std::vector<ggml_tensor *>{}, SPACEMIT_OP_GDN_STATE_STORE,
+                               std::vector<ggml_tensor *>{copy});
+            i = copy_index;
+            return true;
+        }
+    }
+
     // Pattern 1: RMS_NORM + MUL
     if (n->op == GGML_OP_RMS_NORM && next_node && next_node->op == GGML_OP_MUL) {
         const int          idxs[2] = { i, next_idx };
@@ -343,28 +641,6 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
             node.add_fused(next_node);
             nodes.push_back(std::move(node));
             i = next_idx;  // skip past the fused MUL node
-            return true;
-        }
-    }
-
-    // Pattern 2: CONCAT + SSM_CONV. Runs as TWO opnodes at the original node positions: the
-    // concat writes only the trailing columns that views read back (the conv state update), and
-    // the ssm_conv, at its own position after the state update CPY, reads the concat inputs
-    // directly. The ssm_conv must NOT be pulled to the concat position: the graph allocator
-    // plans buffer reuse on the original node order, so writing the ssm_conv output early can
-    // overwrite tensors that are still live between the two positions (bisected on Qwen3.5 GDN,
-    // 2026-10-20: fused-at-concat corrupted both 2B and 4B on K1/K3).
-    if (n->op == GGML_OP_CONCAT) {
-        ggml_tensor * ssm     = nullptr;
-        int           ssm_idx = -1;
-        int64_t       col0    = 0;
-        if (ssm_conv_concat_fusable(graph, i, true, &ssm, &ssm_idx, &col0)) {
-            spacemit_opnode cat(n, {}, SPACEMIT_OP_CONCAT_STATE);
-            cat.kernel_params[0] = (int32_t) col0;
-            nodes.push_back(std::move(cat));
-            // the ssm_conv half is emitted by try_fuse_node when the loop reaches its own
-            // node position (see the top of this function) — never here at the concat position
-            emitted.insert(ssm);
             return true;
         }
     }
@@ -398,6 +674,9 @@ static void * ggml_backend_spacemit_buffer_get_base(ggml_backend_buffer_t buffer
 
 static enum ggml_status ggml_backend_spacemit_buffer_init_tensor(ggml_backend_buffer_t buffer,
                                                                    ggml_tensor *         tensor) {
+    if (!ggml_spacemit_q6_compact_view_supported(tensor)) {
+        GGML_ABORT("SPACEMIT: unsupported view into compact Q6_K tensor %s", tensor->name);
+    }
     tensor->extra =
         (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
 
@@ -432,9 +711,14 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                       size_t                size) {
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
-    // Quantized tensors with tensor traits are physically repacked, so they
-    // must be uploaded atomically. Plain tensors preserve the ggml layout and
-    // support the partial writes used by test-backend-ops and graph inputs.
+    if (!tensor->extra && (tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_F32) &&
+        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        tensor->extra =
+            (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
+    }
+
+    // Repacked tensors require a complete upload. Tensors without a repack trait
+    // can be updated byte by byte.
     if (tensor->extra) {
         GGML_ASSERT(offset == 0);
         GGML_ASSERT(size == ggml_nbytes(tensor));
@@ -573,34 +857,56 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
     // stable shape-class, so the list is only rebuilt when the topology changes.
     // try_fuse_node folds matching patterns into fused opnodes and consumes their
     // nodes; non-matching nodes are appended as single ops.
-    if (!(graph->uid != 0 && sess->cached_graph.uid == graph->uid)) {
-        sess->cached_graph.uid = graph->uid;
-        sess->cached_graph.nodes.clear();
-        sess->cached_graph.nodes.reserve(graph->n_nodes);
-        std::unordered_set<ggml_tensor *> emitted;  // nodes already emitted by try_fuse_node
+    spacemit_session::graph_cache_entry * cached = nullptr;
+    if (graph->uid != 0) {
+        for (auto & entry : sess->cached_graphs) {
+            if (entry.uid == graph->uid) {
+                cached = &entry;
+                break;
+            }
+        }
+    }
+    if (cached == nullptr) {
+        if (graph->uid != 0) {
+            cached = &sess->cached_graphs[sess->next_graph_cache];
+            sess->next_graph_cache = (sess->next_graph_cache + 1) % sess->cached_graphs.size();
+        } else {
+            cached = &sess->uncached_graph;
+        }
+        // Scheduler split UIDs are unique; never inspect tensors in an unmatched entry.
+        cached->uid = 0;
+        cached->nodes.clear();
+        cached->nodes.reserve(graph->n_nodes);
+        auto ssm_plan = build_ssm_fusion_plan(graph);
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!op_is_compute(n)) {
                 continue;
             }
-            // On a match, try_fuse_node pushes the fused opnodes and advances i past
-            // the nodes it consumed; otherwise the node is appended as a single op.
-            if (try_fuse_node(graph, i, sess->cached_graph.nodes, emitted)) {
+            const auto ssm = ssm_plan.find(i);
+            if (ssm != ssm_plan.end()) {
+                if (ssm->second.node) {
+                    cached->nodes.push_back(std::move(ssm->second));
+                }
                 continue;
             }
-            sess->cached_graph.nodes.emplace_back(n);
+            if (try_fuse_node(graph, i, cached->nodes)) {
+                continue;
+            }
+            cached->nodes.emplace_back(n);
         }
 
         int n_fused = 0;
-        for (const auto & node : sess->cached_graph.nodes) {
+        for (const auto & node : cached->nodes) {
             if (!node.fused.empty() || node.opcode != SPACEMIT_OP_INVALID) {
                 n_fused++;
             }
         }
         GGML_LOG_DEBUG("ggml-spacemit: %s graph %llu: %zu opnodes, %d fused\n", sess->c_name(),
-                       (unsigned long long) graph->uid, sess->cached_graph.nodes.size(), n_fused);
+                       (unsigned long long) graph->uid, cached->nodes.size(), n_fused);
+        cached->uid = graph->uid;
     }
-    const auto & opnodes = sess->cached_graph.nodes;
+    const auto & opnodes = cached->nodes;
 
     int n_threads = sess->num_cores > 0 ? sess->num_cores : 1;
     size_t workspace_size = 0;
@@ -671,6 +977,8 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                 ctx.sync();
             }
 
+            // Flush each worker before returning to the runtime pool.
+            ggml_profile_flush_tls();
             ctx.clear();
         }
     );
@@ -694,19 +1002,37 @@ static void ggml_backend_spacemit_synchronize(ggml_backend_t backend) {
 static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph,
                                                  ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < graph->n_nodes; ++i) {
+        if (graph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_set_op_params_i32(graph->nodes[i], GDN_PARAM_CACHE_ONLY, 0);
+        }
         if (graph->nodes[i]->op == GGML_OP_SSM_CONV) {
             ggml_set_op_params_i32(graph->nodes[i], SSM_CONV_PARAM_INPUTS_KEPT, 0);
         }
     }
-    if (params == nullptr || params->add_alloc_dep == nullptr) {
+    if (params == nullptr || params->add_alloc_dep == nullptr || params->is_split_export == nullptr) {
         return;
+    }
+    // A terminal output view can live outside this split without a compute edge
+    // for the scheduler to report as an export. The hash set spans the full graph.
+    std::unordered_set<const ggml_tensor *> output_roots;
+    const auto & tensors = graph->visited_hash_set;
+    for (size_t i = 0; i < tensors.size; ++i) {
+        if (ggml_bitset_get(tensors.used, i) && (tensors.keys[i]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            output_roots.insert(tensor_storage_root(tensors.keys[i]));
+        }
     }
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * c = graph->nodes[i];
+        if (c->op == GGML_OP_GATED_DELTA_NET && tensors.size && output_roots.count(c) == 0 &&
+            !params->is_split_export(params->exports, c) && gdn_cache_store_match(graph, i)) {
+            ggml_set_op_params_i32(c, GDN_PARAM_CACHE_ONLY, 1);
+        }
         ggml_tensor * ssm     = nullptr;
         int           ssm_idx = -1;
         int64_t       col0    = 0;
-        if (c->op == GGML_OP_CONCAT && ssm_conv_concat_fusable(graph, i, false, &ssm, &ssm_idx, &col0)) {
+        int           cache_copy_idx = -1;
+        if (c->op == GGML_OP_CONCAT && !params->is_split_export(params->exports, c) &&
+                ssm_conv_concat_fusable(graph, i, false, &ssm, &ssm_idx, &col0, &cache_copy_idx)) {
             params->add_alloc_dep(params->user_data, c->src[0], ssm);
             params->add_alloc_dep(params->user_data, c->src[1], ssm);
             ggml_set_op_params_i32(ssm, SSM_CONV_PARAM_INPUTS_KEPT, 1);
@@ -833,6 +1159,7 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
             supp = true;
             break;
 
+        case GGML_OP_ARANGE:
         case GGML_OP_SCALE:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:

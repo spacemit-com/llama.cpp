@@ -38,6 +38,31 @@
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
+// The transpose kernel uses one shared batch stride and writes dense rows.
+// Equal element counts alone do not guarantee either layout property.
+static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    if (!src || op->type != src->type || !ggml_are_same_shape(op, src) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 &&
+        op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const size_t element_size = ggml_type_size(op->type);
+    if (src->nb[1] != element_size || src->nb[0] == src->nb[1] ||
+        src->nb[0] != src->ne[1] * element_size) {
+        return false;
+    }
+    // Singleton destination axes can have arbitrary strides, even when the
+    // tensor is contiguous. Compare against the physical dense plane size.
+    const size_t plane_size = op->ne[0] * op->ne[1] * element_size;
+    if (src->ne[2] * src->ne[3] > 1 && src->nb[2] != plane_size) {
+        return false;
+    }
+    return src->ne[3] <= 1 || src->nb[3] == src->ne[2] * src->nb[2];
+}
+
 // clang-format off
 #if defined(__riscv)
 
@@ -264,7 +289,11 @@ static gemm_path_f16 resolve_gemm_f16() {
         march.value, typeid(BLOC_TYPE), typeid(_spe_fp16_), NB, KB, NB, 8, Mode);
     o.reducesum      = &spacemit_kernels::ime2::reduce_kernel;
     o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
-    o.dot_gemv        = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
+    if constexpr (Mode == q41_zero_point_mode::fixed_8) {
+        o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40;
+    } else {
+        o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
+    }
     if (!o.castpack_a || !o.dequantpack_b || !o.reducesum) {
         GGML_ABORT("f16 link: spe dispatch getter returned null (pack=%d q41=%d reduce=%d)",
                    o.castpack_a ? 1 : 0, o.dequantpack_b ? 1 : 0, o.reducesum ? 1 : 0);
@@ -411,10 +440,11 @@ private:
                     size = GGML_PAD(size, sizeof(int64_t));
 
                     const int64_t ne02 = op->src[0]->ne[2];  // n_as, n_expert
-                    const int64_t ne12 = op->src[1]->ne[2];  // n_tokens
+                    // An expert may appear more than once in a token's IDs.
+                    const int64_t row_capacity = ggml_nelements(op->src[2]);
 
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
-                    size += sizeof_mmid_row_mapping * ne02 * (ne12 + 1) + (ne02 + 1) * sizeof(int64_t);
+                    size += sizeof_mmid_row_mapping * ne02 * (row_capacity + 1) + (ne02 + 1) * sizeof(int64_t);
 
                     size = GGML_PAD(size, sizeof(int64_t));
 
@@ -638,9 +668,11 @@ private:
                 }
             }
         } else if (tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size) {
+            constexpr int64_t staged_n_cols = NB_COLS;
+            const int64_t staged_b_bytes = staged_n_cols * row_stride_b;
             uint8_t * a_row = quant_a_buffer;
             uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
-            if ((gemm_workspace_size + per_nb_cols_wsize) <= tcm_buffer_size) {
+            if ((gemm_workspace_size + staged_b_bytes) <= tcm_buffer_size) {
                 a_row = (uint8_t *) tcm_buffer;
                 b_col = reinterpret_cast<uint8_t *>(tcm_buffer) + gemm_workspace_size;
             }
@@ -665,13 +697,22 @@ private:
 
             const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
 
-            const int64_t ni0     = (int64_t) ith * NB_COLS;
+            const auto staged_columns = [](int64_t count) {
+                if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> || std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                    // K blocks interleave all N32 rows. A partial output tile
+                    // still needs every packed K block, including padded rows.
+                    return (int64_t) GGML_PAD(count, NB_COLS);
+                } else {
+                    return count;
+                }
+            };
+            const int64_t ni0     = (int64_t) ith * staged_n_cols;
             const bool    active0 = ni0 < gemm_n;
-            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, (int64_t) NB_COLS) : 0;
+            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, staged_n_cols) : 0;
 
             if (ith % 2 == 0 && active0) {
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                staged_columns(nb0) * row_stride_b);
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
@@ -686,15 +727,15 @@ private:
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                staged_columns(nb0) * row_stride_b);
             }
 
-            const int64_t base_start = (int64_t) (ith & ~1) * NB_COLS;
-            const int64_t lane_off   = (int64_t) (ith & 1) * NB_COLS;
-            for (int64_t base = base_start; base < gemm_n; base += NB_COLS * nth) {
+            const int64_t base_start = (int64_t) (ith & ~1) * staged_n_cols;
+            const int64_t lane_off   = (int64_t) (ith & 1) * staged_n_cols;
+            for (int64_t base = base_start; base < gemm_n; base += staged_n_cols * nth) {
                 const int64_t ni      = base + lane_off;
                 const bool    active  = ni < gemm_n;
-                const int64_t nb_real = active ? std::min(gemm_n - ni, (int64_t) NB_COLS) : 0;
+                const int64_t nb_real = active ? std::min(gemm_n - ni, staged_n_cols) : 0;
 
                 if (has_pair && ith % 2 != 0) {
                     spine_barrier_wait(cur_barrier);
@@ -715,19 +756,21 @@ private:
 
                         rows_remaining -= rows_handled;
                     }
+
                 }
 
                 if (has_pair && ith % 2 == 0) {
                     spine_barrier_wait(cur_barrier);
                 }
 
-                const int64_t next_ni = ni + NB_COLS * nth;
+                const int64_t next_ni = ni + staged_n_cols * nth;
                 if (next_ni < gemm_n) {
-                    const int64_t next_nb = std::min(gemm_n - next_ni, (int64_t) NB_COLS);
+                    const int64_t next_nb = std::min(gemm_n - next_ni, staged_n_cols);
                     spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + next_ni * row_stride_b,
-                                                    next_nb * row_stride_b);
+                                                    staged_columns(next_nb) * row_stride_b);
                 }
             }
+
         } else {
             const int64_t task_count_m = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
             const int64_t task_count_n = spacemit_kernels::div_round_up(gemm_n, gemm_n_stride);
@@ -828,7 +871,14 @@ private:
 
         bool pad8_all = false;
         if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> && INTER_SIZE == 256) {
-            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned();
+            // Skip M8 tail padding for the validated K=2048, N=512 projection
+            // with broadcast activations and 2-4 tokens. Full M8 groups remain
+            // eligible. Wider projections retain their existing padding policy.
+            const bool small_token_batch = ids->ne[1] >= 2 && ids->ne[1] <= 4;
+            const bool narrow_broadcast_shape = ne00 == 2048 && ne01 == 512 && ne11 == 1;
+            const bool skip_m8_tail_padding = small_token_batch && narrow_broadcast_shape;
+            pad8_all = ids->ne[1] > 1 && quantize_a_i8_r4 != nullptr && ne01 % 32 == 0 && hp_aligned() &&
+                       !skip_m8_tail_padding;
         }
 
         if (!pad8_all && ne11 == 1) {
@@ -847,7 +897,8 @@ private:
             }
         }
 
-#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) *ne12 + (i1)]
+        const int64_t row_capacity = (int64_t) n_ids * ids->ne[1];
+#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * row_capacity + (i1)]
 
         int64_t *          matrix_row_counts       = (int64_t *) (ws_ptr + gemm_workspace_size);
         int32_t *          valid_ep_count          = (int32_t *) (matrix_row_counts + n_as);
@@ -864,7 +915,7 @@ private:
         const int64_t n_rows_all = (int64_t) n_ids * ids->ne[1];
         auto align64 = [](uintptr_t p) { return (p + 63) & ~(uintptr_t) 63; };
         const size_t nbw1_m4 = hp_aligned() ? a_k_blks * spacemit_kernels::q8_hp_al_row_blk_size : nbw1;
-        uintptr_t m4_ptr     = align64(reinterpret_cast<uintptr_t>(matrix_rows + n_as * ne12));
+        uintptr_t m4_ptr     = align64(reinterpret_cast<uintptr_t>(matrix_rows + n_as * row_capacity));
         if (hp_aligned()) {
             m4_ptr = (m4_ptr + spacemit_kernels::q8_hp_al_align - 1) & ~(uintptr_t) (spacemit_kernels::q8_hp_al_align - 1);
         }
@@ -1276,6 +1327,12 @@ private:
     }
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
+    return global_spine_env_info.use_ime2 && dk % 8 == 0 && dv % 32 == 0;
+}
+#endif
+
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
@@ -1287,6 +1344,13 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     const size_t bytes = row_size * op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3];
                         if (op->src[1]->type != traits->vec_dot_type) {
                             size = bytes;
+#if defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+                            if (op->src[0]->type == GGML_TYPE_BF16 &&
+                                traits->vec_dot_type == GGML_TYPE_BF16 && traits->nrows == 1 && op->src[1]->ne[1] >= 8) {
+                                const size_t panel_bytes = GGML_PAD(op->src[0]->ne[0] * 32 * sizeof(float), 64);
+                                size = GGML_PAD(bytes, 64) + 63 + n_threads * panel_bytes;
+                            }
+#endif
                             return true;
                         }
                     }
@@ -1301,11 +1365,12 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
                     // Tiled flash attention scratch (tile sizes defined in common.h)
                     // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                    size_t prefill = sizeof(float) *
-                                     (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK +
-                                      ggml::spacemit::cache_line_size_f32) *
-                                     n_tasks;
+                    size_t prefill = spacemit_kernels::rvv::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+#if defined(RISCV64_SPACEMIT_IME2)
+                    if (flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                        prefill = spacemit_kernels::ime2::flash_attn_ext_f16_tiled_workspace_size(op, n_tasks);
+                    }
+#endif
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                     // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
@@ -1349,7 +1414,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 }
                 if (op->src[1]->type == GGML_TYPE_F32 &&
                     ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot != nullptr) {
-                    spacemit_kernels::scalar::forward_mul_mat(ctx, op);
+                    spacemit_kernels::scalar::forward_mul_mat(ctx, op, op->src[0]->extra == this);
                     return true;
                 }
                 return false;
@@ -1419,6 +1484,9 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     default:
                         return false;
                 }
+            case GGML_OP_ARANGE:
+                spacemit_kernels::rvv::forward_arange_f32(ctx, op);
+                return true;
             case GGML_OP_SCALE:
                 if (op->src[0]->type == GGML_TYPE_F32) {
                     spacemit_kernels::rvv::forward_scale_f32(ctx, op);
@@ -1509,8 +1577,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     if (ggml_nelements(op) == 0) {
                         return true;
                     }
-                    if (op->type == src0->type && op->nb[0] == src0->nb[1] && src0->nb[0] != src0->nb[1] &&
-                        ggml_nelements(src0) == ggml_nelements(op)) {
+                    if (spacemit_cpy_dense_transpose_supported(op)) {
                         spacemit_kernels::rvv::forward_cpy_with_permute(ctx, op);
                         return true;
                     }
@@ -1519,7 +1586,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                         spacemit_kernels::rvv::forward_cpy_strided_f32(ctx, op);
                         return true;
                     }
-                    // row-contiguous F32 copy with arbitrary outer strides (GDN rollback snapshots)
+                    // Row-contiguous F32 copy with arbitrary outer strides.
                     if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
                         op->nb[0] == sizeof(float) && src0->nb[0] == sizeof(float) &&
                         op->ne[0] == src0->ne[0] && op->ne[1] == src0->ne[1] &&
@@ -1529,6 +1596,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     }
                     if (ggml_is_contiguous(op) && ggml_is_contiguous(src0) &&
                         ggml_nelements(src0) == ggml_nelements(op)) {
+                        if (op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32) {
+                            spacemit_kernels::rvv::forward_cpy_f32_to_i32(ctx, op);
+                            return true;
+                        }
                         if (op->type == GGML_TYPE_F16 && src0->type == GGML_TYPE_F32) {
                             spacemit_kernels::rvv::forward_cpy_f32_to_f16(ctx, op);
                             return true;
@@ -1701,8 +1772,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
         const bool supported_prec  = (dst->op_params[3] == GGML_PREC_F32 || dst->op_params[3] == GGML_PREC_UNDEFINED);
         const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-        const bool supported_shape = (DK > 0 && DK <= 256 && DV > 0 && DV <= 256);
-        const bool supported_vlen  = (__riscv_vlenb() == 128);
+        const bool supported_shape = (DK > 0 && DK <= 512 && DV > 0 && DV <= 512);
+        const size_t vlenb = __riscv_vlenb();
+        const bool use_tiled = neq1 >= ggml_fa_tile_config::Q;
+        const bool supported_vlen = vlenb == 128 || (vlenb == 32 && use_tiled);
 
         if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
             return false;
@@ -1714,9 +1787,6 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         // rows per thread
         const int ith = ctx.ith;
         const int nth = ctx.nth;
-
-        static constexpr int64_t Q_TILE_SZ = ggml_fa_tile_config::Q;
-        const bool               use_tiled = neq1 >= Q_TILE_SZ;
 
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;
@@ -1741,27 +1811,20 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             return true;
         }
 
-        int64_t nchunk = nth;
+        const int64_t dr = (nr + nth - 1) / nth;
+        const int64_t ir0 = dr * ith;
+        const int64_t ir1 = std::min(ir0 + dr, nr);
 
-        // The number of elements in each chunk
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
-
-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
-        int current_chunk = ith;
-
-        while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
-
-            if (use_tiled) {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
-                    ctx, dst, ir0, ir1);
-            } else {
-                spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
-                    ctx, dst, ir0, ir1);
+        if (use_tiled) {
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
+                return true;
             }
-
-            current_chunk += nth;
+#endif
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_rvv(ctx, dst, ir0, ir1);
+        } else {
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst, ir0, ir1);
         }
 
         return true;
@@ -1772,6 +1835,14 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         return 0;
     }
 };
+
+class tensor_traits_bf16 : public tensor_traits_common {
+    int repack(ggml_tensor * weight, const void * data, size_t size) const override {
+        return spacemit_kernels::scalar::repack_bf16(weight, data, size);
+    }
+};
+
+static const tensor_traits_bf16 bf16_impl;
 
 // Dense 2-D Q4 uses Q41Block/F16; MoE experts retain the integer path.
 static bool use_f16_link(const ggml_tensor * cur) {
@@ -1828,6 +1899,13 @@ private:
         return slices * m_pad * n_pad * sizeof(_Float16) + metadata_size;
     }
 
+    // MTP verification uses a fused four-row Q4_0 kernel without M16 padding or
+    // split-K F16 partials. Quantizing activations changes the M2-4 arithmetic,
+    // so restrict this path to the validated fixed-zero Q4_0 mode.
+    static bool small_m_fused_supported(const size_t M, const size_t K) {
+        return Mode == q41_zero_point_mode::fixed_8 && M >= 2 && M <= 4 && K % KB == 0;
+    }
+
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
@@ -1835,7 +1913,13 @@ private:
         const size_t N         = static_cast<size_t>(op->src[0]->ne[1]);
         const size_t M         = static_cast<size_t>(op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3]);
         const size_t K         = static_cast<size_t>(op->src[1]->ne[0]);
-        const size_t gemv_size = ((K + KB - 1) / KB) * 38;
+        const size_t gemv_rows = small_m_fused_supported(M, K) && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 ? M : 1;
+        size_t gemv_size = gemv_rows * ((K + KB - 1) / KB) * 38;
+        if (gemv_rows > 1) {
+            // Keep the interleaved four-row tile separate from the original
+            // quantized rows and align its FP32 scale fields.
+            gemv_size = GGML_PAD(gemv_size, 64) + 4 * (K / KB) * 38;
+        }
         size = std::max(partial_workspace_size(M, N, n_threads), GGML_PAD(gemv_size, sizeof(int64_t)));
         return true;
     }
@@ -1860,10 +1944,6 @@ private:
 
         const int ith = ctx.ith;
         const int nth = ctx.nth;
-
-        if (ith == 0 && getenv("GGML_SPACEMIT_Q41_TRACE") != nullptr) {
-            fprintf(stderr, "q41_mul_mat: N=%zu M=%zu K=%zu (%s)\n", N, M, K, M == 1 ? "decode" : "prefill");
-        }
 
         const size_t out_row_stride = dst->nb[1];  // bytes
 
@@ -1906,7 +1986,56 @@ private:
         const auto * b_src = reinterpret_cast<const uint8_t *>(src0->data);
         auto *       out   = reinterpret_cast<uint8_t *>(dst->data);
 
-        // Decode quantizes A once; workers compute separate N32 tiles without TCM staging.
+        if (small_m_fused_supported(M, K) && src1->ne[2] == 1 && src1->ne[3] == 1) {
+            constexpr size_t a_blk_len = 32;
+            const size_t a_blk_stride = spacemit_kernels::q8_blk_size(a_blk_len, true);
+            const size_t k_blks = K / KB;
+            const size_t quant_row_stride = k_blks * a_blk_stride;
+            GGML_ASSERT(ctx.workspace_size >= M * quant_row_stride);
+            auto * quant_a = reinterpret_cast<uint8_t *>(ctx.workspace);
+
+            // Distribute all (row, K-block) pairs, but end each quantizer call at
+            // its source row boundary so non-contiguous row strides are honored.
+            const size_t tasks = M * k_blks;
+            const size_t tasks_per_thread = (tasks + static_cast<size_t>(nth) - 1) / nth;
+            const size_t task_end = std::min((static_cast<size_t>(ith) + 1) * tasks_per_thread, tasks);
+            for (size_t task = static_cast<size_t>(ith) * tasks_per_thread; task < task_end;) {
+                const size_t row = task / k_blks;
+                const size_t kb0 = task % k_blks;
+                const size_t count = std::min(task_end - task, k_blks - kb0);
+                ops.quantize_a_gemv(
+                    a_blk_len, reinterpret_cast<const float *>(a_src + row * a_src_stride) + kb0 * a_blk_len,
+                    count * a_blk_len, quant_a + row * quant_row_stride + kb0 * a_blk_stride);
+                task += count;
+            }
+            ctx.sync();
+
+            const size_t packed_offset = GGML_PAD(M * quant_row_stride, 64);
+            GGML_ASSERT(ctx.workspace_size >= packed_offset + 4 * quant_row_stride);
+            uint8_t * quant_a_m4 = quant_a + packed_offset;
+            const size_t kb0 = k_blks * static_cast<size_t>(ith) / nth;
+            const size_t kb1 = k_blks * static_cast<size_t>(ith + 1) / nth;
+            if (kb1 > kb0) {
+                spacemit_kernels::ime2::pack_q8_rows_m4(quant_a + kb0 * a_blk_stride, quant_row_stride, M,
+                                                       kb1 - kb0, quant_a_m4 + kb0 * 4 * a_blk_stride);
+            }
+            ctx.sync();
+
+            const size_t b_row_stride = k_blks * ROW_PITCH;
+            constexpr size_t tile_cols = 32;
+            for (int64_t ni = static_cast<int64_t>(ith) * tile_cols; ni < static_cast<int64_t>(N);
+                 ni += static_cast<int64_t>(tile_cols) * nth) {
+                const size_t nb_real = std::min(N - static_cast<size_t>(ni), tile_cols);
+                const uint8_t * b_row = b_src + ni * b_row_stride;
+                GGML_ASSERT(out_row_stride % sizeof(float) == 0);
+                spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40(
+                    quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
+                    M, nb_real, k_blks, out_row_stride / sizeof(float));
+            }
+            return true;
+        }
+
+        // Decode quantizes A once; workers compute separate N32 weight tiles.
         if (M == 1 && K % KB == 0) {
             constexpr size_t a_blk_len      = 32;
             const size_t     a_blk_stride   = spacemit_kernels::q8_blk_size(a_blk_len, true);
@@ -1927,6 +2056,27 @@ private:
 
                 ctx.sync();
 
+                uint8_t * expanded = nullptr;
+                if (K <= 2048 && N >= 1024 && k_blks <= tcm_size / 512) {
+                    expanded = reinterpret_cast<uint8_t *>(tcm_buffer);
+                    spacemit_kernels::ime2::expand_q8_gemv_a(quant_a, expanded, k_blks);
+                }
+                const auto expanded_gemv = Mode == q41_zero_point_mode::fixed_8
+                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40_expanded
+                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41_expanded;
+
+                const uint8_t * gemv_a = quant_a;
+                const size_t stage_offset = expanded ? GGML_PAD(k_blks * 512, 128) : 0;
+                if ((!expanded || Mode != q41_zero_point_mode::fixed_8) &&
+                    K >= 256 && N >= 256 && stage_offset <= tcm_size &&
+                    gemv_ws_needed <= tcm_size - stage_offset) {
+                    auto * local_a = reinterpret_cast<uint8_t *>(tcm_buffer) + stage_offset;
+                    // Retain the compact 38-byte layout and all scale/sum bits.
+                    // The optional expanded operand occupies a disjoint prefix.
+                    memcpy(local_a, quant_a, gemv_ws_needed);
+                    gemv_a = local_a;
+                }
+
                 const size_t b_row_stride = k_blks * ROW_PITCH;
                 constexpr size_t tile_cols = 32;
                 for (int64_t ni = (int64_t) ith * tile_cols; ni < (int64_t) N;
@@ -1934,7 +2084,11 @@ private:
                     const int64_t nb_real = std::min((int64_t) N - ni, (int64_t) tile_cols);
                     const uint8_t * b_row = b_src + ni * b_row_stride;
                     auto *          c_row = reinterpret_cast<float *>(out) + ni;
-                    gemv_func(quant_a, b_row, c_row, (size_t) nb_real, k_blks);
+                    if (expanded) {
+                        expanded_gemv(gemv_a, b_row, c_row, (size_t) nb_real, k_blks, expanded);
+                    } else {
+                        gemv_func(gemv_a, b_row, c_row, (size_t) nb_real, k_blks);
+                    }
                 }
                 return true;
             }
@@ -2554,6 +2708,135 @@ private:
     }
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
+class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
+    static constexpr int64_t k = 2048;
+    static constexpr int64_t n = 248320;
+    static constexpr size_t row_bytes = (k / 32) * 38;
+    static constexpr size_t tile_bytes = (k / QK_K) * q6_compact_layout::tile_bytes;
+
+    bool work_size(int, const ggml_tensor * op, size_t & size) const override {
+        if (op->op != GGML_OP_MUL_MAT || !op->src[1] || op->src[1]->ne[0] != k ||
+            op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+            return false;
+        }
+        size = ggml_nrows(op->src[1]) * row_bytes;
+        return true;
+    }
+
+    static size_t row_offset(const ggml_tensor * t, size_t row) {
+        const size_t i1 = row % t->ne[1];
+        row /= t->ne[1];
+        return i1 * t->nb[1] + row % t->ne[2] * t->nb[2] + row / t->ne[2] * t->nb[3];
+    }
+
+    bool compute_forward(ggml::spacemit::context & ctx, ggml_tensor * out) const override {
+        size_t workspace_size;
+        if (!work_size(ctx.nth, out, workspace_size)) {
+            return false;
+        }
+        GGML_ASSERT(ctx.workspace_size >= workspace_size && out->nb[0] == sizeof(float));
+        const auto * input = out->src[1];
+        const auto * source = static_cast<const uint8_t *>(input->data);
+        const auto * weights = static_cast<const uint8_t *>(out->src[0]->data);
+        const size_t rows = ggml_nrows(input);
+        auto * a = static_cast<uint8_t *>(ctx.workspace);
+        const size_t blocks = k / 32;
+        const size_t begin = rows * blocks * ctx.ith / ctx.nth;
+        const size_t end = rows * blocks * (ctx.ith + 1) / ctx.nth;
+        for (size_t i = begin; i < end;) {
+            const size_t row = i / blocks;
+            const size_t block = i % blocks;
+            const size_t count = std::min(blocks - block, end - i);
+            const auto * src = source + row_offset(input, row) + block * 32 * input->nb[0];
+            if (input->nb[0] == sizeof(float)) {
+                spacemit_kernels::rvv::quantize_a_i8_r1(32, reinterpret_cast<const float *>(src), count * 32, a + i * 38);
+            } else {
+                for (size_t b = 0; b < count; ++b) {
+                    float values[32];
+                    for (size_t d = 0; d < 32; ++d) {
+                        memcpy(values + d, src + (b * 32 + d) * input->nb[0], sizeof(float));
+                    }
+                    spacemit_kernels::rvv::quantize_a_i8_r1(32, values, 32, a + (i + b) * 38);
+                }
+            }
+            i += count;
+        }
+        ctx.sync();
+        auto * stage = static_cast<uint8_t *>(ctx.shared.data);
+        size_t stage_size = ctx.shared.size;
+        static_assert(row_bytes % 128 == 0 && tile_bytes % 128 == 0);
+        if (stage) {
+            const size_t padding = (128 - (reinterpret_cast<uintptr_t>(stage) % 128)) % 128;
+            if (padding <= stage_size) {
+                stage += padding;
+                stage_size -= padding;
+            } else {
+                stage_size = 0;
+            }
+        }
+        const bool staged = stage && tile_bytes <= stage_size;
+        if (staged && workspace_size <= stage_size - tile_bytes) {
+            spacemit_kernels::rvv::memcpy1d(stage, a, workspace_size);
+            a = stage;
+            stage += workspace_size;
+        }
+        const size_t tiles = n / 32;
+        const size_t lane = ctx.ith % 2;
+        const bool paired = lane != 0 || ctx.ith + 1 < ctx.nth;
+        GGML_ASSERT(!paired || (global_spine_env_info.init_barrier && ctx.ith / 2 < spine_init_barrier_count));
+        auto * barrier = paired ? &global_spine_env_info.init_barrier[ctx.ith / 2] : nullptr;
+        auto copy = [&](size_t tile) {
+            if (staged && tile < tiles) {
+                spacemit_kernels::rvv::memcpy1d(stage, weights + tile * tile_bytes, tile_bytes);
+            }
+        };
+        if (!lane) {
+            copy(ctx.ith);
+        }
+        if (paired) {
+            spine_barrier_wait(barrier);
+        }
+        if (lane) {
+            copy(ctx.ith);
+        }
+        for (size_t base = ctx.ith - lane; base < tiles; base += ctx.nth) {
+            const size_t tile = base + lane;
+            if (paired && lane) {
+                spine_barrier_wait(barrier);
+            }
+            if (tile < tiles) {
+                const uint8_t * b = staged ? stage : weights + tile * tile_bytes;
+                for (size_t row = 0; row < rows; ++row) {
+                    auto * dst = reinterpret_cast<float *>(static_cast<uint8_t *>(out->data) + row_offset(out, row));
+                    spacemit_kernels::ime2::q6_compact_dot_tile(a + row * row_bytes, b, dst + tile * 32, k / QK_K);
+                }
+            }
+            if (paired && !lane) {
+                spine_barrier_wait(barrier);
+            }
+            copy(tile + ctx.nth);
+        }
+        return true;
+    }
+
+    int repack(ggml_tensor * t, const void * data, size_t size) const override {
+        return repack_q6_head_compact(t, data, size);
+    }
+
+    void unpack(const ggml_tensor * t, void * data, size_t size) const override {
+        unpack_q6_head_compact(t, data, size);
+    }
+};
+#endif
+// Apply the exact inverse only to canonical Q8_0. Converted F32 and Q5_0
+// weights keep their own logical readback behavior.
+class tensor_traits_q8_0_ime2 : public tensor_traits<block_q8_0, 32, 32> {
+    void unpack(const ggml_tensor * t, void * data, size_t data_size) const override {
+        GGML_ASSERT(unpack_q8_0_32_to_q8_0(t, data, data_size) == 0);
+    }
+};
+
 // Q5_0 weights converted exactly to Q8_0 at load time and run on the Q8_0 IME path
 class tensor_traits_q5_0_as_q8_0 : public tensor_traits<block_q8_0, 32, 32> {
     int repack(ggml_tensor * t, const void * data, size_t data_size) const override {
@@ -2590,15 +2873,80 @@ static const auto & f16_traits() {
 // Impl By RVV
 static const tensor_traits_common               rvv_impl;
 
+class tensor_traits_f32 : public tensor_traits_common {
+    int repack(ggml_tensor * t, const void * data, size_t size) const override {
+        return spacemit_kernels::scalar::repack_f32(t, data, size);
+    }
+};
+
+static const tensor_traits_f32 f32_impl;
+
 }  // namespace ggml::cpu::riscv64_spacemit
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static const ggml_tensor * q6_compact_view_root(const ggml_tensor * tensor) {
+    const ggml_tensor * root = tensor->view_src;
+    if (root == nullptr) {
+        return nullptr;
+    }
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    return root->extra == &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>()
+        ? root : nullptr;
+}
+#endif
+
+bool ggml_spacemit_q6_compact_view_supported(const ggml_tensor * tensor) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    const ggml_tensor * root = q6_compact_view_root(tensor);
+    if (root != nullptr) {
+        if (tensor->type != root->type || !ggml_are_same_shape(tensor, root)) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            if (tensor->nb[i] != root->nb[i]) {
+                return false;
+            }
+        }
+        for (const ggml_tensor * view = tensor; view->view_src != nullptr; view = view->view_src) {
+            if (view->view_offs != 0) {
+                return false;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(tensor);
+#endif
+    return true;
+}
+
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type(const ggml_tensor * cur) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    const ggml_tensor * root = q6_compact_view_root(cur);
+    if (root != nullptr) {
+        return ggml_spacemit_q6_compact_view_supported(cur)
+            ? static_cast<const ggml::spacemit::tensor_traits_base *>(root->extra) : nullptr;
+    }
+#endif
     using ggml::cpu::riscv64_spacemit::f16_traits;
     using ggml::cpu::riscv64_spacemit::i8_traits;
     using ggml::cpu::riscv64_spacemit::q41_zero_point_mode;
     using ggml::cpu::riscv64_spacemit::traits_instance;
 
     switch (cur->type) {
+        case GGML_TYPE_BF16:
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && !cur->view_src &&
+                cur->op == GGML_OP_NONE &&
+                (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                 (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                cur->ne[0] > 0 && cur->ne[1] > 0 && cur->ne[1] % 128 == 0 &&
+                cur->ne[2] == 1 && cur->ne[3] == 1 && ggml_is_contiguous(cur)) {
+                return &ggml::cpu::riscv64_spacemit::bf16_impl;
+            }
+#endif
+            break;
         case GGML_TYPE_Q2_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -2693,6 +3041,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
             {
 #if defined(RISCV64_SPACEMIT_IME2)
                 if ((ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
+                    if (!cur->view_src && cur->op == GGML_OP_NONE && ggml_is_contiguous(cur) &&
+                        cur->ne[0] == 2048 && cur->ne[1] == 248320 && cur->ne[2] == 1 && cur->ne[3] == 1) {
+                        return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>();
+                    }
                     return &i8_traits<block_q6_K, 32, 32>();
                 }
 #endif
@@ -2702,7 +3054,13 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
             {
 #if defined(RISCV64_SPACEMIT_IME2)
                 if ((ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
-                    return &i8_traits<block_q8_0, 32, 32>();
+                    const int rank = ggml_n_dims(cur);
+                    // Packed MoE kernels index experts separately; each expert must
+                    // start on a complete N32 tile. Keep partial tiles canonical.
+                    const bool packed_experts = rank == 3 && cur->ne[1] % 32 == 0;
+                    if (!cur->view_src && ggml_is_contiguous(cur) && (rank == 2 || packed_experts)) {
+                        return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q8_0_ime2>();
+                    }
                 }
 #endif
             }
@@ -2746,6 +3104,13 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
                     (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
                     return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_f32_as_q8_0>();
                 }
+                if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+                    !cur->view_src && cur->op == GGML_OP_NONE &&
+                    (cur->buffer == nullptr || ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                     (cur->data == nullptr && ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY)) &&
+                    cur->ne[0] > 0 && cur->ne[1] > 0 && ggml_is_matrix(cur) && ggml_is_contiguous(cur)) {
+                    return &ggml::cpu::riscv64_spacemit::f32_impl;
+                }
 #endif
             }
             break;
@@ -2775,6 +3140,13 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
 
     const size_t blck_size = ggml_blck_size(tensor->type);
     if (blck_size == 1) {
+        if (tensor->type == GGML_TYPE_BF16 && ggml_spacemit_get_optimal_repack_type(tensor)) {
+            return spacemit_kernels::scalar::repack_size_bf16(tensor);
+        }
+        if (tensor->type == GGML_TYPE_F32 && ggml_spacemit_get_optimal_repack_type(tensor) ==
+                &ggml::cpu::riscv64_spacemit::f32_impl) {
+            return spacemit_kernels::scalar::repack_size_f32(tensor);
+        }
         return plain_nbytes();
     }
 
@@ -2814,9 +3186,19 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             }
             break;
         case GGML_TYPE_Q6_K:
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (ggml_spacemit_get_optimal_repack_type(tensor) ==
+                &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>()) {
+                return (ggml_nbytes(tensor) / sizeof(block_q6_K)) *
+                    (ggml::cpu::riscv64_spacemit::q6_compact_layout::tile_bytes / 32);
+            }
+#endif
             nbytes = remap_block_nbytes(sizeof(block_q6_K), sizeof(block_q8_0) * 8, 32);
             break;
         case GGML_TYPE_Q8_0:
+            if (!ggml_spacemit_get_optimal_repack_type(tensor)) {
+                return ggml_nbytes(tensor);
+            }
             nbytes = remap_block_nbytes(sizeof(block_q8_0), sizeof(block_q8_0), 32);
             break;
         case GGML_TYPE_Q2_K:
@@ -2864,6 +3246,12 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // They run at their original graph positions (see try_fuse_node); the allocator plans buffer
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
+        case SPACEMIT_OP_SSM_CONV_PERSISTENT:
+            spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
+            return true;
+        case SPACEMIT_OP_GDN_STATE_STORE:
+            spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0]);
+            return true;
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)
             if (!spacemit_kernels::rvv::forward_concat_dim0_transposed_f32(ctx, node.node,
@@ -2893,10 +3281,24 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
         return nullptr;
     }
 
+    // Views use logical byte offsets. An alias of a packed weight cannot
+    // directly feed either the dense IME or canonical scalar dot path.
+    if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
+        op->src[0] && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->view_src) {
+        const ggml_tensor * base = op->src[0]->view_src;
+        while (base->view_src) {
+            base = base->view_src;
+        }
+        if (base->extra || ggml_spacemit_get_optimal_repack_type(base)) {
+            return nullptr;
+        }
+    }
+
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
         case GGML_OP_MUL_MAT:
-            if (op->src[0] && op->src[1] && ggml_n_dims(op->src[0]) == 2 &&
+            if (op->src[0] && op->src[1] &&
+                (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
                 op->src[1]->type == GGML_TYPE_F32) {
                 const auto * traits = static_cast<const ggml::spacemit::tensor_traits_base *>(op->src[0]->extra);
                 if (traits) return traits;
@@ -2920,6 +3322,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             if (op->src[0] && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)) {
+                return common;
+            }
+            break;
+        case GGML_OP_ARANGE:
+            if (op->type == GGML_TYPE_F32 && ggml_is_vector(op) && ggml_is_contiguous(op)) {
                 return common;
             }
             break;
@@ -2997,15 +3404,14 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             if (op->src[0] && ggml_nelements(op) == 0) {
                 return common;
             }
-            if (op->src[0] && op->type == op->src[0]->type && op->nb[0] == op->src[0]->nb[1] &&
-                op->src[0]->nb[0] != op->src[0]->nb[1] && ggml_nelements(op->src[0]) == ggml_nelements(op)) {
+            if (spacemit_cpy_dense_transpose_supported(op)) {
                 return common;
             }
             if (op->src[0] && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(op) && ggml_nelements(op->src[0]) == ggml_nelements(op)) {
                 return common;
             }
-            // row-contiguous F32 copy with arbitrary outer strides (GDN rollback-snapshot copies)
+            // Row-contiguous F32 copy with arbitrary outer strides.
             if (op->src[0] && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                 op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
                 op->ne[0] == op->src[0]->ne[0] && op->ne[1] == op->src[0]->ne[1] &&
@@ -3013,7 +3419,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             }
             if (op->src[0] &&
-                ((op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F32) ||
+                (((op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_I32) && op->src[0]->type == GGML_TYPE_F32) ||
                  (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F16)) &&
                 ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
                 ggml_nelements(op->src[0]) == ggml_nelements(op)) {
@@ -3150,8 +3556,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             break;
         case GGML_OP_GATED_DELTA_NET:
-            if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 ||
-                ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime1) {
+            if (ggml_get_op_params_i32(op, 0) == 1 &&
+                (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 ||
+                 ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime1)) {
                 return common;
             }
             break;
@@ -3172,6 +3579,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
         case GGML_OP_MUL_MAT:
             // Generic CPU dot fallback for dense or unsupported quantized
             // layouts which do not have a repacked Spacemit trait.
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_Q8_0 &&
+                (op->src[0]->extra || ggml_spacemit_get_optimal_repack_type(op->src[0]))) {
+                break;
+            }
             if (op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32 &&
                 ggml_get_type_traits_cpu(op->src[0]->type)->vec_dot != nullptr) {
                 return common;
