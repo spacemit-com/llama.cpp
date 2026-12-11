@@ -1966,6 +1966,14 @@ private:
         const size_t nt_count = N / F16_N_TILE;
         const size_t ith      = ctx.ith;
         const size_t nth      = ctx.nth;
+        constexpr int64_t in_tile_bytes =
+            mlir::speir::ConstAlignedPackedPtr<
+                _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                mlir::speir::RowMajor>::tile_elems * sizeof(_Float16);
+        constexpr int64_t weight_tile_bytes =
+            mlir::speir::ConstAlignedPackedPtr<
+                _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                mlir::speir::RowMajor>::tile_elems * sizeof(_Float16);
 
         // A stays resident in TCM for every M16 tile, so kb covers all of them plus one B tile.
         const size_t tcm_size = static_cast<size_t>(ctx.shared.size);
@@ -2021,8 +2029,18 @@ private:
                     const size_t m0  = mt * F16_M_TILE;
                     float *      out = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + m0 * dst->nb[1]) +
                                        nt * F16_N_TILE;
-                    ops_.dot_f32acc(kk, b_tile, a_tile + mt * F16_M_TILE * kb, out,
-                                    std::min(F16_M_TILE, M - m0), F16_N_TILE, N, k0 != 0);
+                    spacemit_kernels::ime2::gemm_kernel(
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(a_tile + mt * F16_M_TILE * kb),
+                        { int64_t(kk * F16_M_TILE * sizeof(_Float16)), in_tile_bytes },
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(b_tile),
+                        { int64_t(kk * F16_N_TILE * sizeof(_Float16)), weight_tile_bytes },
+                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out),
+                        { int64_t(F16_M_TILE * dst->nb[1]), int64_t(dst->nb[1]) },
+                        std::min(F16_M_TILE, M - m0), F16_N_TILE, kk, k0 != 0);
                 }
             }
         }
@@ -3805,8 +3823,8 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     if (x->ne[0] < 32 || x->ne[0] > 1024 || x->ne[0] % 32) {
         FFN_REJECT("K out of range");
     }
-    if (x->ne[1] < 2 || x->ne[1] > 128) {
-        FFN_REJECT("M out of range");
+    if (x->ne[1] < 5 || x->ne[1] > 128) {
+        FFN_REJECT("M out of range for fused F16 path");
     }
     if (first->ne[2] != 1 || first->ne[3] != 1 || first->ne[0] <= 0 || first->ne[0] % 32) {
         FFN_REJECT("N out of range");
