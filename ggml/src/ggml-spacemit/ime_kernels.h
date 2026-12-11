@@ -119,7 +119,8 @@ void gemm_kernel(
     const std::array<int64_t, 2> &                                                                           out_stride,
     int64_t                                                                                                  M,
     int64_t                                                                                                  N,
-    int64_t                                                                                                  K);
+    int64_t                                                                                                  K,
+    bool                                                                                                     accumulate);
 
 void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
                  const std::array<int64_t, 2> &                                    in_stride,
@@ -129,7 +130,8 @@ void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8
                  const std::array<int64_t, 2> &                                    out_stride,
                  int64_t                                                           M,
                  int64_t                                                           N,
-                 int64_t                                                           K);
+                 int64_t                                                           K,
+                 bool                                                              accumulate);
 
 void gemm_kernel(mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<16, 8>> in,
                  const std::array<int64_t, 2> & in_stride,
@@ -195,25 +197,8 @@ template <typename in_type, typename weight_type, typename out_type>
                                                const std::array<int64_t, 2> & out_stride,
                                                int64_t                        M,
                                                int64_t                        N,
-                                               int64_t                        K)
-    -> decltype(detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, M, N, K)) {
-    if (!detail::gemm_single_tile(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, false)) {
-        detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
-    }
-}
-
-// Accumulation is available for row-major F32 output; add C after computing each tile.
-template <typename in_type, typename weight_type, typename out_type>
-[[gnu::always_inline]] inline auto gemm_kernel(in_type                        in,
-                                               const std::array<int64_t, 2> & in_stride,
-                                               weight_type                    weight,
-                                               const std::array<int64_t, 2> & weight_stride,
-                                               out_type                       out,
-                                               const std::array<int64_t, 2> & out_stride,
-                                               int64_t                        M,
-                                               int64_t                        N,
                                                int64_t                        K,
-                                               bool                           accumulate)
+                                               bool                           accumulate = false)
     -> decltype(detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, accumulate)) {
     if (!detail::gemm_single_tile(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, accumulate)) {
         detail::gemm_kernel(in, in_stride, weight, weight_stride, out, out_stride, M, N, K, accumulate);

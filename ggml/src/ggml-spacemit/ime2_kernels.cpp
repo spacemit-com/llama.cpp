@@ -5799,7 +5799,7 @@ void detail::gemm_kernel(
     mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<32, 8>> weight,
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::Tile2D<1, 1>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K, bool) {
     gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
 }
 
@@ -5810,7 +5810,7 @@ void detail::gemm_kernel(
     const std::array<int64_t, 2> & weight_stride,
     mlir::speir::PackedPtr<_Float16, mlir::speir::TileLayout<
         mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>> out,
-    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K) {
+    const std::array<int64_t, 2> & out_stride, int64_t M, int64_t N, int64_t K, bool) {
     gemm_kernel_impl(in, in_stride, weight, weight_stride, out, out_stride, M, N, K);
 }
 
