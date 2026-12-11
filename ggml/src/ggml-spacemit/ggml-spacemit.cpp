@@ -463,12 +463,12 @@ static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int c
     const ggml_tensor * q = cat->src[1];
     const ggml_tensor * w = ssm->src[1];
     const int64_t channels = cat->ne[1];
-    if (channels <= 0 || cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 ||
+    const int64_t tokens = q->ne[0];
+    if (channels <= 0 || tokens <= 0 || cat->ne[0] != tokens + 3 || cat->ne[2] != 1 || cat->ne[3] != 1 ||
         !ggml_is_contiguous(cat) || !ggml_is_contiguous(st) || st->ne[0] != 3 ||
         st->ne[1] != channels || st->ne[2] != 1 || st->ne[3] != 1 ||
-        q->ne[0] != 1 ||
         q->ne[1] != channels || q->ne[2] != 1 || q->ne[3] != 1 ||
-        ssm->ne[0] != channels || ssm->ne[1] != 1 || ssm->ne[2] != 1 || ssm->ne[3] != 1 ||
+        ssm->ne[0] != channels || ssm->ne[1] != tokens || ssm->ne[2] != 1 || ssm->ne[3] != 1 ||
         !ggml_is_contiguous(ssm) || w->ne[1] != channels || w->ne[2] != 1 || w->ne[3] != 1) {
         return nullptr;
     }
@@ -484,7 +484,7 @@ static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int c
         !ggml_is_contiguous(copy) || ggml_nbytes(copy) != state_bytes ||
         last->type != GGML_TYPE_F32 || last->ne[0] != 3 || last->ne[1] != channels ||
         last->ne[2] != 1 || last->ne[3] != 1 || last->nb[0] != sizeof(float) || last->nb[1] != cat->nb[1] ||
-        tensor_storage_root(last) != cat || tensor_storage_offset(last) != sizeof(float) ||
+        tensor_storage_root(last) != cat || tensor_storage_offset(last) != (size_t) tokens * sizeof(float) ||
         !cache || cache->op != GGML_OP_NONE || !cache->buffer || !cache->data ||
         !same_storage_range(st, copy) || tensor_storage_root(q) == cache ||
         tensor_storage_root(w) == cache || (copy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
