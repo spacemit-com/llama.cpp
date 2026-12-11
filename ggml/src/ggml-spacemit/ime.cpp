@@ -255,16 +255,18 @@ static gemm_path_i8 resolve_gemm_i8() {
 struct gemm_path_f16 {
     mlir::speir::spekernel::spe_pack_cast_function_def castpack_a;     // f32 -> f16 [K/8][16][8]
     mlir::speir::spekernel::spe_pack_cast_function_def dequantpack_b;  // Q41Block -> f16 [K/8][32][8]
-    mlir::speir::spekernel::spe_reducesum_mxn_function_def reducesum;  // f16 partials -> f32 (split-K)
+    decltype(&spacemit_kernels::ime2::reduce_kernel<
+             mlir::speir::ConstAlignedPackedPtr<
+                 _Float16,
+                 mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>,
+                 64,
+                 mlir::speir::RowMajor>,
+             mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>>) reducesum;  // split-K -> F32
 
     // Decode uses INT32 GEMV directly over Q41Block.
     spacemit_kernels::quantize_a_row_def quantize_a_gemv;
     using dot_gemv_def   = decltype(&spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41);
-    using dot_f16acc_def = decltype(&spacemit_kernels::ime2::gemm_kernel_f16f16f16_m16_vfwmadot);
-    using dot_f32acc_def = decltype(&spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot);
-    dot_gemv_def   dot_gemv;
-    dot_f16acc_def dot_f16acc;  // F16 partial output.
-    dot_f32acc_def dot_f32acc;  // F32 output, optionally accumulated.
+    dot_gemv_def dot_gemv;
 };
 
 using q41_zero_point_mode = mlir::speir::spekernel::ime2::q41_zero_point_mode;
@@ -285,16 +287,13 @@ static gemm_path_f16 resolve_gemm_f16() {
         march.value, typeid(float), typeid(_spe_fp16_), 1, 1, 16, 8);
     o.dequantpack_b = mlir::speir::spekernel::ime2::get_spe_pack_cast_function(
         march.value, typeid(BLOC_TYPE), typeid(_spe_fp16_), NB, KB, NB, 8, Mode);
-    o.reducesum = mlir::speir::spekernel::rvv::get_spe_reducesum_mxn_function(
-        march.value, typeid(_spe_fp16_), typeid(float), 16, 32, 1, 1);
+    o.reducesum      = &spacemit_kernels::ime2::reduce_kernel;
     o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
     if constexpr (Mode == q41_zero_point_mode::fixed_8) {
         o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40;
     } else {
         o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
     }
-    o.dot_f16acc      = &spacemit_kernels::ime2::gemm_kernel_f16f16f16_m16_vfwmadot;
-    o.dot_f32acc      = &spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot;
     if (!o.castpack_a || !o.dequantpack_b || !o.reducesum) {
         GGML_ABORT("f16 link: spe dispatch getter returned null (pack=%d q41=%d reduce=%d)",
                    o.castpack_a ? 1 : 0, o.dequantpack_b ? 1 : 0, o.reducesum ? 1 : 0);
@@ -1876,8 +1875,10 @@ public:
     tensor_traits_f16() : ops_(resolve_gemm_f16<BLOC_TYPE, NB_COLS, INTER_SIZE, Mode>()) {}
 
 private:
-    static constexpr size_t F16_M_TILE = 16;
-    static constexpr size_t F16_N_TILE = 32;
+    static constexpr size_t F16_M_TILE =
+        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>::tile_r;
+    static constexpr size_t F16_N_TILE =
+        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>::tile_c;
 
     static constexpr size_t KB = (size_t) INTER_SIZE;   // K elements per block
     static constexpr size_t NB = (size_t) NB_COLS;      // rows per block
@@ -1948,6 +1949,22 @@ private:
 
         constexpr size_t m_tile = F16_M_TILE;
         constexpr size_t n_tile = F16_N_TILE;
+        constexpr int64_t in_tile_bytes =
+            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
+                                               64, mlir::speir::RowMajor>::tile_elems *
+            sizeof(_Float16);
+        constexpr int64_t weight_tile_bytes =
+            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
+                                               64, mlir::speir::RowMajor>::tile_elems *
+            sizeof(_Float16);
+        constexpr int64_t out_tile_bytes =
+            mlir::speir::AlignedPackedPtr<
+                _Float16,
+                mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>, 64,
+                mlir::speir::RowMajor>::tile_elems *
+            sizeof(_Float16);
+        const std::array<int64_t, 2> out_stride = {
+            int64_t(m_tile * out_row_stride), int64_t(out_row_stride)};
         const size_t     mt_count = (M + m_tile - 1) / m_tile;
         const size_t     nt_count = (N + n_tile - 1) / n_tile;
         const size_t partial_workspace = ctx.workspace_size;
@@ -2113,9 +2130,17 @@ private:
                         for (size_t mt = 0; mt < m_tiles; ++mt) {
                             const size_t tm0    = mt * m_tile;
                             float *     c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                            ops.dot_f32acc(
-                                kk, b_tile, a_tile + mt * m_tile * kb_a, c_tile,
-                                std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                            spacemit_kernels::ime2::gemm_kernel(
+                                mlir::speir::ConstAlignedPackedPtr<
+                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                    mlir::speir::RowMajor>(a_tile + mt * m_tile * kb_a),
+                                { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                mlir::speir::ConstAlignedPackedPtr<
+                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                    mlir::speir::RowMajor>(b_tile),
+                                { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                         }
                     }
                 }
@@ -2157,9 +2182,17 @@ private:
                                           static_cast<int64_t>(kk),
                                           1, static_cast<int64_t>(kk / 8));
                                 float * c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                ops.dot_f32acc(
-                                    kk, b_tile, a_tile + mt * m_tile * kb, c_tile,
-                                    std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                                spacemit_kernels::ime2::gemm_kernel(
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
+                                    { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(b_tile),
+                                    { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                    std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                             }
                         }
                     }
@@ -2232,9 +2265,17 @@ private:
                                 for (size_t mt = 0; mt < m_tiles; ++mt) {
                                     const size_t tm0   = mb + mt * m_tile;
                                     float *       c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                    ops.dot_f32acc(
-                                        kk, b_tile, a_tile + mt * m_tile * kb, c_tile,
-                                        std::min(m_tile, M - tm0), nc, N, k0 != 0);
+                                    spacemit_kernels::ime2::gemm_kernel(
+                                        mlir::speir::ConstAlignedPackedPtr<
+                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
+                                            64, mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
+                                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                                        mlir::speir::ConstAlignedPackedPtr<
+                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
+                                            64, mlir::speir::RowMajor>(b_tile),
+                                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
+                                        std::min(m_tile, M - tm0), nc, kk, k0 != 0);
                                 }
                             }
                         }
@@ -2284,12 +2325,27 @@ private:
             if (!route_split_k && K % (KB * g) == 0 && m_fit >= m_tile &&
                 partial_workspace >= metadata_size &&
                 g <= (partial_workspace - metadata_size) / sizeof(_Float16) / slice_stride) {
+                GGML_ASSERT(
+                    (mlir::speir::ConstAlignedPackedPtr<_Float16,
+                                                        mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
+                                                        64, mlir::speir::RowMajor>::is_aligned(tcm_buffer)));
                 const size_t group    = (size_t) ith / 2;
                 const size_t intra    = (size_t) ith % 2;
                 const size_t sib      = (size_t) ith ^ 1;
                 const size_t slice_k0 = group * ks;
+                const std::array<int64_t, 2> in_stride = {
+                    int64_t(ks * m_tile * sizeof(_Float16)), in_tile_bytes};
+                const std::array<int64_t, 2> weight_stride = {
+                    int64_t(ks * n_tile * sizeof(_Float16)), weight_tile_bytes};
+                const std::array<int64_t, 2> partial_stride = {
+                    int64_t(nt_count * g) * out_tile_bytes, int64_t(g) * out_tile_bytes};
                 auto * partials_h = reinterpret_cast<_Float16 *>(
                     (reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
+                const mlir::speir::AlignedPackedPtr<
+                    _Float16,
+                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>,
+                    64, mlir::speir::RowMajor>
+                    partial_tiles(partials_h);
                 uint64_t * bases = reinterpret_cast<uint64_t *>(partials_h + g * slice_stride);
                 auto * a_blk = reinterpret_cast<_Float16 *>(tcm_buffer);
                 auto * b_blk = a_blk + m_fit * ks;             // slot 0; slot 1 at +b_slot
@@ -2360,12 +2416,22 @@ private:
                             const size_t nc = std::min(n_tile, N - nt * n_tile);
                             for (size_t mt = 0; mt < m_tiles; ++mt) {
                                 const size_t tm0 = row0 + mt * m_tile;
-                                _Float16 *     c_blk =
-                                    partials_h + ((tm0 / m_tile) * nt_count + nt) * m_tile * g * n_tile +
-                                    group * n_tile;
-                                ops.dot_f16acc(
-                                    ks, b_blk + (j % slots) * b_slot, a_blk + mt * m_tile * ks, c_blk,
-                                    std::min(m_tile, rows_t - mt * m_tile), nc, g * n_tile, false);
+                                const mlir::speir::AlignedPackedPtr<
+                                    _Float16,
+                                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
+                                                            mlir::speir::C<8>>,
+                                    64, mlir::speir::RowMajor>
+                                    c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt) * g + group));
+                                spacemit_kernels::ime2::gemm_kernel(
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
+                                    in_stride,
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(b_blk + (j % slots) * b_slot),
+                                    weight_stride, c_blk, partial_stride, std::min(m_tile, rows_t - mt * m_tile), nc,
+                                    ks);
                             }
                         }
                         while (*sib_ready < seq) ;
@@ -2374,12 +2440,22 @@ private:
                             const size_t nc = std::min(n_tile, N - nt_s * n_tile);
                             for (size_t mt = 0; mt < m_tiles; ++mt) {
                                 const size_t tm0 = row0 + mt * m_tile;
-                                _Float16 *     c_blk =
-                                    partials_h + ((tm0 / m_tile) * nt_count + nt_s) * m_tile * g * n_tile +
-                                    group * n_tile;
-                                ops.dot_f16acc(
-                                    ks, sib_b_blk + (j % slots) * b_slot, a_blk + mt * m_tile * ks, c_blk,
-                                    std::min(m_tile, rows_t - mt * m_tile), nc, g * n_tile, false);
+                                const mlir::speir::AlignedPackedPtr<
+                                    _Float16,
+                                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
+                                                            mlir::speir::C<8>>,
+                                    64, mlir::speir::RowMajor>
+                                    c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt_s) * g + group));
+                                spacemit_kernels::ime2::gemm_kernel(
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
+                                    in_stride,
+                                    mlir::speir::ConstAlignedPackedPtr<
+                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                        mlir::speir::RowMajor>(sib_b_blk + (j % slots) * b_slot),
+                                    weight_stride, c_blk, partial_stride, std::min(m_tile, rows_t - mt * m_tile), nc,
+                                    ks);
                             }
                         }
                         __sync_synchronize();
@@ -2406,15 +2482,19 @@ private:
                     for (size_t ti = t0; ti < t1; ++ti) {
                         const size_t     mt      = ti / nt_count;
                         const size_t     nt      = ti % nt_count;
-                        const _Float16 * tile    = partials_h + ti * m_tile * g * n_tile;
+                        const mlir::speir::ConstAlignedPackedPtr<
+                            _Float16,
+                            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
+                                                    mlir::speir::C<8>>,
+                            64, mlir::speir::RowMajor>
+                            tile(partial_tiles.tile_ptr(ti * g));
                         const size_t     count_m = std::min(m_tile, M - mt * m_tile);
                         const size_t     count_n = std::min(n_tile, N - nt * n_tile);
                         auto *           out_tile =
                             reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) + nt * n_tile;
-                        reduce_func((void *) tile, 0, 0, 0,
-                                    (void *) out_tile, 0,
-                                    static_cast<int64_t>(out_row_stride),
-                                    1, 1, static_cast<int64_t>(g),
+                        reduce_func(tile, partial_stride,
+                                    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out_tile), out_stride,
+                                    static_cast<int64_t>(g),
                                     static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
                     }
                 }
@@ -2476,13 +2556,31 @@ private:
                              static_cast<int64_t>(kk / 8) * 512,
                              1, static_cast<int64_t>(kk / KB),
                              1, static_cast<int64_t>(kk / 8));
-                    ops.dot_f32acc(kk, b_tile, a_tile, c_tile, mc, nc,
-                                   out_row_stride / sizeof(float), k0 != 0);
+                    spacemit_kernels::ime2::gemm_kernel(
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(a_tile),
+                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
+                        mlir::speir::ConstAlignedPackedPtr<
+                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                            mlir::speir::RowMajor>(b_tile),
+                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
+                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride, mc, nc, kk,
+                        k0 != 0);
                 }
             }
             return true;
         }
 
+        const std::array<int64_t, 2> in_stride = {
+            int64_t(ks * m_tile * sizeof(_Float16)), in_tile_bytes};
+        const std::array<int64_t, 2> weight_stride = {
+            int64_t(ks * n_tile * sizeof(_Float16)), weight_tile_bytes};
+        const std::array<int64_t, 2> partial_stride = {
+            int64_t(nt_count * s_count) * out_tile_bytes, int64_t(s_count) * out_tile_bytes};
+        GGML_ASSERT((
+            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
+                                               64, mlir::speir::RowMajor>::is_aligned(tcm_buffer)));
         const size_t a_budget = tcm_size - n_tile * ks * sizeof(_Float16);
         const size_t m_fit    = (a_budget / (ks * sizeof(_Float16))) & ~size_t{ 15 };
         // Reserve all padded M16 rows before B to prevent A/B overlap in TCM.
@@ -2492,6 +2590,11 @@ private:
         // Align partials to 64B so each F16 row store stays within one DDR bank.
         auto * partials =
             reinterpret_cast<_Float16 *>((reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
+        const mlir::speir::AlignedPackedPtr<
+            _Float16,
+            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>, 64,
+            mlir::speir::RowMajor>
+            partial_tiles(partials);
         auto * a_blk    = reinterpret_cast<_Float16 *>(tcm_buffer);
         auto * b_blk    = a_blk + m_block * ks;
         const size_t slice_k0 = static_cast<size_t>(ith) * ks;
@@ -2528,13 +2631,23 @@ private:
                     for (size_t i = 0; i < m_tiles; ++i) {
                         const size_t mt  = (i + skew) % m_tiles;
                         const size_t tm0 = m0 + mt * m_tile;
-                        // Partials use [M/16][nc][16][s_count][32]; each slice row occupies 64B.
-                        _Float16 * c_blk = partials +
-                                           ((tm0 / m_tile) * nc_count + nt) * m_tile * s_count * n_tile +
-                                           static_cast<size_t>(ith) * n_tile;
-                        ops.dot_f16acc(
-                            ks, b_blk, a_blk + mt * m_tile * ks, c_blk, std::min(m_tile, M - tm0), nc,
-                            s_count * n_tile, false);
+                        // Partials use [M/16][nc][s_count][2][4][8][8].
+                        const mlir::speir::AlignedPackedPtr<
+                            _Float16,
+                            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
+                                                    mlir::speir::C<8>>,
+                            64, mlir::speir::RowMajor>
+                            c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nc_count + nt) * s_count +
+                                                         static_cast<size_t>(ith)));
+                        spacemit_kernels::ime2::gemm_kernel(
+                            mlir::speir::ConstAlignedPackedPtr<
+                                _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
+                                mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
+                            in_stride,
+                            mlir::speir::ConstAlignedPackedPtr<
+                                _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
+                                mlir::speir::RowMajor>(b_blk),
+                            weight_stride, c_blk, partial_stride, std::min(m_tile, M - tm0), nc, ks);
                     }
                 }
             }
@@ -2553,15 +2666,19 @@ private:
                 for (size_t t = t0; t < t1; ++t) {
                     const size_t      mt      = t / nt_count;
                     const size_t      nt      = t % nt_count;
-                    const _Float16 *  tile    = partials + t * m_tile * s_count * n_tile;
+                    const mlir::speir::ConstAlignedPackedPtr<
+                        _Float16,
+                        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
+                                                mlir::speir::C<8>>,
+                        64, mlir::speir::RowMajor>
+                        tile(partial_tiles.tile_ptr(t * s_count));
                     const size_t      count_m = std::min(m_tile, M - mt * m_tile);
                     const size_t      count_n = std::min(n_tile, N - nt * n_tile);
                     auto *            out_tile = reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) +
                                                 nt * n_tile;
-                    reduce_func((void *) tile, 0, 0, 0,
-                                (void *) out_tile, 0,
-                                static_cast<int64_t>(out_row_stride),
-                                1, 1, static_cast<int64_t>(s_count),
+                    reduce_func(tile, partial_stride,
+                                mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out_tile), out_stride,
+                                static_cast<int64_t>(s_count),
                                 static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
                 }
             }

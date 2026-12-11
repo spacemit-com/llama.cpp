@@ -339,26 +339,4 @@ spe_reducesum_mxn_function_def get_spe_reducesum_mxn_function(const uint64_t    
 
 }  // namespace mlir::speir::spekernel::rvv
 
-namespace spacemit_kernels::ime2 {
-
-void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,
-                                        const _Float16 * b_f16_k8,
-                                        _Float16 *       a_f16_k8,
-                                        _Float16 *       c_ptr,
-                                        size_t           count_m,
-                                        size_t           count_n,
-                                        size_t           ldc,
-                                        bool             accumulate) {
-    GGML_ASSERT(count_m > 0 && count_m <= 16);
-    GGML_ASSERT(count_n > 0 && count_n <= 32);
-    GGML_ASSERT(gemm_k % 8 == 0);
-    GGML_ASSERT(!accumulate);
-
-    // Align c_ptr to 64 bytes so each FP16 row store stays within one DDR bank.
-    mlir::speir::spekernel::ime2::_spe_hpgemm_impl_m16n32k8_none(
-        count_m, count_n, gemm_k / 8, a_f16_k8, b_f16_k8, reinterpret_cast<int8_t *>(c_ptr),
-        ldc * sizeof(_Float16));
-}
-
-}  // namespace spacemit_kernels::ime2
-#endif // RISCV64_SPACEMIT_IME2
+#endif  // RISCV64_SPACEMIT_IME2

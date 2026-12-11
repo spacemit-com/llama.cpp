@@ -13,6 +13,21 @@ endif()
 find_library(SPERT_LIB NAMES spert PATHS "${SPERT_DIR}/lib" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 message(STATUS "SpacemiT backend using spine-runtime at ${SPERT_DIR} (${SPERT_LIB})")
 
+# spine-tensor-types is header-only. Keep this integration compatible with the
+# parent project CMake 3.14 minimum instead of adding its CMake subproject.
+include(FetchContent)
+FetchContent_Declare(spine_tensor_types
+    URL https://github.com/spacemit-com/spine-tensor-types/archive/9984de2152bd3b69ebd297fa5ce853901e27ec58.tar.gz
+    URL_HASH SHA256=a4dd48016ef62e2cdc0108194a9fb4d5e1a4d04c07df203e0cf2640309a5aea7)
+FetchContent_GetProperties(spine_tensor_types)
+if(NOT spine_tensor_types_POPULATED)
+    FetchContent_Populate(spine_tensor_types)
+endif()
+add_library(spine_tensor_types INTERFACE)
+add_library(spine::tensor_types ALIAS spine_tensor_types)
+target_compile_features(spine_tensor_types INTERFACE cxx_std_17)
+target_include_directories(spine_tensor_types INTERFACE "${spine_tensor_types_SOURCE_DIR}/include")
+
 # Detect IME support (inline version of FindSMTIME.cmake)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
     include(CheckCSourceCompiles)
@@ -67,7 +82,7 @@ set_target_properties(${TARGET_NAME} PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden)
 
-target_link_libraries(${TARGET_NAME} PRIVATE ${SPERT_LIB})
+target_link_libraries(${TARGET_NAME} PRIVATE ${SPERT_LIB} spine::tensor_types)
 target_link_directories(${TARGET_NAME} PUBLIC "${SPERT_DIR}/lib")
 target_link_options(${TARGET_NAME} PUBLIC "-Wl,-rpath-link,${SPERT_DIR}/lib")
 
