@@ -74,12 +74,9 @@
 		<span class="flex-1 whitespace-nowrap">{label}</span>
 	</Menu.SubTrigger>
 
-	<!-- the actions menu it opens from sits above dialogs and toasts (z-[999999]); a submenu renders
+	<!-- the actions menu it opens from sits above dialogs and toasts (z-999999); a submenu renders
 	     apart from it, so it takes the same layer -->
-	<Menu.SubContent
-		class="z-[999999] w-64 p-1.5"
-		onOpenAutoFocus={(event) => event.preventDefault()}
-	>
+	<Menu.SubContent class="z-999999 w-64 p-1.5" onOpenAutoFocus={(event) => event.preventDefault()}>
 		<SearchInput
 			bind:ref={searchInput}
 			bind:value={query}
@@ -88,10 +85,10 @@
 			size="sm"
 		/>
 
-		<div aria-hidden="true" class="mx-1 my-1.5 h-px bg-border/40"></div>
+		<div aria-hidden="true" class="mx-1 my-1.5 h-px bg-divider"></div>
 
 		<button
-			class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+			class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-body-sm hover:bg-accent"
 			onclick={handleNewGroup}
 			type="button"
 		>
@@ -101,12 +98,12 @@
 		</button>
 
 		{#if groups.length > 0}
-			<div aria-hidden="true" class="mx-1 my-1.5 h-px bg-border/40"></div>
+			<div aria-hidden="true" class="mx-1 my-1.5 h-px bg-divider"></div>
 
 			<div class="flex max-h-64 flex-col gap-0.5 overflow-y-auto">
 				{#each groups as group (group.id)}
 					<button
-						class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+						class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-body-sm hover:bg-accent"
 						onclick={() => select(group.id)}
 						type="button"
 					>

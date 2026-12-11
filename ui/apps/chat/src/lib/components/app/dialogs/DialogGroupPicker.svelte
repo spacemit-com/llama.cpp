@@ -58,7 +58,7 @@
 			class="flex max-h-80 min-h-0 flex-col gap-0.5 overflow-y-auto p-1 max-md:max-h-none max-md:flex-1"
 		>
 			<button
-				class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+				class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-body-sm hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
 				disabled={!newGroupName}
 				onclick={createAndSelect}
 				type="button"
@@ -71,11 +71,11 @@
 			</button>
 
 			{#if groups.length > 0}
-				<div aria-hidden="true" class="mx-2 my-1 h-px bg-border/40"></div>
+				<div aria-hidden="true" class="mx-2 my-1 h-px bg-divider"></div>
 
 				{#each groups as group (group.id)}
 					<button
-						class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+						class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-body-sm hover:bg-accent"
 						onclick={() => select(group.id)}
 						type="button"
 					>
@@ -87,7 +87,7 @@
 					</button>
 				{/each}
 			{:else if newGroupName}
-				<p class="px-2 py-2 text-sm text-muted-foreground">No matching groups</p>
+				<p class="px-2 py-2 text-body-sm text-muted-foreground">No matching groups</p>
 			{/if}
 		</div>
 	</Dialog.Content>

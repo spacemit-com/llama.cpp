@@ -5,8 +5,8 @@
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
 	import { FileTypeText } from '#lib/enums/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
-	import { getToolUi } from '#lib/utils/index.ts';
 
 	interface Props {
 		section: AgenticSection;
@@ -17,17 +17,20 @@
 
 	let { isStreaming, onToggle, open, section }: Props = $props();
 
+	const { fullHeightBlocks } = useFullHeightBlocks();
+
 	const runJsMeta = $derived(parseRunJavascriptMeta(section));
-	const title = $derived(getToolUi(section.toolName)?.label ?? section.toolName ?? '');
 </script>
 
-<ToolCallBlock {isStreaming} meta={runJsMeta} {onToggle} {open} {section} {title}>
+<ToolCallBlock {isStreaming} meta={runJsMeta} {onToggle} {open} {section}>
 	{#snippet children(meta, ctx)}
 		{#if ctx.isPending}
-			<div class="rounded bg-muted/20 p-2 text-xs text-muted-foreground/70 italic">Running...</div>
+			<div class="rounded bg-muted/20 p-2 text-caption text-muted-foreground/70 italic">
+				Running...
+			</div>
 		{:else if meta?.errorMessage}
 			<div
-				class="flex items-start gap-2 rounded bg-surface-danger p-2 text-xs text-fg-danger italic"
+				class="flex items-start gap-2 rounded bg-surface-danger p-2 text-caption text-fg-danger italic"
 			>
 				<XCircle class="mt-0.5 size-icon-xs shrink-0" />
 
@@ -38,7 +41,7 @@
 				<SyntaxHighlightedCode
 					code={meta.code}
 					language={FileTypeText.JAVASCRIPT}
-					maxHeight={MAX_HEIGHT_CODE_BLOCK}
+					maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					streaming={ctx.isCodeStreaming}
 				/>
 			</div>
@@ -46,11 +49,11 @@
 			<SyntaxHighlightedCode
 				code={meta.code}
 				language={FileTypeText.JAVASCRIPT}
-				maxHeight={MAX_HEIGHT_CODE_BLOCK}
+				maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 				streaming={ctx.isCodeStreaming}
 			/>
 
-			<div class="mb-2 mt-3 flex items-center gap-2 text-xs text-muted-foreground/70">
+			<div class="mb-2 mt-3 flex items-center gap-2 text-caption text-muted-foreground/70">
 				<Terminal class="size-icon-xs" />
 
 				<span>Console</span>
@@ -65,11 +68,13 @@
 					<SyntaxHighlightedCode
 						code={section.toolResult}
 						language={FileTypeText.JAVASCRIPT}
-						maxHeight={MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					/>
 				</div>
 			{:else}
-				<div class="rounded bg-muted/20 p-2 text-xs text-muted-foreground/70 italic">No output</div>
+				<div class="rounded bg-muted/20 p-2 text-caption text-muted-foreground/70 italic">
+					No output
+				</div>
 			{/if}
 		{/if}
 	{/snippet}

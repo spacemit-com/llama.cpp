@@ -12,7 +12,7 @@
 	import type { ModelsDiscoverSizeRange } from '#lib/stores/models-discover/index.svelte.ts';
 	import type { HfModelInfo, HfModelSiblingRef } from '#lib/types/huggingface.js';
 	import type {
-		ModelDownloadProgress,
+		ModelDownloadFilesProgress,
 		ModelModalities,
 		ModelSidecarBadge
 	} from '#lib/types/models.js';
@@ -48,7 +48,7 @@
 		download?: {
 			isPaused: boolean;
 			/** Live while the download runs, frozen while it is paused. */
-			progress: ModelDownloadProgress | null;
+			progress: ModelDownloadFilesProgress | null;
 			repoWithTag: string;
 			/** Ask the list to confirm cancelling; the list owns the single dialog. */
 			onRequestCancel?: (repoWithTag: string) => void;
@@ -202,7 +202,7 @@
 		     its place on hover, the way the table's status column does -->
 			<span class="flex shrink-0 items-center gap-0.5 pr-2.5">
 				<span
-					class="text-xs text-muted-foreground tabular-nums group-hover:hidden [@media(pointer:coarse)]:hidden"
+					class="text-caption text-muted-foreground tabular-nums group-hover:hidden [@media(pointer:coarse)]:hidden"
 				>
 					{percent !== null ? `${percent}%` : state.isPaused ? 'Paused' : 'Downloading'}
 				</span>

@@ -105,12 +105,12 @@
 		{#if isDownload}
 			<!-- nothing is on disk yet, so the pane keeps to the download itself -->
 			<div class="space-y-2 py-1">
-				<div class="flex items-baseline justify-between gap-3 text-sm">
+				<div class="flex items-baseline justify-between gap-3 text-body-sm">
 					<span class="text-muted-foreground">
 						{isDownloadPaused ? 'Paused at' : 'Downloaded'}
 					</span>
 
-					<span class="font-mono text-xs tabular-nums text-muted-foreground">
+					<span class="font-mono text-caption tabular-nums text-muted-foreground">
 						{#if downloadPercent !== null}
 							{HuggingFaceService.formatFileSize(downloadProgress?.downloadedBytes ?? 0)}
 							/
@@ -132,7 +132,7 @@
 		{:else}
 			<ModelsManagerModelConfigurationInformation hub={hubDetails} {option} {serverProps} />
 
-			<div class="mt-4 border-t border-border/30 pt-3 pb-2">
+			<div class="mt-4 border-t border-divider pt-3 pb-2">
 				{#if removeBlockedReason}
 					<!-- a disabled button takes no pointer events, so the wrapper holds the hover -->
 					<Tooltip.Root>
@@ -151,7 +151,7 @@
 
 					<!-- a phone has no hover, so the reason sits under the button -->
 					{#if deviceStore.isMobile}
-						<p class="px-3 pt-1 text-xs text-muted-foreground">{removeBlockedReason}</p>
+						<p class="px-3 pt-1 text-caption text-muted-foreground">{removeBlockedReason}</p>
 					{/if}
 				{:else}
 					{@render deleteButton()}
@@ -162,7 +162,7 @@
 
 	<!-- a phone keeps the actions at the bottom of its screen, in reach of the thumb -->
 	{#if deviceStore.isMobile}
-		<div class="shrink-0 border-t border-border/40 px-4 py-3">
+		<div class="shrink-0 border-t border-divider px-4 py-3">
 			<ModelsManagerModelConfigurationActions
 				{isDownload}
 				{isDownloadPaused}

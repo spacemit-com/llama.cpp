@@ -48,6 +48,20 @@ int unpack_q41_to_q4_0_common(const ggml_tensor * t, void * data, size_t data_si
 // Q5_0 tensor converted exactly to Q8_0 and repacked into the q8_0 32x32 layout (allocation: Q8_0 size)
 int repack_q5_0_to_q8_0_32(ggml_tensor * t, const void * data, size_t data_size);
 int repack_f32_to_q8_0_32(ggml_tensor * t, const void * data, size_t data_size);
+int unpack_q8_0_32_to_q8_0(const ggml_tensor * t, void * data, size_t data_size);
 int unpack_q8_0_32_to_f32(const ggml_tensor * t, void * data, size_t data_size);
+
+#if defined(RISCV64_SPACEMIT_IME2)
+// N32/K256: d[32], scales[16][32], 64-byte padding, then sixteen 384-byte payloads.
+struct q6_compact_layout {
+    static constexpr size_t tile_bytes = 6784;
+    static constexpr size_t scale_stride = 32;
+    static constexpr size_t payload_offset = 640;
+    static constexpr size_t payload_stride = 384;
+};
+
+int repack_q6_head_compact(ggml_tensor * t, const void * data, size_t size);
+void unpack_q6_head_compact(const ggml_tensor * t, void * data, size_t size);
+#endif
 
 }  // namespace ggml::cpu::riscv64_spacemit
