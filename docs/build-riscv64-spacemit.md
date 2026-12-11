@@ -73,6 +73,8 @@ ${QEMU_ROOT_PATH}/bin/qemu-riscv64 -L ${RISCV_ROOT_PATH_IME1}/sysroot -cpu max,v
 
 Building with `GGML_SPACEMIT=ON` alone does not enable the standalone backend at runtime. Before launching the executable, run `export GGML_SPACEMIT_BACKEND=1` and pass `--device SPACEMIT0` to select it.
 
+Pass `-lm none` to read model weights into their assigned backend buffers without using the standard GGUF file mapping. Add `--lazy-mode off` to disable file mapping for tensors that would otherwise be loaded on demand. `SPACEMIT0` stores offloaded weights in its own buffers even when the GGUF is mapped.
+
 On a SpacemiT board the backend reads `marchid` from `/proc/cpuinfo` and selects cores with the variables below. `SPACEMIT_CORE_ARCH` is read only when `/proc/cpuinfo` has no SpacemiT core, which is the QEMU case above. A `0x` prefix on the arch id is optional.
 
 | Variable | Default | Value |

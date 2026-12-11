@@ -62,6 +62,8 @@ cmake --install build --config Release
 
 Building with `GGML_SPACEMIT=ON` alone does not enable the standalone backend at runtime. Before launching the executable, run `export GGML_SPACEMIT_BACKEND=1` and pass `--device SPACEMIT0` to select it.
 
+Pass `-lm none` to read model weights into their assigned backend buffers without using the standard GGUF file mapping. Add `--lazy-mode off` to disable file mapping for tensors that would otherwise be loaded on demand. `SPACEMIT0` stores offloaded weights in its own buffers even when the GGUF is mapped.
+
 After installation, you can start `llama-server` with SMT vision like this:
 
 ```bash
