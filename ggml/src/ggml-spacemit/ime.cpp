@@ -1899,11 +1899,10 @@ private:
         return slices * m_pad * n_pad * sizeof(_Float16) + metadata_size;
     }
 
-    // MTP verification uses a fused four-row Q4_0 kernel without M16 padding or
-    // split-K F16 partials. Quantizing activations changes the M2-4 arithmetic,
-    // so restrict this path to the validated fixed-zero Q4_0 mode.
+    // Dense Q41Block weights use the same activation quantization as M1 for
+    // short verifier batches, without M16 padding or split-K F16 partials.
     static bool small_m_fused_supported(const size_t M, const size_t K) {
-        return Mode == q41_zero_point_mode::fixed_8 && M >= 2 && M <= 4 && K % KB == 0;
+        return M >= 2 && M <= 4 && K > 0 && K % KB == 0;
     }
 
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
@@ -2028,9 +2027,11 @@ private:
                 const size_t nb_real = std::min(N - static_cast<size_t>(ni), tile_cols);
                 const uint8_t * b_row = b_src + ni * b_row_stride;
                 GGML_ASSERT(out_row_stride % sizeof(float) == 0);
-                spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40(
-                    quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
-                    M, nb_real, k_blks, out_row_stride / sizeof(float));
+                const auto fused = Mode == q41_zero_point_mode::fixed_8
+                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40
+                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q41;
+                fused(quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
+                      M, nb_real, k_blks, out_row_stride / sizeof(float));
             }
             return true;
         }
