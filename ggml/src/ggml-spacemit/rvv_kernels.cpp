@@ -1727,22 +1727,22 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ggml::spacemit::context 
     int ith     = ctx.ith;
     int ir_step = 1;
     for (int ir = ir0; ir < ir1; ir += ir_step) {
-        // q indices
+        // q indices (group heads within each token so M=1..4 share KV/mask and keep 4-row packing consistent)
         const int iq3 = ir / (neq2 * neq1);
-        const int iq2 = (ir - iq3 * neq2 * neq1) / neq1;
-        const int iq1 = (ir - iq3 * neq2 * neq1 - iq2 * neq1);
+        const int iq1 = (ir - iq3 * neq2 * neq1) / neq2;
+        const int iq2 = (ir - iq3 * neq2 * neq1 - iq1 * neq2);
 
         const int iq3_1 = (ir + 1) / (neq2 * neq1);
-        const int iq2_1 = (ir + 1 - iq3_1 * neq2 * neq1) / neq1;
-        const int iq1_1 = (ir + 1 - iq3_1 * neq2 * neq1 - iq2_1 * neq1);
+        const int iq1_1 = (ir + 1 - iq3_1 * neq2 * neq1) / neq2;
+        const int iq2_1 = (ir + 1 - iq3_1 * neq2 * neq1 - iq1_1 * neq2);
 
         const int iq3_2 = (ir + 2) / (neq2 * neq1);
-        const int iq2_2 = (ir + 2 - iq3_2 * neq2 * neq1) / neq1;
-        const int iq1_2 = (ir + 2 - iq3_2 * neq2 * neq1 - iq2_2 * neq1);
+        const int iq1_2 = (ir + 2 - iq3_2 * neq2 * neq1) / neq2;
+        const int iq2_2 = (ir + 2 - iq3_2 * neq2 * neq1 - iq1_2 * neq2);
 
         const int iq3_3 = (ir + 3) / (neq2 * neq1);
-        const int iq2_3 = (ir + 3 - iq3_3 * neq2 * neq1) / neq1;
-        const int iq1_3 = (ir + 3 - iq3_3 * neq2 * neq1 - iq2_3 * neq1);
+        const int iq1_3 = (ir + 3 - iq3_3 * neq2 * neq1) / neq2;
+        const int iq2_3 = (ir + 3 - iq3_3 * neq2 * neq1 - iq1_3 * neq2);
 
         const uint32_t h = iq2;  // head index
         const float    slope =
