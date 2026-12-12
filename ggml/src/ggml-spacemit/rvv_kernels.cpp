@@ -1727,22 +1727,22 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ggml::spacemit::context 
     int ith     = ctx.ith;
     int ir_step = 1;
     for (int ir = ir0; ir < ir1; ir += ir_step) {
-        // q indices
+        // q indices (group heads within each token so M=1..4 share KV/mask and keep 4-row packing consistent)
         const int iq3 = ir / (neq2 * neq1);
-        const int iq2 = (ir - iq3 * neq2 * neq1) / neq1;
-        const int iq1 = (ir - iq3 * neq2 * neq1 - iq2 * neq1);
+        const int iq1 = (ir - iq3 * neq2 * neq1) / neq2;
+        const int iq2 = (ir - iq3 * neq2 * neq1 - iq1 * neq2);
 
         const int iq3_1 = (ir + 1) / (neq2 * neq1);
-        const int iq2_1 = (ir + 1 - iq3_1 * neq2 * neq1) / neq1;
-        const int iq1_1 = (ir + 1 - iq3_1 * neq2 * neq1 - iq2_1 * neq1);
+        const int iq1_1 = (ir + 1 - iq3_1 * neq2 * neq1) / neq2;
+        const int iq2_1 = (ir + 1 - iq3_1 * neq2 * neq1 - iq1_1 * neq2);
 
         const int iq3_2 = (ir + 2) / (neq2 * neq1);
-        const int iq2_2 = (ir + 2 - iq3_2 * neq2 * neq1) / neq1;
-        const int iq1_2 = (ir + 2 - iq3_2 * neq2 * neq1 - iq2_2 * neq1);
+        const int iq1_2 = (ir + 2 - iq3_2 * neq2 * neq1) / neq2;
+        const int iq2_2 = (ir + 2 - iq3_2 * neq2 * neq1 - iq1_2 * neq2);
 
         const int iq3_3 = (ir + 3) / (neq2 * neq1);
-        const int iq2_3 = (ir + 3 - iq3_3 * neq2 * neq1) / neq1;
-        const int iq1_3 = (ir + 3 - iq3_3 * neq2 * neq1 - iq2_3 * neq1);
+        const int iq1_3 = (ir + 3 - iq3_3 * neq2 * neq1) / neq2;
+        const int iq2_3 = (ir + 3 - iq3_3 * neq2 * neq1 - iq1_3 * neq2);
 
         const uint32_t h = iq2;  // head index
         const float    slope =
@@ -1793,7 +1793,7 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ggml::spacemit::context 
         std::array<float *, 4> sinks_buffer;
         std::array<float *, 4> dst_buffer;
 
-        if (tcm_buffer != nullptr && 4 * KV_row_size < tcm_buffer_size && ir < (ir1 - 3) && mp_equal_4 &&
+        if (max_bias == 0.0f && tcm_buffer != nullptr && 4 * KV_row_size < tcm_buffer_size && ir < (ir1 - 3) && mp_equal_4 &&
             ik3_3 == ik3 && ik2_3 == ik2 && iv3_3 == iv3 && iv2_3 == iv2 && ik3_2 == ik3 && ik2_2 == ik2 &&
             iv3_2 == iv3 && iv2_2 == iv2 && ik3_1 == ik3 && ik2_1 == ik2 && iv3_1 == iv3 && iv2_1 == iv2) {
             ir_step = 4;
@@ -1821,7 +1821,7 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ggml::spacemit::context 
                 sinks_buffer.data(),                                   //
                 dst_buffer.data(),                                     //
                 scale, logit_softcap, slope, nek1, nbk1, nbv1, DV, DK, tcm_buffer, tcm_buffer_size);
-        } else if (tcm_buffer != nullptr && 2 * KV_row_size < tcm_buffer_size && ir < (ir1 - 1) && mp_equal_2 &&
+        } else if (max_bias == 0.0f && tcm_buffer != nullptr && 2 * KV_row_size < tcm_buffer_size && ir < (ir1 - 1) && mp_equal_2 &&
                    ik3_1 == ik3 && ik2_1 == ik2 && iv3_1 == iv3 && iv2_1 == iv2) {
             ir_step = 2;
 
