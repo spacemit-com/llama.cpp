@@ -10,7 +10,7 @@ endif()
 if(NOT IS_DIRECTORY "${SPERT_DIR}/include" OR NOT IS_DIRECTORY "${SPERT_DIR}/lib")
     message(FATAL_ERROR "Invalid SPERT_DIR at ${SPERT_DIR}: expected include/ and lib/")
 endif()
-find_library(SPERT_LIB NAMES spert PATHS "${SPERT_DIR}/lib" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+find_library(SPERT_LIB NAMES spert PATHS "${SPERT_DIR}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 message(STATUS "SpacemiT backend using spine-runtime at ${SPERT_DIR} (${SPERT_LIB})")
 
 # spine-tensor-types is header-only. Keep this integration compatible with the
