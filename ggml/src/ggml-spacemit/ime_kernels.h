@@ -348,6 +348,10 @@ void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
                            size_t          k_blks,
                            size_t          ldc);
 
+// Same layout and activation packing as Q4_0, with stored per-column zero points.
+void gemm_kernel_i8i4_m4_q41(const uint8_t * a, const uint8_t * b, float * c,
+                             size_t m, size_t n, size_t k, size_t ldc);
+
 void gemm_kernel_i8i4_m1_q40(const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
                            float *         c_ptr,

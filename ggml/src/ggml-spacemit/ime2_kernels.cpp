@@ -2112,9 +2112,10 @@ void pack_q8_rows_m4(const uint8_t * quant_a_rows,
     }
 }
 
-// Four A rows share each B load and IME2 dot. Apply the fixed Q4_0 zero point
-// to the INT32 dot before converting to FP32 and applying the scales.
-void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
+// Four A rows share each B load and IME2 dot. Match M1 by applying the
+// fixed or per-column zero point before scaling and accumulating in FP32.
+template <bool fixed_8>
+static void gemm_kernel_i8i4_m4_q4(const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
                            float *         c_ptr,
                            size_t          count_m,
@@ -2180,7 +2181,13 @@ void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
             "vpack.vv v16, v0, v2, 3\n\t"
             "vpack.vv v18, v1, v3, 3\n\t"
             "vsetvli t0, x0, e16, mf2\n\t"
+            ".if %[fixed_8]\n\t"
             "vmv.v.i v26, 8\n\t"
+            ".else\n\t"
+            "addi s4, s5, %[zp_off]\n\t"
+            "vle8.v v12, (s4)\n\t"
+            "vzext.vf2 v26, v12\n\t"
+            ".endif\n\t"
             "vwmacc.vx v16, t1, v26\n\t"
             "vwmacc.vx v17, t2, v26\n\t"
             "vwmacc.vx v18, t3, v26\n\t"
@@ -2224,6 +2231,7 @@ void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
             :
             : [A] "r"(quant_a_ptr), [B] "r"(b), [C] "r"(c), [BK] "r"(k_blks),
               [M] "r"(count_m), [N] "r"(nb_real), [LDC] "r"(ldc * sizeof(float)),
+              [fixed_8] "i"(fixed_8), [zp_off] "i"(offsetof(block_type, zp)),
               [scale_off] "i"(offsetof(block_type, scale)), [block_bytes] "i"(sizeof(block_type))
             : "cc", "memory", "t0", "t1", "t2", "t3", "t4", "t5", "s1", "s2", "s3", "s4", "s5", "s6",
               "fa0", "fa1", "fa2", "fa3",
@@ -2232,6 +2240,16 @@ void gemm_kernel_i8i4_m4_q40(const uint8_t * quant_a_ptr,
               "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
         // clang-format on
     }
+}
+
+void gemm_kernel_i8i4_m4_q40(const uint8_t * a, const uint8_t * b, float * c,
+                             size_t m, size_t n, size_t k, size_t ldc) {
+    gemm_kernel_i8i4_m4_q4<true>(a, b, c, m, n, k, ldc);
+}
+
+void gemm_kernel_i8i4_m4_q41(const uint8_t * a, const uint8_t * b, float * c,
+                             size_t m, size_t n, size_t k, size_t ldc) {
+    gemm_kernel_i8i4_m4_q4<false>(a, b, c, m, n, k, ldc);
 }
 
 void gemm_kernel_i8i4_m4(const uint8_t * quant_a_ptr,
