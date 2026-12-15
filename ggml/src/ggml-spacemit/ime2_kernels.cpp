@@ -5601,6 +5601,18 @@ void fa_pv_f16f16f32_m16n32_k64_accumulate(const _Float16 * b_f16_k8,
                                                 count_m, 32, ldc, true);
 }
 
+void gemm_kernel_f16f16f32_m16_vfwmadot_add(size_t           gemm_k,
+                                            const _Float16 * b_f16_k8,
+                                            const _Float16 * a_f16_k8,
+                                            float *          c_ptr,
+                                            size_t           count_m,
+                                            size_t           count_n,
+                                            size_t           ldc) {
+    GGML_ASSERT(count_m == 16 || count_n == 32);
+    gemm_kernel_f16f16f32_m16_vfwmadot_impl<true>(gemm_k, b_f16_k8, a_f16_k8, c_ptr,
+                                                count_m, count_n, ldc, true);
+}
+
 // Pack row-major F16 rows into IME2 [K/8][panel rows][8] panels.
 // Callers zero the destination for padding rows before packing.
 void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
