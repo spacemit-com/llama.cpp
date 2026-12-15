@@ -1588,11 +1588,47 @@ static void pack_im2col_3x3_panel(_Float16 * dst, const ggml_tensor * col, int64
     }
 }
 
+// The conv block after a conv2d product: its [OW, OH, N, OC] result permuted into out as
+// [OW, OH, OC, N], with the per-channel bias and the GELU_ERF when the block has them.
+struct conv2d_tail {
+    ggml_tensor *       out  = nullptr;
+    const ggml_tensor * bias = nullptr;
+    bool                gelu = false;
+};
+
+// The finished [m][32] tile of output pixels [j, j + cols) goes through the block while it is in
+// the worker scratch; pixels of one image are contiguous in every channel plane of out.
+static void conv2d_tail_store(const conv2d_tail & tail, float * tile, int64_t m, int64_t plane, int64_t j, int cols) {
+    if (tail.bias) {
+        const float * bias = (const float *) tail.bias->data;
+        for (int64_t i = 0; i < m; ++i) {
+            float * row = tile + i * 32;
+            for (int c = 0; c < 32; ) {
+                const size_t vl = __riscv_vsetvl_e32m1(32 - c);
+                __riscv_vse32_v_f32m1(row + c, __riscv_vfadd_vf_f32m1(__riscv_vle32_v_f32m1(row + c, vl), bias[i], vl), vl);
+                c += vl;
+            }
+        }
+    }
+    if (tail.gelu) {
+        spacemit_kernels::rvv::gelu_erf_f32(tile, tile, (size_t) m * 32);
+    }
+    for (int r = 0; r < cols; ) {
+        const int64_t pixel = (j + r) % plane;
+        const int     len   = (int) std::min<int64_t>(cols - r, plane - pixel);
+        float *       dst   = (float *) tail.out->data + (j + r) / plane * m * plane + pixel;
+        for (int64_t i = 0; i < m; ++i, dst += plane) {
+            memcpy(dst, tile + i * 32 + r, len * sizeof(float));
+        }
+        r += len;
+    }
+}
+
 // One K block at a time. A worker owns a range of N32 panels and keeps the F32 sums of a few of them
 // in [panel][m][32] tiles of its TCM, so each strided output row is written once.
 // With col set, the N panels are packed from the input of that im2col node instead of op->src[0].
 static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, const _Float16 * a, int64_t k, int64_t kc,
-                              const ggml_tensor * col) {
+                              const ggml_tensor * col, const conv2d_tail * tail) {
     const ggml_tensor * x     = op->src[0];
     const int64_t       n     = op->ne[0];
     const int64_t       m     = op->ne[1];
@@ -1638,11 +1674,15 @@ static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, c
             }
         }
         for (int64_t q = 0; q < count; ++q) {
-            const int64_t j     = (p + q) * 32;
-            const size_t  bytes = (size_t) std::min<int64_t>(32, n - j) * sizeof(float);
-            const float * tile  = tiles + q * m_pad * 32;
+            const int64_t j    = (p + q) * 32;
+            const int     cols = (int) std::min<int64_t>(32, n - j);
+            float *       tile = tiles + q * m_pad * 32;
+            if (tail) {
+                conv2d_tail_store(*tail, tile, m, col->ne[1] * col->ne[2], j, cols);
+                continue;
+            }
             for (int64_t i = 0; i < m; ++i) {
-                memcpy((float *) op->data + i * n + j, tile + i * 32, bytes);
+                memcpy((float *) op->data + i * n + j, tile + i * 32, cols * sizeof(float));
             }
         }
     }
@@ -1668,7 +1708,7 @@ static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * 
     _Float16 *          a     = dense_f16_pack_a(ctx, op, k);
     const int64_t       kc    = dense_f16_k_block(k, m_pad);
     if (kc < k) {
-        dense_f16_blocked(ctx, op, a, k, kc, nullptr);
+        dense_f16_blocked(ctx, op, a, k, kc, nullptr, nullptr);
         return;
     }
     auto * b = a + (m_pad + 32 * ctx.ith) * k;
@@ -1701,13 +1741,13 @@ static bool conv2d_im2col_fused_supported(const ggml_tensor * mm) {
            mm->src[0]->ne[0] == col->ne[0];
 }
 
-static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor * mm) {
+static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor * mm, const conv2d_tail * tail) {
     const ggml_tensor * col      = conv2d_im2col_of(mm);
     const int64_t       channels = col->src[1]->ne[2];
     const int64_t       k        = GGML_PAD(col->ne[0], 8);
     // K blocks of whole groups of eight channels; a single channel is one padded block.
     const int64_t kc = channels == 1 ? k : std::max<int64_t>(72, dense_f16_k_block(k, GGML_PAD(mm->ne[1], 16)) / 72 * 72);
-    dense_f16_blocked(ctx, mm, dense_f16_pack_a(ctx, mm, k), k, kc, col);
+    dense_f16_blocked(ctx, mm, dense_f16_pack_a(ctx, mm, k), k, kc, col, tail);
 }
 #endif
 
@@ -3803,9 +3843,20 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
             spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0]);
             return true;
 #if defined(RISCV64_SPACEMIT_IME2)
-        case SPACEMIT_OP_MUL_MAT_IM2COL:
-            ggml::cpu::riscv64_spacemit::forward_conv2d_im2col_f16(ctx, node.node);
+        case SPACEMIT_OP_MUL_MAT_IM2COL: {
+            // node.fused lists the conv block nodes after the product that it covers, cont first.
+            ggml::cpu::riscv64_spacemit::conv2d_tail tail;
+            for (size_t i = 0; i < node.fused.size(); ++i) {
+                ggml_tensor * t = node.fused[i];
+                tail.out = t;
+                if (t->op == GGML_OP_ADD) {
+                    tail.bias = t->src[0] == node.fused[i - 1] ? t->src[1] : t->src[0];
+                }
+                tail.gelu |= t->op == GGML_OP_UNARY;
+            }
+            ggml::cpu::riscv64_spacemit::forward_conv2d_im2col_f16(ctx, node.node, tail.out ? &tail : nullptr);
             return true;
+        }
 #endif
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)

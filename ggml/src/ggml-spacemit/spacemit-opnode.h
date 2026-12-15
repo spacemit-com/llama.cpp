@@ -18,7 +18,7 @@ enum spacemit_op_code {
     SPACEMIT_OP_MUL_MAT_ADD,
     SPACEMIT_OP_MUL_MAT_QKV,
     SPACEMIT_OP_MUL_MAT_FFN,
-    SPACEMIT_OP_MUL_MAT_IM2COL,  // conv2d product reading the im2col input directly (the im2col is skipped)
+    SPACEMIT_OP_MUL_MAT_IM2COL,  // conv2d product reading the im2col input directly (the im2col is skipped); fused = covered conv block nodes
     SPACEMIT_OP_RMS_NORM,
     SPACEMIT_OP_RMS_NORM_MUL,
     SPACEMIT_OP_CONCAT_STATE,    // concat writing only the trailing columns (fused with a later SSM_CONV)
