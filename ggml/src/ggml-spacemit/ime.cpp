@@ -1501,6 +1501,9 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     case GGML_UNARY_OP_GELU:
                         spacemit_kernels::rvv::forward_unary_gelu_f32(ctx, op);
                         return true;
+                    case GGML_UNARY_OP_GELU_ERF:
+                        spacemit_kernels::rvv::forward_unary_gelu_erf_f32(ctx, op);
+                        return true;
                     case GGML_UNARY_OP_SILU:
                         spacemit_kernels::rvv::forward_unary_silu_f32(ctx, op);
                         return true;
@@ -3611,6 +3614,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
                 (ggml_get_unary_op(op) == GGML_UNARY_OP_TANH    ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_GELU    ||
+                 (ggml_get_unary_op(op) == GGML_UNARY_OP_GELU_ERF && op->type == GGML_TYPE_F32 &&
+                  ggml_is_contiguous(op) && ggml_are_same_shape(op->src[0], op)) ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_SILU    ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_EXP     ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID ||
