@@ -1404,7 +1404,7 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     const ggml_tensor * w = op->src[1];
     if (!global_spine_env_info.use_ime2 || global_spine_env_info.vlen != 128 ||
-        !x || !w || x->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F16 ||
+        !x || !w || x->type != GGML_TYPE_F16 || (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32) ||
         op->type != GGML_TYPE_F32 ||
         !ggml_is_matrix(x) || !ggml_is_matrix(w) || !ggml_is_contiguous(x) ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(op) || x->ne[0] != w->ne[0]) {
@@ -1412,8 +1412,10 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
     }
     // Bound scratch space for the shared M panels and one N panel per worker.
     const int64_t k = x->ne[0];
+    // F16 src1 is a conv kernel. F32 src1 is activations against an F16 weight, narrowed while packing.
+    const bool m_ok = w->type == GGML_TYPE_F16 ? w->ne[1] % 16 == 0 : (w->ne[1] >= 16 && k != 9);
     return k > 0 && k <= 8192 && (k == 9 || k % 8 == 0) &&
-           w->ne[1] > 0 && w->ne[1] <= 1024 && w->ne[1] % 16 == 0 && x->ne[1] >= 32;
+           w->ne[1] > 0 && w->ne[1] <= 1024 && m_ok && x->ne[1] >= 32;
 }
 
 // Row-major F16 rows into one [depth/8][panel][8] panel, two 64-bit words per K8 group.
@@ -1432,6 +1434,24 @@ static void pack_f16_rows_k8(_Float16 * dst, const char * src, size_t row_bytes,
 static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t start, int rows, int panel,
                            int64_t k0, int64_t kb) {
     const char * data = (const char *) src->data + start * src->nb[1];
+    if (src->type == GGML_TYPE_F32) {
+        static thread_local std::vector<_Float16> tmp;
+        tmp.resize((size_t) rows * kb);
+        for (int r = 0; r < rows; ++r) {
+            const float * in = (const float *) (data + r * src->nb[1]) + k0;
+            for (int64_t j = 0; j < kb; ) {
+                const size_t vl = __riscv_vsetvl_e32m4(kb - j);
+                __riscv_vse16_v_f16m2(tmp.data() + (size_t) r * kb + j,
+                                      __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(in + j, vl), vl), vl);
+                j += vl;
+            }
+        }
+        if (rows != panel) {
+            memset(dst, 0, panel * kb * sizeof(_Float16));
+        }
+        pack_f16_rows_k8(dst, (const char *) tmp.data(), kb * sizeof(_Float16), rows, (int) kb, panel);
+        return;
+    }
     if (rows != panel || src->ne[0] == 9) {
         memset(dst, 0, panel * GGML_PAD(kb, 8) * sizeof(_Float16));
     }
