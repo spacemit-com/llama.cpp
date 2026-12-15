@@ -1333,6 +1333,40 @@ static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
 }
 #endif
 
+// A worker owns whole output rows so different cores never interleave channel writes.
+static void forward_im2col_3x3(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * x = op->src[1];
+    const int64_t ow = op->ne[1];
+    const int64_t oh = op->ne[2];
+    const int64_t rows = oh * op->ne[3];
+    const int64_t begin = rows * ctx.ith / ctx.nth;
+    const int64_t end = rows * (ctx.ith + 1) / ctx.nth;
+    for (int64_t row = begin; row < end; ++row) {
+        const int64_t y = 2 * (row % oh) - 1;
+        const char * batch = (const char *) x->data + (row / oh) * x->nb[3];
+        auto * dst = (_Float16 *) op->data + row * ow * op->ne[0];
+        for (int64_t c = 0; c < x->ne[2]; ++c) {
+            for (int ky = 0; ky < 3; ++ky) {
+                auto * tap = dst + c * 9 + ky * 3;
+                if (y + ky < 0 || y + ky >= x->ne[1]) {
+                    for (int64_t i = 0; i < ow; ++i) {
+                        auto * out = tap + i * op->ne[0];
+                        out[0] = out[1] = out[2] = 0;
+                    }
+                    continue;
+                }
+                const float * in = (const float *) (batch + c * x->nb[2] + (y + ky) * x->nb[1]);
+                for (int64_t i = 0; i < ow; ++i) {
+                    auto * out = tap + i * op->ne[0];
+                    out[0] = i > 0 ? (_Float16) in[2*i - 1] : 0;
+                    out[1] = (_Float16) in[2*i];
+                    out[2] = 2*i + 1 < x->ne[0] ? (_Float16) in[2*i + 1] : 0;
+                }
+            }
+        }
+    }
+}
+
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
@@ -1404,6 +1438,9 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
     bool compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) const override {
         switch (op->op) {
+            case GGML_OP_IM2COL:
+                forward_im2col_3x3(ctx, op);
+                return true;
             case GGML_OP_MUL_MAT:
                 if (op->src[0]->type == GGML_TYPE_F16 &&
                     op->src[1]->type == GGML_TYPE_F32 &&
@@ -3431,6 +3468,18 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
 
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
+        case GGML_OP_IM2COL: {
+            const ggml_tensor * w = op->src[0];
+            const ggml_tensor * x = op->src[1];
+            const int32_t * p = op->op_params;
+            if (w && x && w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == x->ne[2] &&
+                x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
+                p[0] == 2 && p[1] == 2 && p[2] == 1 && p[3] == 1 && p[4] == 1 && p[5] == 1 && p[6] == 1) {
+                return common;
+            }
+            break;
+        }
         case GGML_OP_MUL_MAT:
             if (op->src[0] && op->src[1] &&
                 (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
