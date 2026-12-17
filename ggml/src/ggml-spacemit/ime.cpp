@@ -1336,6 +1336,9 @@ static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
+            case GGML_OP_TOP_K:
+                size = n_threads * GGML_PAD(op->src[0]->ne[0] * sizeof(int32_t), 64);
+                return true;
             case GGML_OP_MUL_MAT:
                 if (op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32) {
                     const auto * traits = ggml_get_type_traits_cpu(op->src[0]->type);
@@ -1404,6 +1407,12 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
     bool compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) const override {
         switch (op->op) {
+            case GGML_OP_TOP_K:
+                spacemit_kernels::scalar::forward_top_k_f32(ctx, op);
+                return true;
+            case GGML_OP_LIGHTNING_INDEXER:
+                spacemit_kernels::scalar::forward_lightning_indexer_f32(ctx, op);
+                return true;
             case GGML_OP_MUL_MAT:
                 if (op->src[0]->type == GGML_TYPE_F16 &&
                     op->src[1]->type == GGML_TYPE_F32 &&
@@ -1577,6 +1586,12 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     if (ggml_nelements(op) == 0) {
                         return true;
                     }
+                    if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_I32 &&
+                        ggml_is_contiguous(op) && ggml_is_contiguous(src0) &&
+                        ggml_nelements(src0) == ggml_nelements(op)) {
+                        spacemit_kernels::rvv::forward_cpy_i32_to_f32(ctx, op);
+                        return true;
+                    }
                     if (spacemit_cpy_dense_transpose_supported(op)) {
                         spacemit_kernels::rvv::forward_cpy_with_permute(ctx, op);
                         return true;
@@ -1683,6 +1698,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     const int32_t dim = ggml_get_op_params_i32(op, 0);
                     if (dim == 0 && op->type == op->src[0]->type) {
                         switch (op->src[0]->type) {
+                            case GGML_TYPE_I32:
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_concat<int32_t>(ctx, op);
                                 return true;
@@ -3428,6 +3444,24 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
 
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
+        case GGML_OP_TOP_K:
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                op->src[0]->nb[0] == sizeof(float) && op->nb[0] == sizeof(int32_t) &&
+                op->src[0]->ne[0] > 0 && op->src[0]->ne[0] <= INT32_MAX &&
+                op->ne[0] >= 0 && op->ne[0] <= op->src[0]->ne[0]) {
+                return common;
+            }
+            break;
+        case GGML_OP_LIGHTNING_INDEXER:
+            if (op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F16 &&
+                op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && op->src[3]->nb[0] == sizeof(ggml_fp16_t) &&
+                op->nb[0] == sizeof(float) && op->src[0]->ne[0] <= INT32_MAX) {
+                return common;
+            }
+            break;
         case GGML_OP_MUL_MAT:
             if (op->src[0] && op->src[1] &&
                 (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
@@ -3536,6 +3570,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             if (op->src[0] && ggml_nelements(op) == 0) {
                 return common;
             }
+            if (op->src[0] && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
+                ggml_nelements(op->src[0]) == ggml_nelements(op)) {
+                return common;
+            }
             if (spacemit_cpy_dense_transpose_supported(op)) {
                 return common;
             }
@@ -3600,7 +3639,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             break;
         case GGML_OP_CONCAT:
             if (op->src[0] && op->src[1] && ggml_get_op_params_i32(op, 0) == 0 &&
-                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_I32) &&
                 op->src[1]->type == op->src[0]->type && op->type == op->src[0]->type &&
                 op->nb[0] == ggml_type_size(op->type) &&
                 op->nb[1] == ggml_type_size(op->type) * (op->src[0]->ne[0] + op->src[1]->ne[0])) {

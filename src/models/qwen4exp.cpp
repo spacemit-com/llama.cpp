@@ -738,6 +738,38 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+
+#if defined(GGML_USE_SPACEMIT)
+        if (full_mask) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(full_mask->buffer));
+            const auto * visible = (const ggml_fp16_t *) pool_mask->data;
+            const auto * cells   = (const int32_t *) pool_idxs->data;
+            const auto * tail    = (const int32_t *) tail_idxs->data;
+            const auto   drop    = ggml_fp32_to_fp16(-INFINITY);
+            const auto   keep    = ggml_fp32_to_fp16(0.0f);
+            const size_t n_pool  = pool_mask->ne[0];
+
+            for (size_t i = 0; i < ubatch->n_tokens; ++i) {
+                auto * row = (ggml_fp16_t *) full_mask->data + i*n_kv;
+                std::fill_n(row, n_kv, drop);
+                for (size_t j = 0; j < n_pool; ++j) {
+                    if (visible[i*n_pool + j] == keep) {
+                        for (uint32_t k = 0; k < kpool; ++k) {
+                            const uint32_t cell = cells[j*kpool + k];
+                            GGML_ASSERT(cell < n_kv);
+                            row[cell] = keep;
+                        }
+                    }
+                }
+                for (uint32_t k = 0; k < kpool - 1; ++k) {
+                    const uint32_t cell = tail[i*(kpool - 1) + k];
+                    if (cell < n_kv) {
+                        row[cell] = keep;
+                    }
+                }
+            }
+        }
+#endif
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -783,6 +815,9 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+#if defined(GGML_USE_SPACEMIT)
+    ggml_tensor * full_mask     = nullptr; // shared across layers when every pool is selected
+#endif
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
@@ -830,6 +865,19 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+
+#if defined(GGML_USE_SPACEMIT)
+    // When top-k covers every pool, only visibility and the incomplete tail determine the dense mask.
+    if (n_tokens > 1 && cparams.flash_attn && !cparams.fused_top_k_mask && n_pool <= hparams.indexer_top_k / kpool) {
+        inp->full_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, inp->n_kv, n_tokens);
+        ggml_set_input(inp->full_mask);
+
+        // The allocator checks node sources on reuse. These host-only inputs can grow while n_kv stays fixed.
+        for (auto * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs }) {
+            ggml_build_forward_expand(gf, ggml_reshape_1d(ctx0, t, ggml_nelements(t)));
+        }
+    }
+#endif
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -941,6 +989,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+#if defined(GGML_USE_SPACEMIT)
+    if (inp_kpool->full_mask) {
+        return inp_kpool->full_mask;
+    }
+#endif
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

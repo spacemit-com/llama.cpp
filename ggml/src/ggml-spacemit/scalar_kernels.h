@@ -26,5 +26,7 @@ void forward_solve_tri_f32 (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_ssm_conv_f32  (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_argsort_f32  (ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_clamp_f32    (ggml::spacemit::context & ctx, ggml_tensor * op);
+void forward_top_k_f32    (ggml::spacemit::context & ctx, ggml_tensor * op);
+void forward_lightning_indexer_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 
 } // namespace spacemit_kernels::scalar
