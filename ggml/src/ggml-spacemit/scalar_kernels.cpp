@@ -148,8 +148,11 @@ void forward_clamp_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
 }
 
 // ── FILL ─────────────────────────────────────────────────────────────────────
-void forward_fill_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
+void forward_fill(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    GGML_ASSERT(op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+    GGML_ASSERT(op->nb[0] == ggml_type_size(op->type));
     const float c = ggml_get_op_params_f32(op, 0);
+    const ggml_fp16_t c16 = op->type == GGML_TYPE_F16 ? ggml_fp32_to_fp16(c) : 0;
 
     const int64_t ne0 = op->ne[0], ne1 = op->ne[1], ne2 = op->ne[2], ne3 = op->ne[3];
     const size_t  nb1 = op->nb[1], nb2 = op->nb[2], nb3 = op->nb[3];
@@ -162,8 +165,12 @@ void forward_fill_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const int64_t i3 = ir / (ne2 * ne1);
         const int64_t i2 = (ir - i3 * ne2 * ne1) / ne1;
         const int64_t i1 = ir - i3 * ne2 * ne1 - i2 * ne1;
-        float * dst_row = (float *)((char *)op->data + i3*nb3 + i2*nb2 + i1*nb1);
-        for (int64_t i = 0; i < ne0; ++i) dst_row[i] = c;
+        char * dst_row = (char *) op->data + i3 * nb3 + i2 * nb2 + i1 * nb1;
+        if (op->type == GGML_TYPE_F32) {
+            std::fill_n((float *) dst_row, ne0, c);
+        } else {
+            std::fill_n((ggml_fp16_t *) dst_row, ne0, c16);
+        }
     }
 }
 
