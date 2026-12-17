@@ -320,6 +320,11 @@ static int conv2d_block_tail(const ggml_cgraph * graph, const ggml_tensor * mm, 
     return n;
 }
 
+// The bias of a tail whose second node is the add.
+static ggml_tensor * conv2d_tail_bias(ggml_tensor * const tail[3]) {
+    return tail[1]->src[0] == tail[0] ? tail[1]->src[1] : tail[1]->src[0];
+}
+
 // conv2d fusion of the im2col at graph->nodes[ci]: the product, its index and the conv block nodes
 // it covers. The product reads the im2col input, so nothing else may be computed between the
 // im2col and the node the product runs at; otherwise it covers fewer nodes or none.
@@ -719,6 +724,10 @@ static std::unordered_map<int, spacemit_opnode> build_ssm_fusion_plan(const ggml
 // Null nodes mark the skipped im2col and the covered conv block nodes. The product runs at the
 // position of the last node it covers, where its output is allocated.
 static void add_conv2d_fusion_plan(const ggml_cgraph * graph, std::unordered_map<int, spacemit_opnode> & plan) {
+    // Eval callbacks use uid-zero graph slices and may inspect a covered node through a view.
+    if (graph->uid == 0) {
+        return;
+    }
     for (int ci = 0; ci < graph->n_nodes; ++ci) {
         if (graph->nodes[ci]->op != GGML_OP_IM2COL || !op_is_compute(graph->nodes[ci])) {
             continue;
@@ -726,7 +735,17 @@ static void add_conv2d_fusion_plan(const ggml_cgraph * graph, std::unordered_map
         int           mi = -1, n_tail = 0, tail_idx[3];
         ggml_tensor * tail[3];
         ggml_tensor * mm = conv2d_fusion_match(graph, ci, &mi, tail, tail_idx, &n_tail);
-        if (!mm || !op_is_compute(mm) || ggml_get_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT) != 1 + n_tail) {
+        // graph_optimize may have ended the tail earlier, at a node that has to be materialized
+        const int kept = mm ? ggml_get_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT) - 1 : -1;
+        if (!mm || !op_is_compute(mm) || kept < 0 || kept > n_tail) {
+            continue;
+        }
+        n_tail = kept;
+        // The output is written while the im2col input and the bias are still read. The mark may be
+        // left over from another allocation of this graph that did not keep them.
+        const ggml_tensor * out = n_tail > 0 ? tail[n_tail - 1] : mm;
+        if (tensor_data_overlaps(graph->nodes[ci]->src[1], out) ||
+            (n_tail > 1 && tail[1]->op == GGML_OP_ADD && tensor_data_overlaps(conv2d_tail_bias(tail), out))) {
             continue;
         }
         plan.try_emplace(ci);
@@ -1239,6 +1258,10 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
                     }
                 }
                 params->add_alloc_dep(params->user_data, c->src[1], n_tail > 0 ? tail[n_tail - 1] : mm);
+                if (n_tail > 2) {
+                    // the bias is read at the last covered node, not at the add
+                    params->add_alloc_dep(params->user_data, conv2d_tail_bias(tail), tail[n_tail - 1]);
+                }
                 ggml_set_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT, 1 + n_tail);
             }
         }
