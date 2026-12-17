@@ -1331,6 +1331,20 @@ private:
 static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
     return global_spine_env_info.use_ime2 && dk % 8 == 0 && dv % 32 == 0;
 }
+
+static __attribute__((noinline)) bool flash_attn_ext_f16_short_gqa(const ggml_tensor * dst, int nth) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    return k->ne[0] == 128 && v->ne[0] == k->ne[0] && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+           q->ne[2] == 2 * k->ne[2] && k->ne[2] == v->ne[2] && q->ne[2] % nth == 0 &&
+           k->ne[1] == v->ne[1] && k->ne[1] <= 512 && q->nb[0] == sizeof(float) &&
+           k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
+           mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+           !dst->src[4] && dst->op_params[1] == 0 && dst->op_params[2] == 0;
+}
 #endif
 
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
@@ -1815,13 +1829,14 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         const int64_t ir0 = dr * ith;
         const int64_t ir1 = std::min(ir0 + dr, nr);
 
-        if (use_tiled) {
 #if defined(RISCV64_SPACEMIT_IME2)
-            if (vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
-                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
-                return true;
-            }
+        const bool short_gqa = !use_tiled && neq1 >= 16 && flash_attn_ext_f16_short_gqa(dst, nth);
+        if ((use_tiled || short_gqa) && vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
+            spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
+            return true;
+        }
 #endif
+        if (use_tiled) {
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_rvv(ctx, dst, ir0, ir1);
         } else {
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst, ir0, ir1);
