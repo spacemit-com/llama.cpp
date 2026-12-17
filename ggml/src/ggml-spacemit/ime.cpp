@@ -1410,6 +1410,11 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
         !ggml_is_contiguous(w) || !ggml_is_contiguous(op) || x->ne[0] != w->ne[0]) {
         return false;
     }
+    // Narrowing F32 src1 needs the caller's permission, see ggml_prec_set_src.
+    const ggml_prec prec = ggml_prec_get_src(op, 1);
+    if (w->type == GGML_TYPE_F32 && (prec == GGML_PREC_F32 || prec == GGML_PREC_BF16)) {
+        return false;
+    }
     // Bound scratch space for the shared M panels and one N panel per worker.
     const int64_t k = x->ne[0];
     // F16 src1 is a conv kernel. F32 src1 is activations against an F16 weight, narrowed while packing.
@@ -1431,7 +1436,7 @@ static void pack_f16_rows_k8(_Float16 * dst, const char * src, size_t row_bytes,
 }
 
 // Columns [k0, k0 + kb) of rows [start, start + rows) as one zero-padded [kb/8][panel][8] panel.
-static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t start, int rows, int panel,
+static bool pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t start, int rows, int panel,
                            int64_t k0, int64_t kb) {
     const char * data = (const char *) src->data + start * src->nb[1];
     if (src->type == GGML_TYPE_F32) {
@@ -1440,9 +1445,12 @@ static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t star
         for (int r = 0; r < rows; ++r) {
             const float * in = (const float *) (data + r * src->nb[1]) + k0;
             for (int64_t j = 0; j < kb; ) {
-                const size_t vl = __riscv_vsetvl_e32m4(kb - j);
-                __riscv_vse16_v_f16m2(tmp.data() + (size_t) r * kb + j,
-                                      __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(in + j, vl), vl), vl);
+                const size_t       vl = __riscv_vsetvl_e32m4(kb - j);
+                const vfloat32m4_t v  = __riscv_vle32_v_f32m4(in + j, vl);
+                if (__riscv_vcpop_m_b8(__riscv_vmfgt_vf_f32m4_b8(__riscv_vfabs_v_f32m4(v, vl), 65504.0f, vl), vl)) {
+                    return false;
+                }
+                __riscv_vse16_v_f16m2(tmp.data() + (size_t) r * kb + j, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
                 j += vl;
             }
         }
@@ -1450,7 +1458,7 @@ static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t star
             memset(dst, 0, panel * kb * sizeof(_Float16));
         }
         pack_f16_rows_k8(dst, (const char *) tmp.data(), kb * sizeof(_Float16), rows, (int) kb, panel);
-        return;
+        return true;
     }
     if (rows != panel || src->ne[0] == 9) {
         memset(dst, 0, panel * GGML_PAD(kb, 8) * sizeof(_Float16));
@@ -1462,9 +1470,10 @@ static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t star
             memcpy(dst + r * 8, in, 8 * sizeof(_Float16));
             dst[(panel + r) * 8] = in[8];
         }
-        return;
+        return true;
     }
     pack_f16_rows_k8(dst, data + k0 * sizeof(_Float16), src->nb[1], rows, (int) kb, panel);
+    return true;
 }
 
 // K extent of one block: the packed rows of all M panels, m_pad * kc F16, fit the L2 of a core cluster.
@@ -1478,10 +1487,10 @@ static int64_t dense_f16_k_block(int64_t k, int64_t m_pad) {
     return kc * 3 / 2 >= k ? k : kc;
 }
 
-// Packed M panels, then one N panel and one [m][32] result tile per worker.
+// One range flag per worker, packed M panels, then one N panel and one [m][32] result tile per worker.
 static size_t dense_f16_work_size(int n_threads, int64_t m, int64_t k) {
     const int64_t m_pad = GGML_PAD(m, 16);
-    return 127 + (size_t) m_pad * k * sizeof(_Float16) +
+    return n_threads + 127 + (size_t) m_pad * k * sizeof(_Float16) +
            (size_t) n_threads * (32 * k * sizeof(_Float16) + m_pad * 32 * sizeof(float));
 }
 
@@ -1538,18 +1547,37 @@ static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, c
     }
 }
 
+static _Float16 * dense_f16_pack_a(ggml::spacemit::context & ctx, const ggml_tensor * op, int64_t k) {
+    const ggml_tensor * w = op->src[1];
+    const int64_t       m = op->ne[1];
+    auto * fits = (uint8_t *) ctx.workspace;
+    auto * a    = (_Float16 *) GGML_PAD((uintptr_t) (fits + ctx.nth), 128);
+    fits[ctx.ith] = 1;
+    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
+        if (!pack_f16_panel(a + i * k, w, i, (int) std::min<int64_t>(16, m - i), 16, 0, w->ne[0])) {
+            fits[ctx.ith] = 0;
+            break;
+        }
+    }
+    ctx.sync();
+    if (w->type == GGML_TYPE_F32 && memchr(fits, 0, ctx.nth)) {
+        return nullptr;
+    }
+    return a;
+}
+
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * x     = op->src[0];
     const int64_t       k     = GGML_PAD(x->ne[0], 8);
     const int64_t       n     = op->ne[0];
     const int64_t       m     = op->ne[1];
     const int64_t       m_pad = GGML_PAD(m, 16);
-    auto * a = (_Float16 *) GGML_PAD((uintptr_t) ctx.workspace, 128);
-    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
-        pack_f16_panel(a + i * k, op->src[1], i, (int) std::min<int64_t>(16, m - i), 16, 0, op->src[1]->ne[0]);
+    _Float16 *          a     = dense_f16_pack_a(ctx, op, k);
+    if (!a) {
+        spacemit_kernels::rvv::forward_mul_mat_f16_f32(ctx, op);
+        return;
     }
-    ctx.sync();
-    const int64_t kc = dense_f16_k_block(k, m_pad);
+    const int64_t       kc    = dense_f16_k_block(k, m_pad);
     if (kc < k) {
         dense_f16_blocked(ctx, op, a, k, kc);
         return;
