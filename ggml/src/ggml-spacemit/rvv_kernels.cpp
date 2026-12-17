@@ -118,18 +118,36 @@ static inline float bf16_exact(uint16_t v) {
 
 // Repacked weights retain the original BF16 values. Each vector lane computes one
 // output with the same rounded F32 products and K-ordered F64 additions as CPU.
+template <int LMUL>
 __attribute__((noinline)) static void vec_dot_bf16_columns(
-        size_t k, size_t columns, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
-    const size_t vl = __riscv_vsetvl_e32m4(columns);
-    vfloat64m8_t sum = __riscv_vfmv_v_f_f64m8(0.0, vl);
+        size_t k, size_t columns, size_t pitch, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
+    // VLEN1024 gives 32 F32 lanes per register. Preserve the N128 storage
+    // pitch even when multiple workers process slices of the same panel.
+    static_assert(LMUL == 1 || LMUL == 2 || LMUL == 4);
+    const size_t vl = columns;
+    auto sum = [&]() {
+        if constexpr (LMUL == 1) {
+            return __riscv_vfmv_v_f_f64m2(0.0, vl);
+        } else if constexpr (LMUL == 2) {
+            return __riscv_vfmv_v_f_f64m4(0.0, vl);
+        } else {
+            return __riscv_vfmv_v_f_f64m8(0.0, vl);
+        }
+    }();
     for (size_t i = 0; i < k; ++i) {
-        const vuint16m2_t packed = __riscv_vle16_v_u16m2(packed_weights + i*columns, vl);
-        const vuint32m4_t bits = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(packed, vl), 16, vl);
-        const vfloat32m4_t weight = __riscv_vreinterpret_v_u32m4_f32m4(bits);
-        const vfloat32m4_t product = __riscv_vfmul_vf_f32m4(weight, bf16_exact(rhs[i]), vl);
-        sum = __riscv_vfwadd_wv_f64m8(sum, product, vl);
+        const uint16_t * row = packed_weights + i * pitch;
+        const auto weight = [&]() {
+            if constexpr (LMUL == 1) {
+                return __riscv_vreinterpret_f32m1(__riscv_vwsll(__riscv_vle16_v_u16mf2(row, vl), 16, vl));
+            } else if constexpr (LMUL == 2) {
+                return __riscv_vreinterpret_f32m2(__riscv_vwsll(__riscv_vle16_v_u16m1(row, vl), 16, vl));
+            } else {
+                return __riscv_vreinterpret_f32m4(__riscv_vwsll(__riscv_vle16_v_u16m2(row, vl), 16, vl));
+            }
+        }();
+        sum = __riscv_vfwadd_wv(sum, __riscv_vfmul(weight, bf16_exact(rhs[i]), vl), vl);
     }
-    __riscv_vse32_v_f32m4(out, __riscv_vfncvt_f_f_w_f32m4(sum, vl), vl);
+    __riscv_vse32(out, __riscv_vfncvt_f(sum, vl), vl);
 }
 
 void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
@@ -142,13 +160,22 @@ void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
     const size_t nb2 = dst->nb[2];
     const size_t nb3 = dst->nb[3];
 
-    const size_t tiles = n / block_cols;
+    // Subdivide the existing N128 panels only when there are too few jobs.
+    size_t width = block_cols;
+    while (width > 16 && n / width * batches2 * batches3 < ctx.nth) {
+        width /= 2;
+    }
+    const size_t tiles = n / width;
+    const auto dot = width <= 32 ? vec_dot_bf16_columns<1> :
+                     width <= 64 ? vec_dot_bf16_columns<2> : vec_dot_bf16_columns<4>;
     for (size_t job = ctx.ith; job < tiles * batches2 * batches3; job += ctx.nth) {
-        const size_t col = (job % tiles) * block_cols;
+        const size_t col = (job % tiles) * width;
         const size_t batch = job / tiles;
         const auto * rhs = reinterpret_cast<const uint16_t *>(rhs_data + batch * rhs_row_size);
         auto * row = static_cast<char *>(dst->data) + (batch % batches2) * nb2 + (batch / batches2) * nb3;
-        vec_dot_bf16_columns(k, block_cols, packed_weights + col * k, rhs, reinterpret_cast<float *>(row) + col);
+        const size_t lane = col % block_cols;
+        dot(k, width, block_cols, packed_weights + (col - lane) * k + lane, rhs,
+            reinterpret_cast<float *>(row) + col);
     }
 }
 #endif
@@ -6099,6 +6126,27 @@ template void forward_concat<int16_t>(ggml::spacemit::context & ctx, ggml_tensor
 
 namespace spacemit_kernels::rvv {
 
+// The symmetric M8 dot product reads four scales and four K32 rows, without row sums.
+void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
+    constexpr size_t vl = 32;
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+    for (size_t k = 0; k < count_k; k += vl, quant_a_ptr += q8_m4al_blk_size) {
+        auto * scales = reinterpret_cast<float *>(quant_a_ptr);
+        auto * values = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
+
+#pragma GCC unroll 4
+        for (size_t row = 0; row < 4; ++row) {
+            const auto x = __riscv_vle32_v_f32m1(a_ptr + row * count_k + k, vl);
+            const auto peak = __riscv_vfredmax_vs_f32m1_f32m1(__riscv_vfabs_v_f32m1(x, vl), zero, vl);
+            const float scale = __riscv_vfmv_f_s_f32m1_f32(peak) / 127.0f;
+            scales[row] = scale;
+            const auto scaled = __riscv_vfmul_vf_f32m1(x, scale ? 1.0f / scale : 0.0f, vl);
+            const auto quant = __riscv_vfncvt_x_f_w_i16mf2(scaled, vl);
+            __riscv_vse8_v_i8mf4(values + row * vl, __riscv_vncvt_x_x_w_i8mf4(quant, vl), vl);
+        }
+    }
+}
+
 void quantize_a_i8_r4_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     GGML_ASSERT(blk_len == 32 && __riscv_vlenb() == 128);
     for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += q8_m4al_blk_size) {
@@ -6133,6 +6181,11 @@ void quantize_a_i8_r4_al(size_t blk_len, const float * a_ptr, size_t count_k, ui
 }
 
 void quantize_a_i8_r4_hp_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
+    const float * rows[] = {a_ptr, a_ptr + count_k, a_ptr + 2 * count_k, a_ptr + 3 * count_k};
+    quantize_a_i8_r4_hp_rows(blk_len, rows, count_k, quant_a_ptr);
+}
+
+void quantize_a_i8_r4_hp_rows(size_t blk_len, const float * const rows[4], size_t count_k, uint8_t * quant_a_ptr) {
     constexpr size_t k_subblk_len = 32;
     constexpr size_t subblk_count = 256 / k_subblk_len;
     constexpr size_t data_bytes   = subblk_count * 4 * k_subblk_len;
@@ -6154,9 +6207,9 @@ void quantize_a_i8_r4_hp_al(size_t blk_len, const float * a_ptr, size_t count_k,
             for (size_t kk = 0; kk < subblk_count; ++kk) {
                 size_t       vl = __riscv_vsetvl_e32m1(k_subblk_len);
                 vfloat32m1_t v_max_abs =
-                    __riscv_vfabs_v_f32m1(__riscv_vle32_v_f32m1(a_ptr + k + kk * k_subblk_len, vl), vl);
+                    __riscv_vfabs_v_f32m1(__riscv_vle32_v_f32m1(rows[0] + k + kk * k_subblk_len, vl), vl);
                 for (size_t r = 1; r < 4; ++r) {
-                    vfloat32m1_t v = __riscv_vle32_v_f32m1(a_ptr + r * count_k + k + kk * k_subblk_len, vl);
+                    vfloat32m1_t v = __riscv_vle32_v_f32m1(rows[r] + k + kk * k_subblk_len, vl);
                     v_max_abs      = __riscv_vfmax_vv_f32m1(v_max_abs, __riscv_vfabs_v_f32m1(v, vl), vl);
                 }
                 vfloat32m1_t tmp       = __riscv_vfmv_v_f_f32m1(0.0f, vl);
@@ -6181,7 +6234,7 @@ void quantize_a_i8_r4_hp_al(size_t blk_len, const float * a_ptr, size_t count_k,
                 for (size_t r = 0; r < 4; ++r) {
                     size_t       vl = __riscv_vsetvl_e32m1(k_subblk_len);
                     vfloat32m1_t v_a =
-                        __riscv_vle32_v_f32m1(a_ptr + r * count_k + k + kk * k_subblk_len, vl);
+                        __riscv_vle32_v_f32m1(rows[r] + k + kk * k_subblk_len, vl);
                     vfloat32m1_t v_a_scale    = __riscv_vfmul_vf_f32m1(v_a, rep_scale_a, vl);
                     vint16mf2_t  v_a_quant    = __riscv_vfncvt_x_f_w_i16mf2(v_a_scale, vl);
                     vint8mf4_t   v_a_quant_i8 = __riscv_vncvt_x_x_w_i8mf4(v_a_quant, vl);
@@ -6200,7 +6253,7 @@ void quantize_a_i8_r4_hp_al(size_t blk_len, const float * a_ptr, size_t count_k,
         for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += q8_hp_m4al_blk_size) {
             float a_blk[4 * 256];
             for (size_t r = 0; r < 4; ++r) {
-                memcpy(a_blk + r * 256, a_ptr + r * count_k + k, 256 * sizeof(float));
+                memcpy(a_blk + r * 256, rows[r] + k, 256 * sizeof(float));
             }
             quantize_a_i8_r4_hp(blk_len, a_blk, 256, tmp);
             for (size_t kk = 0; kk < subblk_count; ++kk) {
