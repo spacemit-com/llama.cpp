@@ -4889,14 +4889,19 @@ void forward_unary_strided_f32(ggml::spacemit::context & ctx, ggml_tensor * op) 
         const int64_t count = std::min(end - i, span - i % span);
         // Preserve CPU arithmetic on newly offloaded views: recurrent state can
         // amplify differences from the backend's approximate exponential.
-        for (int64_t j = 0; j < count;) {
-            const int n = (int) std::min<int64_t>(count - j, INT32_MAX);
-            if (silu) {
-                ggml_vec_silu_f32(n, dst + i + j, row + j);
-            } else {
-                ggml_vec_sigmoid_f32(n, dst + i + j, row + j);
+        if (silu) {
+            for (int64_t j = 0; j < count;) {
+                const size_t vl = __riscv_vsetvl_e32m2(count - j);
+                const vfloat32m2_t x = __riscv_vle32_v_f32m2(row + j, vl);
+                __riscv_vse32_v_f32m2(dst + i + j, ggml_v_silu_m2(x, vl), vl);
+                j += vl;
             }
-            j += n;
+        } else {
+            for (int64_t j = 0; j < count;) {
+                const int n = (int) std::min<int64_t>(count - j, INT32_MAX);
+                ggml_vec_sigmoid_f32(n, dst + i + j, row + j);
+                j += n;
+            }
         }
         i += count;
     }
