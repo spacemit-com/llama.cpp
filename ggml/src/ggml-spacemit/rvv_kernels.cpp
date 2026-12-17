@@ -4914,6 +4914,24 @@ void name(ggml::spacemit::context & ctx, ggml_tensor * op) { \
     } \
 }
 
+static inline vfloat32m2_t rvv_gelu_erf_f32m2(vfloat32m2_t x, size_t vl) {
+    // Abramowitz and Stegun 7.1.26 on |x| / sqrt(2), restoring the sign after evaluation.
+    const vfloat32m2_t z = __riscv_vfmul_vf_f32m2(__riscv_vfabs_v_f32m2(x, vl), 0.7071067812f, vl);
+    const vfloat32m2_t one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
+    const vfloat32m2_t t = __riscv_vfrdiv_vf_f32m2(__riscv_vfmacc_vf_f32m2(one, 0.3275911f, z, vl), 1.0f, vl);
+    vfloat32m2_t p = __riscv_vfmv_v_f_f32m2(1.061405429f, vl);
+    p = __riscv_vfmadd_vv_f32m2(p, t, __riscv_vfmv_v_f_f32m2(-1.453152027f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, t, __riscv_vfmv_v_f_f32m2( 1.421413741f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, t, __riscv_vfmv_v_f_f32m2(-0.284496736f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, t, __riscv_vfmv_v_f_f32m2( 0.254829592f, vl), vl);
+    const vfloat32m2_t e = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(__riscv_vfmul_vv_f32m2(z, z, vl), vl), vl);
+    const vfloat32m2_t mag = __riscv_vfnmsac_vv_f32m2(one, __riscv_vfmul_vv_f32m2(p, t, vl), e, vl);
+    const vfloat32m2_t erf = __riscv_vfsgnj_vv_f32m2(mag, x, vl);
+    return __riscv_vfmul_vv_f32m2(__riscv_vfmul_vf_f32m2(x, 0.5f, vl), __riscv_vfadd_vf_f32m2(erf, 1.0f, vl), vl);
+}
+
+DEFINE_UNARY_F32_RVV(forward_unary_gelu_erf_f32,
+    rvv_gelu_erf_f32m2(v, vl))
 DEFINE_UNARY_F32_RVV(forward_unary_exp_f32,
     rvv_expf_approx_f32m2(v, vl))
 DEFINE_UNARY_F32_RVV(forward_unary_sigmoid_f32,
