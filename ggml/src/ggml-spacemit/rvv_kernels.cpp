@@ -4233,9 +4233,181 @@ static __attribute__((noinline)) void gdn_recurrent_transposed(float *       sta
     }
 }
 
-// Decode with a full m4 row: load the next two independent rows before updating this pair.
-// Two-way unrolling overlaps row loads with computation; the dispatcher requires even d.
-static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *       dst,
+// D=128, VLEN=1024, one final state. Keep the previous delta until the next
+// token so its update shares a TCM load with the current decay and both dots.
+// v0..v15 hold eight m2 sums, v16 the pending delta, v18..v25 four state rows,
+// v26 and v28 the K/Q products. The only free output groups are v0 and v30.
+static __attribute__((noinline)) void gdn_recurrent_pipeline_128(
+        float * state, const float * k, const float * q, float decay, const float * v,
+        float beta, float kq, float scale, float * out, const float * prev_k, float * pending, bool last) {
+    constexpr int64_t d = 128;
+    const size_t      vl = __riscv_vsetvl_e32m2(64);
+    for (int64_t j = 0; j < d;) {
+        float * r = state + j;
+        float * w = r;
+        const uintptr_t end = reinterpret_cast<uintptr_t>(r) + d * d * sizeof(float);
+        const float * x = prev_k;
+        const float * y = k;
+        const float * z = q;
+        vfloat32m2_t sk, sq;
+        asm volatile(
+            "vsetvli zero, %[vl], e32,m2,ta,ma\n"
+            "vmv.v.i v0,0\n"
+            "vmv.v.i v2,0\n"
+            "vmv.v.i v4,0\n"
+            "vmv.v.i v6,0\n"
+            "vmv.v.i v8,0\n"
+            "vmv.v.i v10,0\n"
+            "vmv.v.i v12,0\n"
+            "vmv.v.i v14,0\n"
+            "vle32.v v16,(%[pd])\n"
+            "vle32.v v18,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft0,0(%[pk])\n"
+            "flw ft4,0(%[k])\n"
+            "flw ft8,0(%[q])\n"
+            "vle32.v v20,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft1,4(%[pk])\n"
+            "flw ft5,4(%[k])\n"
+            "vfmacc.vf v18,ft0,v16\n"
+            "flw ft9,4(%[q])\n"
+            "vle32.v v22,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft2,8(%[pk])\n"
+            "flw ft6,8(%[k])\n"
+            "vfmacc.vf v20,ft1,v16\n"
+            "vfmul.vf v18,v18,%[decay]\n"
+            "flw ft10,8(%[q])\n"
+            "vle32.v v24,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft3,12(%[pk])\n"
+            "flw ft7,12(%[k])\n"
+            "vfmacc.vf v22,ft2,v16\n"
+            "vfmul.vf v20,v20,%[decay]\n"
+            "flw ft11,12(%[q])\n"
+            "vse32.v v18,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v18,ft4\n"
+            "vfmul.vf v28,v18,ft8\n"
+            "addi %[pk],%[pk],16\n"
+            "addi %[k],%[k],16\n"
+            "addi %[q],%[q],16\n"
+            // Four rows per iteration. Load i, update i-1, decay i-2,
+            // store and multiply i-3, accumulate i-4 in its original lane.
+            "1:\n"
+            "vle32.v v18,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft0,0(%[pk])\n"
+            "vfadd.vv v0,v0,v26\n"
+            "vfadd.vv v8,v8,v28\n"
+            "flw ft4,0(%[k])\n"
+            "vfmacc.vf v24,ft3,v16\n"
+            "vfmul.vf v22,v22,%[decay]\n"
+            "flw ft8,0(%[q])\n"
+            "vse32.v v20,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v20,ft5\n"
+            "vfmul.vf v28,v20,ft9\n"
+            "vle32.v v20,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft1,4(%[pk])\n"
+            "vfadd.vv v2,v2,v26\n"
+            "vfadd.vv v10,v10,v28\n"
+            "flw ft5,4(%[k])\n"
+            "vfmacc.vf v18,ft0,v16\n"
+            "vfmul.vf v24,v24,%[decay]\n"
+            "flw ft9,4(%[q])\n"
+            "vse32.v v22,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v22,ft6\n"
+            "vfmul.vf v28,v22,ft10\n"
+            "vle32.v v22,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft2,8(%[pk])\n"
+            "vfadd.vv v4,v4,v26\n"
+            "vfadd.vv v12,v12,v28\n"
+            "flw ft6,8(%[k])\n"
+            "vfmacc.vf v20,ft1,v16\n"
+            "vfmul.vf v18,v18,%[decay]\n"
+            "flw ft10,8(%[q])\n"
+            "vse32.v v24,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v24,ft7\n"
+            "vfmul.vf v28,v24,ft11\n"
+            "vle32.v v24,(%[r])\n"
+            "addi %[r],%[r],512\n"
+            "flw ft3,12(%[pk])\n"
+            "vfadd.vv v6,v6,v26\n"
+            "vfadd.vv v14,v14,v28\n"
+            "flw ft7,12(%[k])\n"
+            "vfmacc.vf v22,ft2,v16\n"
+            "vfmul.vf v20,v20,%[decay]\n"
+            "flw ft11,12(%[q])\n"
+            "vse32.v v18,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v18,ft4\n"
+            "vfmul.vf v28,v18,ft8\n"
+            "addi %[pk],%[pk],16\n"
+            "addi %[k],%[k],16\n"
+            "addi %[q],%[q],16\n"
+            "bne %[r],%[end],1b\n"
+            // Drain the four rows still in flight.
+            "vfadd.vv v0,v0,v26\n"
+            "vfadd.vv v8,v8,v28\n"
+            "vfmacc.vf v24,ft3,v16\n"
+            "vfmul.vf v22,v22,%[decay]\n"
+            "vse32.v v20,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v20,ft5\n"
+            "vfmul.vf v28,v20,ft9\n"
+            "vfadd.vv v2,v2,v26\n"
+            "vfadd.vv v10,v10,v28\n"
+            "vfmul.vf v24,v24,%[decay]\n"
+            "vse32.v v22,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v22,ft6\n"
+            "vfmul.vf v28,v22,ft10\n"
+            "vfadd.vv v4,v4,v26\n"
+            "vfadd.vv v12,v12,v28\n"
+            "vse32.v v24,(%[w])\n"
+            "addi %[w],%[w],512\n"
+            "vfmul.vf v26,v24,ft7\n"
+            "vfmul.vf v28,v24,ft11\n"
+            "vfadd.vv v6,v6,v26\n"
+            "vfadd.vv v14,v14,v28\n"
+            // Keep the original pairwise reduction tree.
+            "vfadd.vv v0,v0,v2\n"
+            "vfadd.vv v4,v4,v6\n"
+            "vfadd.vv %[sk],v0,v4\n"
+            "vfadd.vv v8,v8,v10\n"
+            "vfadd.vv v12,v12,v14\n"
+            "vfadd.vv %[sq],v8,v12\n"
+            : [sk] "=vr"(sk), [sq] "=vr"(sq), [r] "+&r"(r), [w] "+&r"(w),
+              [pk] "+&r"(x), [k] "+&r"(y), [q] "+&r"(z)
+            : [vl] "r"(vl), [pd] "r"(pending + j), [decay] "f"(decay), [end] "r"(end)
+            : "memory", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+              "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+              "v28", "v29", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11");
+        auto delta = __riscv_vfsub_vv_f32m2(__riscv_vle32_v_f32m2(v + j, vl), sk, vl);
+        delta      = __riscv_vfmul_vf_f32m2(delta, beta, vl);
+        __riscv_vse32_v_f32m2(out + j, __riscv_vfmul_vf_f32m2(__riscv_vfmacc_vf_f32m2(sq, kq, delta, vl), scale, vl),
+                              vl);
+        if (!last) {
+            __riscv_vse32_v_f32m2(pending + j, delta, vl);
+        } else {
+            // Flush the final rank-one update before transposing back to the cache.
+            for (int64_t i = 0; i < d; ++i) {
+                auto row = __riscv_vle32_v_f32m2(state + i * d + j, vl);
+                __riscv_vse32_v_f32m2(state + i * d + j, __riscv_vfmacc_vf_f32m2(row, k[i], delta, vl), vl);
+            }
+        }
+        j += vl;
+    }
+}
+
+// Both m4 rows are read before either is overwritten. The dispatcher requires even d.
+static __attribute__((noinline)) void gdn_recurrent_rows_pair(float *       dst,
                                                                    const float * src,
                                                                    const float * k,
                                                                    const float * q,
@@ -4249,17 +4421,9 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
     const size_t vl = __riscv_vsetvl_e32m4(d);
     const auto   kv = __riscv_vle32_v_f32m4(k, vl);
     const auto   qv = __riscv_vle32_v_f32m4(q, vl);
-    auto         s0 = __riscv_vle32_v_f32m4(src, vl);
-    auto         s1 = __riscv_vle32_v_f32m4(src + d, vl);
     for (int64_t j = 0; j < d; j += 2) {
-        auto next0 = s0;
-        auto next1 = s1;
-        if (j + 2 < d) {
-            next0 = __riscv_vle32_v_f32m4(src + (j + 2) * d, vl);
-            next1 = __riscv_vle32_v_f32m4(src + (j + 3) * d, vl);
-            // Keep both loads before the arithmetic below in generated code.
-            asm volatile("" : "+vr"(next0), "+vr"(next1));
-        }
+        auto s0 = __riscv_vle32_v_f32m4(src + j * d, vl);
+        auto s1 = __riscv_vle32_v_f32m4(src + (j + 1) * d, vl);
         s0                 = __riscv_vfmul_vf_f32m4(s0, decay, vl);
         s1                 = __riscv_vfmul_vf_f32m4(s1, decay, vl);
         const auto  zero   = __riscv_vfmv_v_f_f32m1(0.0f, 1);
@@ -4267,6 +4431,8 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
         const auto  pk1    = __riscv_vfmul_vv_f32m4(s1, kv, vl);
         const auto  sk0    = __riscv_vfredusum_vs_f32m4_f32m1(pk0, zero, vl);
         const auto  sk1    = __riscv_vfredusum_vs_f32m4_f32m1(pk1, zero, vl);
+        // Finish the K reductions before forming Q products to avoid spilling m4 vectors.
+        asm volatile("" : : "vr"(sk0), "vr"(sk1));
         const auto  pq0    = __riscv_vfmul_vv_f32m4(s0, qv, vl);
         const auto  pq1    = __riscv_vfmul_vv_f32m4(s1, qv, vl);
         const auto  sq0    = __riscv_vfredusum_vs_f32m4_f32m1(pq0, zero, vl);
@@ -4281,10 +4447,6 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
         const float y1 = (__riscv_vfmv_f_s_f32m1_f32(sq1) + delta1 * kq) * scale;
         out[j]         = y0;
         out[j + 1]     = y1;
-        if (j + 2 < d) {
-            s0 = next0;
-            s1 = next1;
-        }
     }
 }
 
@@ -4336,6 +4498,10 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     float * tcm_state = transposed ? reinterpret_cast<float *>(shared_begin + tcm_offset) : nullptr;
     float * staged    = transposed ? tcm_state + S_v * S_v : nullptr;
 
+    // Two alternating K buffers, Q and a deferred delta. Replay uses the original state path.
+    const bool pipeline = transposed && !replay_counts && S_v == 128 && __riscv_vsetvlmax_e32m2() == 64 &&
+                          tcm_bytes + S_v * sizeof(float) <= ctx.shared.size - tcm_offset;
+
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
     const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
         src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
@@ -4367,8 +4533,10 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
     const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
 
+    const bool cyclic = state_output && !replay_counts && n_tokens == 1 && !kda && n_seqs == 1 &&
+                        H == 32 && S_v == 128 && ctx.nth == 8 && __riscv_vsetvlmax_e32m4() == 128;
     for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t iv1 = ir % H;
+        const int64_t iv1 = cyclic ? (ir - ir0) * ctx.nth + ctx.ith : ir % H;
         const int64_t iv3 = ir / H;
         const int64_t iq1 = iv1 % src_q->ne[1];
         const int64_t ik1 = iv1 % src_k->ne[1];
@@ -4397,6 +4565,11 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         float * s_out = transposed ? tcm_state : keep ? state_work.data() : state_dst;
         if (transposed) {
             gdn_transpose(S_v, S_v, s_in, S_v, s_out, S_v);
+            if (pipeline) {
+                // A pending product of -0 preserves either sign of an input zero in RNE.
+                std::fill_n(staged + S_v, S_v, 0.0f);
+                std::fill_n(staged + 3 * S_v, S_v, -0.0f);
+            }
         } else if (!fused && s_out != s_in) {
             memcpy(s_out, s_in, (size_t) (S_v * S_v) * sizeof(float));
         }
@@ -4418,6 +4591,18 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
             const float * g    = (const float *) ((const char *) src_g->data + iv3 * src_g->nb[3] + t * src_g->nb[2] +
                                                iv1 * src_g->nb[1]);
 
+            if (pipeline) {
+                float *      keys  = staged + (t & 1) * S_v;
+                float *      query = staged + 2 * S_v;
+                const size_t vl    = __riscv_vsetvl_e32m4(S_v);
+                __riscv_vse32_v_f32m4(keys, __riscv_vle32_v_f32m4(k, vl), vl);
+                __riscv_vse32_v_f32m4(query, __riscv_vle32_v_f32m4(q, vl), vl);
+                gdn_recurrent_pipeline_128(s_out, keys, query, expf(g[0]), v, beta,
+                                           rvv_gdn_dot_f32(keys, query, S_v), scale, attn_data,
+                                           staged + (1 - (t & 1)) * S_v, staged + 3 * S_v, t + 1 == n_tokens);
+                attn_data += S_v * H;
+                continue;
+            }
             if (transposed) {
                 memcpy(staged, k, S_v * sizeof(float));
                 memcpy(staged + S_v, q, S_v * sizeof(float));
@@ -4441,7 +4626,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
                 }
 
                 if (n_tokens == 1 && !kda && S_v % 2 == 0 && S_v == (int64_t) __riscv_vsetvlmax_e32m4()) {
-                    gdn_recurrent_rows_lookahead(s_out, s_cur, k, q, v, decay_scalar, beta, kq, scale, S_v, attn_data);
+                    gdn_recurrent_rows_pair(s_out, s_cur, k, q, v, decay_scalar, beta, kq, scale, S_v, attn_data);
                 } else if (S_v <= (int64_t) __riscv_vsetvlmax_e32m4()) {
                     const size_t       vl = __riscv_vsetvl_e32m4(S_v);
                     const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k, vl);
@@ -4486,7 +4671,13 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
             }
             attn_data += S_v * H;
         }
-        if (transposed && !keep) {
+        if (pipeline) {
+            const size_t vl = __riscv_vsetvl_e32m4(S_v);
+            for (int64_t j = 0; j < S_v; ++j) {
+                const auto col = __riscv_vlse32_v_f32m4(s_out + j, S_v * sizeof(float), vl);
+                __riscv_vse32_v_f32m4(state_dst + j * S_v, col, vl);
+            }
+        } else if (transposed && !keep) {
             gdn_transpose(S_v, S_v, s_out, S_v, state_dst, S_v);
         }
     }
@@ -4519,7 +4710,7 @@ static bool gdn_state_direct_valid(const ggml_tensor * gdn, const ggml_tensor * 
 
 void forward_gdn_state_store(ggml::spacemit::context & ctx, ggml_tensor * gdn, ggml_tensor * copy) {
     if (gdn_state_direct_valid(gdn, copy)) {
-        // Each head owns disjoint rows; the lookahead kernel loads each row before its store.
+        // Each head owns disjoint state rows.
         forward_gated_delta_net(ctx, gdn, (float *) copy->data);
     } else {
         forward_gated_delta_net(ctx, gdn);
@@ -5773,6 +5964,8 @@ static inline vfloat32m2_t ssm_conv_four_taps(vfloat32m2_t x0, vfloat32m2_t x1, 
     return acc;
 }
 
+static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output);
+
 // ssm_conv fused with its concat(conv_states, transpose(qkv)) input: reads the conv state (d_conv - 1
 // columns per channel) and the untransposed qkv rows directly, so every token is one contiguous load across
 // channels instead of a strided gather. Same arithmetic order as forward_ssm_conv_f32 (bitwise identical).
@@ -5799,6 +5992,9 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         if (!forward_ssm_conv_f32(ctx, ssm)) {
             GGML_ABORT("ssm persistent fallback: unsupported convolution");
         }
+        return;
+    }
+    if (ssm->ne[1] >= 128 && nr >= 8192 && ssm_conv_concat_f32(ctx, ssm, (float *) copy->data)) {
         return;
     }
     if (ssm->ne[1] > 1) {
@@ -5832,7 +6028,7 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
     }
 }
 
-bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
+static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
     const ggml_tensor * cat = dst->src[0];  // concat {d_conv - 1 + n_t, d_inner, n_s}
     const ggml_tensor * st  = cat->src[0];  // conv states {d_conv - 1, d_inner, n_s}
     const ggml_tensor * qk  = cat->src[1];  // transposed qkv view {n_t, d_inner, n_s}, channels contiguous
@@ -5913,10 +6109,20 @@ bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * ds
                 x1 = x2;
                 x2 = x3;
             }
+            if (state_output) {
+                float * save = state_output + 3 * c;
+                __riscv_vsse32_v_f32m4(save + 0, ss, x0, vl);
+                __riscv_vsse32_v_f32m4(save + 1, ss, x1, vl);
+                __riscv_vsse32_v_f32m4(save + 2, ss, x2, vl);
+            }
             c += vl;
         }
     }
     return true;
+}
+
+bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
+    return ssm_conv_concat_f32(ctx, dst, nullptr);
 }
 
 // f32 concat along dim 0 where src1 is a transposed view (nb10 != 4, nb11 == 4), e.g. the delta-net

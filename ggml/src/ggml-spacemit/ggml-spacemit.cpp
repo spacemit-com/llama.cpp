@@ -531,9 +531,9 @@ static ggml_tensor * gdn_cache_store_match(const ggml_cgraph * graph, int gi, in
     if (heads != 32) {
         return nullptr;
     }
-    const size_t attention_bytes = 128 * (size_t) heads * sizeof(float);
+    const size_t attention_bytes = 128 * (size_t) heads * v->ne[2] * sizeof(float);
     const size_t state_bytes = 128 * 128 * (size_t) heads * sizeof(float);
-    if (v->ne[0] != 128 || v->ne[2] != 1 || v->ne[3] != 1 ||
+    if (v->ne[0] != 128 || v->ne[2] < 1 || v->ne[3] != 1 ||
         gdn->src[3]->ne[0] != 1 || !ggml_is_contiguous(gdn) || !ggml_is_contiguous(st) ||
         st->ne[0] != 128 || st->ne[1] != 128 || st->ne[2] != heads || st->ne[3] != 1 ||
         ggml_nbytes(gdn) != attention_bytes + state_bytes) {
