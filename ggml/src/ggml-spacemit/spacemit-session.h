@@ -32,7 +32,7 @@ struct spacemit_session {
         uint64_t uid = 0;
         std::vector<spacemit_opnode> nodes;
     } uncached_graph;
-    std::array<graph_cache_entry, 4> cached_graphs;
+    std::array<graph_cache_entry, 16> cached_graphs;
     size_t next_graph_cache = 0;
 
     spacemit_session() = default;
