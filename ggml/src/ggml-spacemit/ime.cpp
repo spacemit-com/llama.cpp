@@ -1494,6 +1494,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 }
                 return false;
             case GGML_OP_UNARY:
+                if (!ggml_is_contiguous(op->src[0])) {
+                    spacemit_kernels::rvv::forward_unary_strided_f32(ctx, op);
+                    return true;
+                }
                 switch (ggml_get_unary_op(op)) {
                     case GGML_UNARY_OP_TANH:
                         spacemit_kernels::rvv::forward_unary_tanh_f32(ctx, op);
@@ -1744,6 +1748,9 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
         switch (node.opcode) {
+            case SPACEMIT_OP_GATED_RMS:
+                spacemit_kernels::rvv::forward_gated_rms_f32(ctx, node.node, node.fused[0], node.fused[1], node.fused[2]);
+                return true;
             case SPACEMIT_OP_RMS_NORM_MUL:
                 // out = rms_norm(x) * w in one pass; node.node = RMS_NORM, node.fused[0] = MUL
                 spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, node.node, node.fused[0]);
@@ -3378,6 +3385,9 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // They run at their original graph positions (see try_fuse_node); the allocator plans buffer
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
+        case SPACEMIT_OP_ADD_STREAMS:
+            spacemit_kernels::rvv::forward_add_streams_f32(ctx, node.node, node.fused[0]);
+            return true;
         case SPACEMIT_OP_SSM_CONV_PERSISTENT:
             spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
             return true;
@@ -3608,6 +3618,12 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             }
             break;
         case GGML_OP_UNARY:
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op) &&
+                ggml_are_same_shape(op, op->src[0]) &&
+                (ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(op) == GGML_UNARY_OP_SILU)) {
+                return common;
+            }
             if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
                 (ggml_get_unary_op(op) == GGML_UNARY_OP_TANH    ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_GELU    ||

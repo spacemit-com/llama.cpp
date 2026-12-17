@@ -638,6 +638,73 @@ static bool ffn_projections_fusable(const ggml_cgraph * graph, int i0, int i1, i
     return true;
 }
 
+// The weighted RMS and sigmoid branches meet at the final MUL.
+static int gated_rms_end(const ggml_cgraph * graph, int scale_idx, int & gate_idx) {
+    const ggml_tensor * scale = graph->nodes[scale_idx];
+    if (scale->ne[0] != 128 || !ggml_node_has_n_uses(graph, scale_idx, 1)) {
+        return -1;
+    }
+    gate_idx = next_compute_index(graph, scale_idx);
+    if (gate_idx < 0) {
+        return -1;
+    }
+    const ggml_tensor * gate = graph->nodes[gate_idx];
+    if (gate->op != GGML_OP_UNARY || ggml_get_unary_op(gate) != GGML_UNARY_OP_SIGMOID ||
+        !ggml_node_has_n_uses(graph, gate_idx, 1)) {
+        return -1;
+    }
+    const int end = next_compute_index(graph, gate_idx);
+    if (end < 0) {
+        return -1;
+    }
+    const ggml_tensor * dst = graph->nodes[end];
+    const ggml_tensor * z   = gate->src[0];
+    if (dst->op != GGML_OP_MUL || dst->src[0] != scale || dst->src[1] != gate ||
+        !z || z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float) ||
+        gate->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        !ggml_are_same_shape(scale, dst) || !ggml_are_same_shape(z, dst) || !ggml_are_same_shape(gate, dst)) {
+        return -1;
+    }
+    return end;
+}
+
+// Eight adjacent stream views, folded in the original left-to-right order.
+static int add_streams_end(const ggml_cgraph * graph, int start) {
+    const auto * first = graph->nodes[start];
+    const auto * x = first->src[0];
+    if (!x || x->type != GGML_TYPE_F32 || x->ne[0] != 2048 || !ggml_is_matrix(x) || !x->view_src ||
+        x->nb[0] != sizeof(float) || x->nb[1] != 8 * x->nb[0] * x->ne[0] ||
+        x->view_offs != 0 || !x->data || x->data != x->view_src->data ||
+        (size_t) x->ne[1] > ggml_nbytes(x->view_src) / x->nb[1]) {
+        return -1;
+    }
+    const ggml_tensor * prev = x;
+    int i = start;
+    for (int j = 1; j < 8; ++j) {
+        if (i < 0) {
+            return -1;
+        }
+        const auto * add = graph->nodes[i];
+        const auto * v = add->src[1];
+        if (add->op != GGML_OP_ADD || add->type != x->type || add->src[0] != prev ||
+            !ggml_are_same_shape(x, add) || !ggml_is_contiguous(add) ||
+            !v || v->view_src != x->view_src || v->type != x->type || !ggml_are_same_shape(x, v) ||
+            v->nb[0] != x->nb[0] || v->nb[1] != x->nb[1] ||
+            v->view_offs != x->view_offs + j * x->ne[0] * sizeof(float) ||
+            v->data != (const char *) x->data + v->view_offs || tensor_data_overlaps(add, x->view_src)) {
+            return -1;
+        }
+        if (j < 7) {
+            if (!ggml_node_has_n_uses(graph, i, 1)) {
+                return -1;
+            }
+            prev = add;
+            i = next_compute_index(graph, i);
+        }
+    }
+    return i;
+}
+
 static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * n = graph->nodes[i];
 
@@ -664,6 +731,15 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
         }
     }
 
+    if (n->op == GGML_OP_ADD) {
+        const int end = add_streams_end(graph, i);
+        if (end >= 0) {
+            nodes.emplace_back(n, std::vector<ggml_tensor *>{graph->nodes[end]}, SPACEMIT_OP_ADD_STREAMS);
+            i = end;
+            return true;
+        }
+    }
+
     // Pattern 1: RMS_NORM + MUL
     if (n->op == GGML_OP_RMS_NORM && next_node && next_node->op == GGML_OP_MUL) {
         const int          idxs[2] = { i, next_idx };
@@ -671,8 +747,24 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
         if (ggml_can_fuse_ext(graph, idxs, ops, 2) && rms_norm_mul_fusable(n, next_node)) {
             spacemit_opnode node(n, {}, SPACEMIT_OP_RMS_NORM_MUL);
             node.add_fused(next_node);
+            int gate_idx;
+            const int end = gated_rms_end(graph, next_idx, gate_idx);
+            if (end >= 0) {
+                const ggml_tensor * x = n->src[0];
+                const ggml_tensor * w = next_node->src[0] == n ? next_node->src[1] : next_node->src[0];
+                ggml_tensor * gate = graph->nodes[gate_idx];
+                ggml_tensor * dst  = graph->nodes[end];
+                if (ggml_is_vector(w) && ggml_is_contiguous(x) &&
+                    !tensor_data_overlaps(dst, w) && !tensor_data_overlaps(dst, gate->src[0]) &&
+                    (x->data == dst->data || !tensor_data_overlaps(dst, x))) {
+                    node.opcode = SPACEMIT_OP_GATED_RMS;
+                    node.add_fused(gate);
+                    node.add_fused(dst);
+                    next_idx = end;
+                }
+            }
             nodes.push_back(std::move(node));
-            i = next_idx;  // skip past the fused MUL node
+            i = next_idx;
             return true;
         }
     }
