@@ -6061,7 +6061,7 @@ static bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst) {
     // Workspace sizing runs on the X100 host thread; VLEN is checked by
     // the A100 worker dispatcher before this path executes.
     return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-           q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 &&
+           q->ne[0] > 0 && q->ne[0] <= 256 && k->ne[0] == q->ne[0] && v->ne[0] == q->ne[0] &&
            q->ne[1] >= ggml_fa_tile_config::Q && k->ne[1] > 0 && k->ne[1] == v->ne[1] &&
            k->ne[2] > 0 && k->ne[2] == v->ne[2] && q->ne[2] % k->ne[2] == 0 &&
            q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
