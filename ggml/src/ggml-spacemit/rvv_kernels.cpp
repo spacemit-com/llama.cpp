@@ -6130,20 +6130,41 @@ namespace spacemit_kernels::rvv {
 void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     constexpr size_t vl = 32;
     const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+    auto scale = [&](vfloat32m1_t x) {
+        const auto peak = __riscv_vfredmax_vs_f32m1_f32m1(__riscv_vfabs_v_f32m1(x, vl), zero, vl);
+        return __riscv_vfmv_f_s_f32m1_f32(peak) / 127.0f;
+    };
+    auto pack = [&](int8_t * dst, vfloat32m1_t x, float inv) {
+        const auto scaled = __riscv_vfmul_vf_f32m1(x, inv, vl);
+        const auto quant  = __riscv_vfncvt_x_f_w_i16mf2(scaled, vl);
+        __riscv_vse8_v_i8mf4(dst, __riscv_vncvt_x_x_w_i8mf4(quant, vl), vl);
+    };
+
+    // Keep independent row reductions in flight. Each row still has its own
+    // scale per K32 and uses the same two FP32 divisions, including zero handling.
     for (size_t k = 0; k < count_k; k += vl, quant_a_ptr += q8_m4al_blk_size) {
         auto * scales = reinterpret_cast<float *>(quant_a_ptr);
         auto * values = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
-
-#pragma GCC unroll 4
-        for (size_t row = 0; row < 4; ++row) {
-            const auto x = __riscv_vle32_v_f32m1(a_ptr + row * count_k + k, vl);
-            const auto peak = __riscv_vfredmax_vs_f32m1_f32m1(__riscv_vfabs_v_f32m1(x, vl), zero, vl);
-            const float scale = __riscv_vfmv_f_s_f32m1_f32(peak) / 127.0f;
-            scales[row] = scale;
-            const auto scaled = __riscv_vfmul_vf_f32m1(x, scale ? 1.0f / scale : 0.0f, vl);
-            const auto quant = __riscv_vfncvt_x_f_w_i16mf2(scaled, vl);
-            __riscv_vse8_v_i8mf4(values + row * vl, __riscv_vncvt_x_x_w_i8mf4(quant, vl), vl);
-        }
+        const auto x0 = __riscv_vle32_v_f32m1(a_ptr + k, vl);
+        const auto x1 = __riscv_vle32_v_f32m1(a_ptr + k + count_k, vl);
+        const auto x2 = __riscv_vle32_v_f32m1(a_ptr + k + 2 * count_k, vl);
+        const auto x3 = __riscv_vle32_v_f32m1(a_ptr + k + 3 * count_k, vl);
+        const float d0 = scale(x0);
+        const float d1 = scale(x1);
+        const float d2 = scale(x2);
+        const float d3 = scale(x3);
+        scales[0] = d0;
+        scales[1] = d1;
+        scales[2] = d2;
+        scales[3] = d3;
+        const float i0 = d0 ? 1.0f / d0 : 0.0f;
+        const float i1 = d1 ? 1.0f / d1 : 0.0f;
+        const float i2 = d2 ? 1.0f / d2 : 0.0f;
+        const float i3 = d3 ? 1.0f / d3 : 0.0f;
+        pack(values, x0, i0);
+        pack(values + vl, x1, i1);
+        pack(values + 2 * vl, x2, i2);
+        pack(values + 3 * vl, x3, i3);
     }
 }
 
