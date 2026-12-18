@@ -3839,9 +3839,44 @@ bool ggml_spacemit_get_work_size(int n_threads, const ggml_tensor * op, size_t *
     return traits != nullptr && traits->work_size(n_threads, op, *size);
 }
 
+static void mul_mat_apply_scale(ggml::spacemit::context & ctx, ggml_tensor * op, const ggml_tensor * scale) {
+    const ggml_tensor * ids = op->op == GGML_OP_MUL_MAT_ID ? op->src[2] : nullptr;
+    const bool per_channel = scale->ne[0] == op->ne[0] && (!ids || scale->ne[1] == op->src[0]->ne[2]);
+    const int64_t nr = ggml_nrows(op);
+    ctx.sync();
+    for (int64_t r = ctx.ith; r < nr; r += ctx.nth) {
+        const int64_t i1 = r % op->ne[1];
+        const int64_t i2 = r / op->ne[1] % op->ne[2];
+        const int64_t i3 = r / (op->ne[1] * op->ne[2]);
+        const char * s = (const char *) scale->data;
+        if (ids) {
+            const int32_t id = *(const int32_t *) ((const char *) ids->data + i1 * ids->nb[0] + i2 * ids->nb[1]);
+            if (id < 0) {
+                continue;
+            }
+            if (!ggml_is_scalar(scale)) {
+                s += id * (per_channel ? scale->nb[1] : scale->nb[0]);
+            }
+        }
+        float * dst = (float *) ((char *) op->data + i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
+        const size_t step = per_channel ? scale->nb[0] : 0;
+        for (int64_t i = 0; i < op->ne[0]; ++i) {
+            dst[i] *= *(const float *) (s + i * step);
+        }
+    }
+}
+
 bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const auto * traits = ggml_spacemit_get_tensor_traits(op);
-    return traits != nullptr && traits->compute_forward(ctx, op);
+    if (!traits || !traits->compute_forward(ctx, op)) {
+        return false;
+    }
+    if (op->op == GGML_OP_MUL_MAT && op->src[2]) {
+        mul_mat_apply_scale(ctx, op, op->src[2]);
+    } else if (op->op == GGML_OP_MUL_MAT_ID && op->src[3]) {
+        mul_mat_apply_scale(ctx, op, op->src[3]);
+    }
+    return true;
 }
 
 // Validate exact Q41/FP16 format identity, 2D layouts, bounded shapes and allocated byte ranges.
@@ -3861,6 +3896,9 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     }
     if (first->op != GGML_OP_MUL_MAT || second->op != GGML_OP_MUL_MAT) {
         FFN_REJECT("op not mul_mat");
+    }
+    if (first->src[2] || second->src[2]) {
+        FFN_REJECT("scaled projection");
     }
     if (!first->src[0] || !second->src[0] || !first->src[1]) {
         FFN_REJECT("null src");
