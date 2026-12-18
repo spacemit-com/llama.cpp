@@ -422,6 +422,8 @@ bool forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 // ssm_conv reading its concat(conv_states, transpose(qkv)) inputs directly (fused conv)
 bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy);
+void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, const ggml_tensor * rms, ggml_tensor * mul);
+void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 
@@ -435,6 +437,7 @@ void forward_cpy_strided_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_cpy_f32_row_strided(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_cpy_f32_to_f16(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_cpy_f32_to_i32(ggml::spacemit::context & ctx, ggml_tensor * op);
+void forward_cpy_i32_to_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_cpy_f16_to_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_tanh_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_gelu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);

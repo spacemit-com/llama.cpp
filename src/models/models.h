@@ -3137,6 +3137,10 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
 };
 
 struct llama_model_qwen4exp : public llama_model_base {
+#if defined(GGML_USE_SPACEMIT)
+    bool ple_local = false;
+#endif
+
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
