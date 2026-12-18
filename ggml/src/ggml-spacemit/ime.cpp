@@ -1705,7 +1705,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 spacemit_kernels::scalar::forward_l2_norm_f32(ctx, op);
                 return true;
             case GGML_OP_FILL:
-                spacemit_kernels::scalar::forward_fill_f32(ctx, op);
+                spacemit_kernels::scalar::forward_fill(ctx, op);
                 return true;
             case GGML_OP_CUMSUM:
                 spacemit_kernels::scalar::forward_cumsum_f32(ctx, op);
@@ -3660,8 +3660,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             break;
         case GGML_OP_FILL:
-            if (op->src[0] && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16))
+            if (op->src[0] && op->type == op->src[0]->type &&
+                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                op->nb[0] == ggml_type_size(op->type)) {
                 return common;
+            }
             break;
         case GGML_OP_CUMSUM:
             if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32)
