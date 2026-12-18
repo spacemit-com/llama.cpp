@@ -15,3 +15,6 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
 // Up-gate (FFN) fusion: eligibility and workspace sizing.
 bool   ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second);
 size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second);
+
+// conv2d fusion: mul_mat(reshape(im2col(x)), kernel) that can pack its panels from x.
+bool ggml_spacemit_conv2d_im2col_fusable(const ggml_tensor * mm);

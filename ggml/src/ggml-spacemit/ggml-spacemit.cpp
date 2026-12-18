@@ -238,6 +238,121 @@ static const ggml_tensor * tensor_storage_root(const ggml_tensor * t);
 static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int ci, int si,
                                                 ggml_tensor * ssm, int * copy_index);
 
+// MUL_MAT op param set by graph_optimize when the im2col input is kept allocated until the product runs:
+// 1 + the number of conv block nodes after the product that it covers
+static constexpr int MUL_MAT_PARAM_IM2COL_INPUT_KEPT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
+
+// The only node that reads the storage of t, directly or through views. Null if there is none or
+// more than one, if t is a view, or if t or one of its views is a graph output or written in place.
+static ggml_tensor * sole_reader(const ggml_cgraph * graph, const ggml_tensor * t, int * idx) {
+    if (t->view_src || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return nullptr;
+    }
+    ggml_tensor * reader = nullptr;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * n = graph->nodes[i];
+        if (n->view_src == t) {
+            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_op_is_empty(n->op)) {
+                return nullptr;
+            }
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = n->src[j];
+            if (s && (s == t || s->view_src == t)) {
+                if (reader && reader != n) {
+                    return nullptr;
+                }
+                reader = n;
+                *idx   = i;
+            }
+        }
+    }
+    return reader;
+}
+
+// im2col -> reshape -> mul_mat as built by ggml_conv_2d: the product, when it is the only reader of
+// the im2col matrix and can pack its panels from the im2col input.
+static ggml_tensor * conv2d_im2col_product(const ggml_cgraph * graph, int ci, int * mm_idx) {
+    const ggml_tensor * col = graph->nodes[ci];
+    if (col->op != GGML_OP_IM2COL) {
+        return nullptr;
+    }
+    ggml_tensor * mm = sole_reader(graph, col, mm_idx);
+    return mm && *mm_idx > ci && mm->src[0] && mm->src[0]->view_src == col &&
+           !(mm->src[1] == col || (mm->src[1] && mm->src[1]->view_src == col)) &&
+           ggml_spacemit_conv2d_im2col_fusable(mm) ? mm : nullptr;
+}
+
+// The conv block after the product: the cont(permute(reshape)) of ggml_conv_2d, then an optional
+// per-channel bias add and an optional GELU_ERF, each the only reader of the previous node.
+// Fills tail and tail_idx in graph order and returns the number of nodes the product can cover.
+static int conv2d_block_tail(const ggml_cgraph * graph, const ggml_tensor * mm, ggml_tensor * tail[3], int tail_idx[3]) {
+    const ggml_tensor * col = mm->src[0]->view_src;
+    const int64_t ow = col->ne[1], oh = col->ne[2], batch = col->ne[3], oc = mm->ne[1];
+    int           n    = 0;
+    ggml_tensor * cont = sole_reader(graph, mm, &tail_idx[0]);
+    const ggml_tensor * perm = cont ? cont->src[0] : nullptr;
+    if (!cont || cont->op != GGML_OP_CONT || !op_is_compute(cont) || cont->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(cont) || !perm || perm->op != GGML_OP_PERMUTE || perm->view_src != mm ||
+        perm->view_offs != 0 || !ggml_are_same_shape(cont, perm) ||
+        perm->ne[0] != ow || perm->ne[1] != oh || perm->ne[2] != oc || perm->ne[3] != batch ||
+        perm->nb[0] != sizeof(float) || perm->nb[1] != ow * sizeof(float) ||
+        perm->nb[2] != (size_t) (ow * oh * batch) * sizeof(float) || perm->nb[3] != (size_t) (ow * oh) * sizeof(float)) {
+        return 0;
+    }
+    tail[n++] = cont;
+    ggml_tensor * next = sole_reader(graph, cont, &tail_idx[n]);
+    if (next && next->op == GGML_OP_ADD && op_is_compute(next) && next->type == GGML_TYPE_F32 && !next->view_src &&
+        ggml_are_same_shape(next, cont) && (next->src[0] == cont) != (next->src[1] == cont)) {
+        const ggml_tensor * bias = next->src[0] == cont ? next->src[1] : next->src[0];
+        if (bias->type == GGML_TYPE_F32 && bias->ne[0] == 1 && bias->ne[1] == 1 && bias->ne[2] == oc && bias->ne[3] == 1 &&
+            ggml_is_contiguous(bias) && tensor_storage_root(bias)->op == GGML_OP_NONE) {
+            tail[n++] = next;
+            next      = sole_reader(graph, next, &tail_idx[n]);
+        }
+    }
+    if (next && next != tail[n - 1] && next->op == GGML_OP_UNARY && ggml_get_unary_op(next) == GGML_UNARY_OP_GELU_ERF &&
+        op_is_compute(next) && next->type == GGML_TYPE_F32 && !next->view_src && next->src[0] == tail[n - 1] &&
+        ggml_is_contiguous(next) && ggml_are_same_shape(next, cont)) {
+        tail[n++] = next;
+    }
+    return n;
+}
+
+// The bias of a tail whose second node is the add.
+static ggml_tensor * conv2d_tail_bias(ggml_tensor * const tail[3]) {
+    return tail[1]->src[0] == tail[0] ? tail[1]->src[1] : tail[1]->src[0];
+}
+
+// conv2d fusion of the im2col at graph->nodes[ci]: the product, its index and the conv block nodes
+// it covers. The product reads the im2col input, so nothing else may be computed between the
+// im2col and the node the product runs at; otherwise it covers fewer nodes or none.
+static ggml_tensor * conv2d_fusion_match(const ggml_cgraph * graph, int ci, int * mm_idx,
+                                         ggml_tensor * tail[3], int tail_idx[3], int * n_tail) {
+    ggml_tensor * mm = conv2d_im2col_product(graph, ci, mm_idx);
+    if (!mm) {
+        return nullptr;
+    }
+    *n_tail = conv2d_block_tail(graph, mm, tail, tail_idx);
+    for (;;) {
+        const int last  = *n_tail > 0 ? tail_idx[*n_tail - 1] : *mm_idx;
+        bool      clean = true;
+        for (int i = ci + 1; i < last && clean; ++i) {
+            const ggml_tensor * t = graph->nodes[i];
+            clean = !op_is_compute(const_cast<ggml_tensor *>(t)) || t == mm ||
+                    std::find(tail, tail + *n_tail, t) != tail + *n_tail;
+        }
+        if (clean) {
+            return mm;
+        }
+        if (*n_tail == 0) {
+            return nullptr;
+        }
+        *n_tail = 0;
+    }
+}
+
 static bool tensor_data_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a->data || !b->data || ggml_is_empty(a) || ggml_is_empty(b)) {
         return false;
@@ -606,6 +721,42 @@ static std::unordered_map<int, spacemit_opnode> build_ssm_fusion_plan(const ggml
     return plan;
 }
 
+// Null nodes mark the skipped im2col and the covered conv block nodes. The product runs at the
+// position of the last node it covers, where its output is allocated.
+static void add_conv2d_fusion_plan(const ggml_cgraph * graph, std::unordered_map<int, spacemit_opnode> & plan) {
+    // Eval callbacks use uid-zero graph slices and may inspect a covered node through a view.
+    if (graph->uid == 0) {
+        return;
+    }
+    for (int ci = 0; ci < graph->n_nodes; ++ci) {
+        if (graph->nodes[ci]->op != GGML_OP_IM2COL || !op_is_compute(graph->nodes[ci])) {
+            continue;
+        }
+        int           mi = -1, n_tail = 0, tail_idx[3];
+        ggml_tensor * tail[3];
+        ggml_tensor * mm = conv2d_fusion_match(graph, ci, &mi, tail, tail_idx, &n_tail);
+        // graph_optimize may have ended the tail earlier, at a node that has to be materialized
+        const int kept = mm ? ggml_get_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT) - 1 : -1;
+        if (!mm || !op_is_compute(mm) || kept < 0 || kept > n_tail) {
+            continue;
+        }
+        n_tail = kept;
+        // The output is written while the im2col input and the bias are still read. The mark may be
+        // left over from another allocation of this graph that did not keep them.
+        const ggml_tensor * out = n_tail > 0 ? tail[n_tail - 1] : mm;
+        if (tensor_data_overlaps(graph->nodes[ci]->src[1], out) ||
+            (n_tail > 1 && tail[1]->op == GGML_OP_ADD && tensor_data_overlaps(conv2d_tail_bias(tail), out))) {
+            continue;
+        }
+        plan.try_emplace(ci);
+        for (int i = 0; i < n_tail; ++i) {
+            plan.try_emplace(i + 1 < n_tail ? tail_idx[i] : mi);
+        }
+        plan.insert_or_assign(n_tail > 0 ? tail_idx[n_tail - 1] : mi,
+                              spacemit_opnode(mm, std::vector<ggml_tensor *>(tail, tail + n_tail), SPACEMIT_OP_MUL_MAT_IM2COL));
+    }
+}
+
 // Opt-in experiment: the sibling FFN projections (gate/up) of a split SwiGLU share one activation,
 // so cast it once and drive both GEMMs from that pack. Delay the first projection until the second
 // one's position: both outputs are live there, and a future output write is never pulled earlier
@@ -953,6 +1104,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         cached->nodes.clear();
         cached->nodes.reserve(graph->n_nodes);
         auto ssm_plan = build_ssm_fusion_plan(graph);
+        add_conv2d_fusion_plan(graph, ssm_plan);
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!op_is_compute(n)) {
@@ -1088,6 +1240,9 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
         if (graph->nodes[i]->op == GGML_OP_SSM_CONV) {
             ggml_set_op_params_i32(graph->nodes[i], SSM_CONV_PARAM_INPUTS_KEPT, 0);
         }
+        if (graph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            ggml_set_op_params_i32(graph->nodes[i], MUL_MAT_PARAM_IM2COL_INPUT_KEPT, 0);
+        }
     }
     if (params == nullptr || params->add_alloc_dep == nullptr || params->is_split_export == nullptr) {
         return;
@@ -1106,6 +1261,27 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
         if (c->op == GGML_OP_GATED_DELTA_NET && tensors.size && output_roots.count(c) == 0 &&
             !params->is_split_export(params->exports, c) && gdn_cache_store_match(graph, i)) {
             ggml_set_op_params_i32(c, GDN_PARAM_CACHE_ONLY, 1);
+        }
+        if (c->op == GGML_OP_IM2COL && !params->is_split_export(params->exports, c)) {
+            int           mm_idx = -1, n_tail = 0, tail_idx[3];
+            ggml_tensor * tail[3];
+            if (ggml_tensor * mm = conv2d_fusion_match(graph, i, &mm_idx, tail, tail_idx, &n_tail)) {
+                // a covered node read by another split must be materialized
+                if (n_tail > 0 && params->is_split_export(params->exports, mm)) {
+                    n_tail = 0;
+                }
+                for (int j = 0; j + 1 < n_tail; ++j) {
+                    if (params->is_split_export(params->exports, tail[j])) {
+                        n_tail = j + 1;
+                    }
+                }
+                params->add_alloc_dep(params->user_data, c->src[1], n_tail > 0 ? tail[n_tail - 1] : mm);
+                if (n_tail > 2) {
+                    // the bias is read at the last covered node, not at the add
+                    params->add_alloc_dep(params->user_data, conv2d_tail_bias(tail), tail[n_tail - 1]);
+                }
+                ggml_set_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT, 1 + n_tail);
+            }
         }
         ggml_tensor * ssm     = nullptr;
         int           ssm_idx = -1;
@@ -1241,6 +1417,7 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ARANGE:
         case GGML_OP_SCALE:
+        case GGML_OP_IM2COL:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_RMS_NORM:

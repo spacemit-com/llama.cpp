@@ -442,6 +442,7 @@ void forward_cpy_f16_to_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_tanh_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_gelu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_gelu_erf_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
+void gelu_erf_f32(float * dst, const float * src, size_t n);
 void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_exp_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_sigmoid_f32(ggml::spacemit::context & ctx, ggml_tensor * op);

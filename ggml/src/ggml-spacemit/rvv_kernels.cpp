@@ -4947,6 +4947,14 @@ static inline vfloat32m2_t rvv_gelu_erf_f32m2(vfloat32m2_t x, size_t vl) {
 
 DEFINE_UNARY_F32_RVV(forward_unary_gelu_erf_f32,
     rvv_gelu_erf_f32m2(v, vl))
+
+void gelu_erf_f32(float * dst, const float * src, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        __riscv_vse32_v_f32m2(dst + i, rvv_gelu_erf_f32m2(__riscv_vle32_v_f32m2(src + i, vl), vl), vl);
+        i += vl;
+    }
+}
 DEFINE_UNARY_F32_RVV(forward_unary_exp_f32,
     rvv_expf_approx_f32m2(v, vl))
 DEFINE_UNARY_F32_RVV(forward_unary_sigmoid_f32,
