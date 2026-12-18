@@ -598,7 +598,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
-// the log-mel graph always has this many frames, so its compute buffer does not depend on the audio length
+// The initial reservation covers the largest log-mel block.
 static const int64_t MTMD_LOG_MEL_N_FRAMES = 2048;
 
 struct mtmd_log_mel_graph {
@@ -607,11 +607,11 @@ struct mtmd_log_mel_graph {
     ggml_tensor * inp_samples = nullptr;
     ggml_tensor * inp_dft     = nullptr;
     ggml_tensor * inp_filters = nullptr;
-    ggml_tensor * out         = nullptr; // [MTMD_LOG_MEL_N_FRAMES, n_mel]
+    ggml_tensor * out         = nullptr; // [n_frames, n_mel]
 };
 
-// frames per block for a clip of n_frames: a short clip uses a smaller power-of-two block, so the DFT
-// product does not run over the zero padding. The compute buffer reserved for MTMD_LOG_MEL_N_FRAMES holds it.
+// Short clips use a power-of-two block to limit DFT padding.
+// The block size never exceeds the initial reservation.
 static int64_t mtmd_log_mel_block_frames(int64_t n_frames) {
     int64_t n = 128;
     while (n < n_frames && n < MTMD_LOG_MEL_N_FRAMES) {
