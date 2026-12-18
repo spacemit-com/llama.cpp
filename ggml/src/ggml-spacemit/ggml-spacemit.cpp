@@ -1241,6 +1241,7 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ARANGE:
         case GGML_OP_SCALE:
+        case GGML_OP_IM2COL:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_RMS_NORM:
