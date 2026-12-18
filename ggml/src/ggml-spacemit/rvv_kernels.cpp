@@ -4715,6 +4715,21 @@ void forward_cpy_f32_row_strided(ggml::spacemit::context & ctx, ggml_tensor * op
     }
 }
 
+void forward_cpy_i32_to_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(op) && ggml_nelements(src) == ggml_nelements(op));
+    const int64_t ne = ggml_nelements(op);
+    const int64_t dr = (ne + ctx.nth - 1) / ctx.nth;
+    const int64_t end = std::min(ne, dr * (ctx.ith + 1));
+    for (int64_t i = dr * ctx.ith; i < end;) {
+        const size_t vl = __riscv_vsetvl_e32m4(end - i);
+        const vint32m4_t v = __riscv_vle32_v_i32m4((const int32_t *) src->data + i, vl);
+        __riscv_vse32_v_f32m4((float *) op->data + i, __riscv_vfcvt_f_x_v_f32m4(v, vl), vl);
+        i += vl;
+    }
+}
+
 void forward_cpy_f32_to_i32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const float * src = static_cast<const float *>(op->src[0]->data);
     int32_t * dst = static_cast<int32_t *>(op->data);

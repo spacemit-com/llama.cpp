@@ -907,4 +907,62 @@ void forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
+void forward_top_k_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const int64_t n = src->ne[0];
+    const int64_t top_k = op->ne[0];
+    const size_t stride = GGML_PAD(n * sizeof(int32_t), 64);
+    GGML_ASSERT(ctx.workspace_size >= stride * ctx.nth);
+    int32_t * indices = (int32_t *) ((char *) ctx.workspace + stride * ctx.ith);
+    for (int64_t row = ctx.ith; row < ggml_nrows(src); row += ctx.nth) {
+        const int64_t i1 = row % src->ne[1];
+        const int64_t i2 = row / src->ne[1] % src->ne[2];
+        const int64_t i3 = row / (src->ne[1] * src->ne[2]);
+        const float * values = (const float *) ((const char *) src->data +
+                i1 * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3]);
+        int32_t * out = (int32_t *) ((char *) op->data +
+                i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
+        for (int64_t j = 0; j < n; ++j) {
+            indices[j] = j;
+        }
+        std::partial_sort(indices, indices + top_k, indices + n,
+                [values](int32_t a, int32_t b) { return values[a] > values[b]; });
+        std::copy(indices, indices + top_k, out);
+        if (top_k > 1) {
+            std::swap(out[0], out[1]);
+        }
+    }
+}
+
+void forward_lightning_indexer_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * w = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const int64_t n_kv = k->ne[2];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t jobs = n_kv * n_tokens * q->ne[3];
+    const int64_t chunk = (jobs + ctx.nth - 1) / ctx.nth;
+    const int64_t end = std::min(jobs, chunk * (ctx.ith + 1));
+    for (int64_t job = chunk * ctx.ith; job < end; ++job) {
+        const int64_t ik = job % n_kv;
+        const int64_t t = job / n_kv % n_tokens;
+        const int64_t s = job / (n_kv * n_tokens);
+        const float * key = (const float *) ((const char *) k->data + ik * k->nb[2] + s * k->nb[3]);
+        const float * weights = (const float *) ((const char *) w->data + t * w->nb[1] + s * w->nb[3]);
+        const ggml_fp16_t * masks = (const ggml_fp16_t *) ((const char *) mask->data +
+                t * mask->nb[1] + (s % mask->ne[3]) * mask->nb[3]);
+        float score = 0.0f;
+        for (int64_t h = 0; h < q->ne[1]; ++h) {
+            const float * query = (const float *) ((const char *) q->data +
+                    h * q->nb[1] + t * q->nb[2] + s * q->nb[3]);
+            float qk;
+            ggml_vec_dot_f32(q->ne[0], &qk, 0, query, 0, key, 0, 1);
+            score += (qk > 0.0f ? qk : 0.0f) * weights[h];
+        }
+        float * out = (float *) ((char *) op->data + t * op->nb[1] + s * op->nb[3]);
+        out[ik] = score + GGML_CPU_FP16_TO_FP32(masks[ik]);
+    }
+}
+
 } // namespace spacemit_kernels::scalar
