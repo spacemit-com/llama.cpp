@@ -5597,6 +5597,122 @@ void forward_glu_geglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
+// Batched rotation for contiguous F32 rows with half-offset pairs (NEOX, MROPE, IMROPE). Every layer rotates Q and
+// K by the same positions, so each worker keeps the cos/sin rows it has computed instead of calling sinf/cosf
+// again in every rope op. The table is keyed by all parameters that enter the angles.
+namespace {
+struct rope_row_key {
+    float base, scale, mscale;
+    int   n_dims, mode, sections[4];
+};
+
+struct rope_row_cache {
+    static constexpr int SLOTS    = 64;
+    static constexpr int MAX_DIMS = 128;
+    rope_row_key         key;
+    bool                 used[SLOTS];
+    int32_t              pos[SLOTS][4];
+    float                cos_sin[SLOTS][MAX_DIMS];  // n_dims/2 cosines, then n_dims/2 sines
+
+    void bind(const rope_row_key & k) {
+        if (memcmp(&key, &k, sizeof(key)) != 0) {
+            key = k;
+            memset(used, 0, sizeof(used));
+        }
+    }
+
+    // p: one position, or the t/h/w/e positions of a multi-axis mode
+    const float * row(const int32_t (&p)[4], float theta_scale) {
+        const uint32_t slot = (uint32_t) p[0] % SLOTS;
+        float *        out  = cos_sin[slot];
+        if (used[slot] && memcmp(pos[slot], p, sizeof(p)) == 0) {
+            return out;
+        }
+        const bool  multi = (key.mode & GGML_ROPE_TYPE_MROPE) != 0;
+        const bool  inter = key.mode == GGML_ROPE_TYPE_IMROPE;
+        const int * sec   = key.sections;
+        const int   total = sec[0] + sec[1] + sec[2] + sec[3];
+        const int   half  = key.n_dims / 2;
+        float       theta[4] = { (float) p[0], (float) p[1], (float) p[2], (float) p[3] };
+        for (int i = 0; i < half; ++i) {
+            int axis = 0;
+            if (multi) {
+                const int s = total > 0 ? i % total : 0;
+                if (inter) {
+                    axis = s % 3 == 0 && s < 3 * sec[0] ? 0 : s % 3 == 1 && s < 3 * sec[1] ? 1 : s % 3 == 2 && s < 3 * sec[2] ? 2 : 3;
+                } else {
+                    axis = s < sec[0] ? 0 : s < sec[0] + sec[1] ? 1 : s < sec[0] + sec[1] + sec[2] ? 2 : 3;
+                }
+            }
+            const float t = key.scale * theta[axis];
+            out[i]        = cosf(t) * key.mscale;
+            out[half + i] = sinf(t) * key.mscale;
+            for (float & th : theta) {
+                th *= theta_scale;
+            }
+        }
+        used[slot] = true;
+        memcpy(pos[slot], p, sizeof(p));
+        return out;
+    }
+};
+}  // namespace
+
+static void forward_rope_f32_rows(ggml::spacemit::context & ctx, ggml_tensor * op, const rope_row_key & key) {
+    const ggml_tensor * src0  = op->src[0];
+    const int32_t *     pos   = (const int32_t *) op->src[1]->data;
+    const bool          multi = (key.mode & GGML_ROPE_TYPE_MROPE) != 0;
+
+    static thread_local rope_row_cache table;
+    table.bind(key);
+
+    const int64_t ne2         = op->ne[2];
+    const int64_t nr          = ggml_nrows(op);
+    const int64_t dr          = (nr + ctx.nth - 1) / ctx.nth;
+    const int64_t ir0         = dr * ctx.ith;
+    const int64_t ir1         = MIN(ir0 + dr, nr);
+    const float   theta_scale = powf(key.base, -2.0f / key.n_dims);
+    const size_t  half        = key.n_dims / 2;
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir / (ne2 * op->ne[1]);
+        const int64_t i2 = (ir / op->ne[1]) % ne2;
+        const int64_t i1 = ir % op->ne[1];
+
+        int32_t p[4] = { pos[i2], 0, 0, 0 };
+        if (multi) {
+            p[1] = pos[i2 + ne2];
+            p[2] = pos[i2 + ne2 * 2];
+            p[3] = pos[i2 + ne2 * 3];
+        }
+        const float * cs  = table.row(p, theta_scale);
+        const float * src = (const float *) ((const char *) src0->data + i3 * src0->nb[3] + i2 * src0->nb[2] + i1 * src0->nb[1]);
+        float *       dst = (float *) ((char *) op->data + i3 * op->nb[3] + i2 * op->nb[2] + i1 * op->nb[1]);
+
+        for (size_t j = 0; j < half;) {
+            const size_t       vl  = __riscv_vsetvl_e32m2(half - j);
+            const vfloat32m2_t x0  = __riscv_vle32_v_f32m2(src + j, vl);
+            const vfloat32m2_t x1  = __riscv_vle32_v_f32m2(src + half + j, vl);
+            const vfloat32m2_t c   = __riscv_vle32_v_f32m2(cs + j, vl);
+            const vfloat32m2_t s   = __riscv_vle32_v_f32m2(cs + half + j, vl);
+            const vfloat32m2_t x1s = __riscv_vfmul_vv_f32m2(x1, s, vl);
+            const vfloat32m2_t x1c = __riscv_vfmul_vv_f32m2(x1, c, vl);
+            // Keep the rounding of the path each mode used before: the multi-axis loop rounds both products, the
+            // scalar NEOX loop is contracted to one rounded product and one fused one.
+            const vfloat32m2_t y0 = multi ? __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(x0, c, vl), x1s, vl) :
+                                            __riscv_vfmsac_vv_f32m2(x1s, x0, c, vl);
+            const vfloat32m2_t y1 = multi ? __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(x0, s, vl), x1c, vl) :
+                                            __riscv_vfmacc_vv_f32m2(x1c, x0, s, vl);
+            __riscv_vse32_v_f32m2(dst + j, y0, vl);
+            __riscv_vse32_v_f32m2(dst + half + j, y1, vl);
+            j += vl;
+        }
+        for (int64_t i0 = key.n_dims; i0 < op->ne[0]; ++i0) {
+            dst[i0] = src[i0];
+        }
+    }
+}
+
 template <typename T>
 static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0         = op->src[0];
@@ -5650,6 +5766,17 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const bool legacy_small_f32 = std::is_same_v<T, float> &&
         mode == GGML_ROPE_TYPE_NEOX && op->ne[0] <= 128 &&
         src0->nb[0] == sizeof(float);
+    // Several positions at once (prefill): vector rotation with a cos/sin table shared by all layers.
+    const bool half_offset = mode == GGML_ROPE_TYPE_NEOX || mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    if (std::is_same_v<T, float> && half_offset && ne2 > 1 && op->ne[0] <= rope_row_cache::MAX_DIMS &&
+        src0->nb[0] == sizeof(float) && freq_factors == nullptr && ext_factor == 0.0f) {
+        rope_row_key key = { freq_base, freq_scale, mscale, n_dims, mode, { 0, 0, 0, 0 } };
+        if (mrope_used) {
+            memcpy(key.sections, sections, sizeof(sections));
+        }
+        forward_rope_f32_rows(ctx, op, key);
+        return;
+    }
     float legacy_cache[512];
     float * cache = legacy_small_f32 ? legacy_cache : nullptr;
     if (!legacy_small_f32) {
