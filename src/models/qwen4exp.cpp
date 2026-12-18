@@ -7,6 +7,14 @@
 #include <cinttypes>
 #include <cstring>
 
+#if defined(GGML_USE_SPACEMIT)
+#include <future>
+#if defined(__riscv) && defined(__linux__) && defined(__LP64__) && !defined(__ANDROID__)
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
+#endif
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -217,6 +225,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                            { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+#if defined(GGML_USE_SPACEMIT) && defined(__riscv) && defined(__linux__) && defined(__LP64__) && !defined(__ANDROID__)
+        if (!hparams.is_ple(0) && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->type == GGML_TYPE_Q5_0) {
+            const auto & w = ml.require_weight(ple_name.c_str());
+            struct statfs fs;
+            ple_local = fstatfs(ml.files.at(w.idx)->file_id(), &fs) == 0 && fs.f_type == EXT4_SUPER_MAGIC;
+        }
+#endif
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -476,11 +491,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+#if defined(GGML_USE_SPACEMIT)
+    const bool defer_ple = static_cast<const llama_model_qwen4exp &>(model).ple_local &&
+                           model.can_prefetch.count(model.per_layer_tok_embd);
+#endif
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
+#if defined(GGML_USE_SPACEMIT)
+        if (!defer_ple) {
+            ggml_build_forward_expand(gf, ple_emb);
+        }
+#else
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
+#endif
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -513,6 +538,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         if (hparams.is_ple(il)) {
+#if defined(GGML_USE_SPACEMIT)
+            if (defer_ple) {
+                // Let the preceding layers run while the local PLE pages are being fetched.
+                ggml_build_forward_expand(gf, res_hc);
+                ggml_build_forward_expand(gf, ple_emb);
+            }
+#endif
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
@@ -1414,6 +1446,9 @@ public:
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
+#if defined(GGML_USE_SPACEMIT)
+    std::future<void> hints;
+#endif
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
     const llama_model & model;
@@ -1458,16 +1493,26 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
+#if defined(GGML_USE_SPACEMIT)
+    auto hash_rows = [&](llama_token token, const llama_token * history, int32_t * dst) {
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+        ctx[0] = token;
+#else
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
         std::vector<int64_t> ctx(n_gram);
         ctx[0] = tok_of(i);
+#endif
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
+#if defined(GGML_USE_SPACEMIT)
+            const llama_token t = cut ? LLAMA_TOKEN_NULL : history[n_prev - s];
+#else
             // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
             const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
+#endif
             cut = cut || t < 0 || t == eos;
             ctx[s] = cut ? eos : t;
         }
@@ -1480,10 +1525,20 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             const int64_t base = (n - 2) * per_gram;
             for (int64_t g = 0; g < per_gram; ++g) {
                 const int64_t h_i = base + g;
+#if defined(GGML_USE_SPACEMIT)
+                dst[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+#else
                 idx[i * n_heads + h_i] =
                     (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+#endif
             }
         }
+#if defined(GGML_USE_SPACEMIT)
+    };
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        hash_rows(tok_of(i), prev.data() + i*n_prev, idx.data() + i*n_heads);
+#endif
     }
 
     {
@@ -1491,6 +1546,29 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
+#if defined(GGML_USE_SPACEMIT)
+            if (static_cast<const llama_model_qwen4exp &>(model).ple_local && idx.size() > 64) {
+                std::vector<int32_t> ahead;
+                const auto * next = mctx->peek_next_ubatch();
+                if (next && next->token && !next->is_mixed() && next->n_seqs_unq == 1 && next->n_tokens > n_prev) {
+                    // Only hint windows fully inside the next microbatch. Actual indices always come from KV history.
+                    ahead.resize((next->n_tokens - n_prev) * n_heads);
+                    for (int64_t i = n_prev; i < next->n_tokens; ++i) {
+                        hash_rows(next->token[i], next->token + i - n_prev, ahead.data() + (i - n_prev)*n_heads);
+                    }
+                }
+
+                ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+                // Hints only. GET_ROWS can read the mapping even if the worker has not finished.
+                hints = std::async([ple, ids = std::move(idx), ahead = std::move(ahead)] {
+                    llama_prefetch_rows(ple, ids.data(), ids.size());
+                    if (!ahead.empty()) {
+                        llama_prefetch_rows(ple, ahead.data(), ahead.size());
+                    }
+                });
+                return;
+            }
+#endif
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
     }
