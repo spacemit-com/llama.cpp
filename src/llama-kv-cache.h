@@ -425,6 +425,12 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+#if defined(GGML_USE_SPACEMIT)
+    const llama_ubatch * peek_next_ubatch() const {
+        return i_cur + 1 < ubatches.size() ? &ubatches[i_cur + 1] : nullptr;
+    }
+#endif
+
     //
     // llama_kv_cache_context specific API
     //
