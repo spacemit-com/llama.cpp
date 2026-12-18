@@ -270,6 +270,13 @@ size_t gemm_i8i4_k256(a_pack          ap,
                       size_t          ldc);
 
 #if defined(RISCV64_SPACEMIT_IME2)
+void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
+                      const uint8_t * quant_b_data,
+                      float *         c_ptr,
+                      size_t          count_n,
+                      size_t          k_blks,
+                      size_t          ldc);
+
 void q6_compact_dot_tile(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks);
 #endif
 
@@ -294,6 +301,30 @@ size_t gemm_i8i5_k32(a_pack          ap,
                      size_t          count_n,
                      size_t          k_blks,
                      size_t          ldc);
+
+void pack_q4k_m4(uint8_t * data, size_t k_blks);
+
+size_t gemm_q4k_k256(a_pack          ap,
+                     size_t          blk_len,
+                     const uint8_t * quant_a_ptr,
+                     const uint8_t * quant_b_data,
+                     const uint8_t * quant_b_zp,
+                     float *         c_ptr,
+                     size_t          count_m,
+                     size_t          count_n,
+                     size_t          k_blks,
+                     size_t          ldc);
+
+size_t gemm_i8i4_k256_rows(a_pack           ap,
+                          size_t           blk_len,
+                          const uint8_t ** quant_a_ptr,
+                          const uint8_t *  quant_b_data,
+                          const uint8_t *  quant_b_zp,
+                          float **         c_ptr,
+                          size_t           count_m,
+                          size_t           count_n,
+                          size_t           k_blks,
+                          size_t           ldc);
 
 size_t gemm_i8i4_k32_rows(a_pack           ap,
                          size_t           blk_len,

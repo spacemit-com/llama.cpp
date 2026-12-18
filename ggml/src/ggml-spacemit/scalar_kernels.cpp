@@ -408,7 +408,33 @@ static inline float bf16_to_f32_exact(uint16_t value) {
     return result;
 }
 
-template <int NR>
+// A BF16 product has at most 16 significant bits. If each nonzero operand
+// has an unbiased exponent in [-63,62], the exact product is normal in F32.
+// Otherwise retain the explicit F32 rounding before the ordered F64 add.
+static bool bf16_widen_safe(const uint16_t * data, size_t count) {
+    for (size_t i = 0; i < count;) {
+        const size_t vl = __riscv_vsetvl_e16m4(count - i);
+        const auto mag = __riscv_vand_vx_u16m4(__riscv_vle16_v_u16m4(data + i, vl), 0x7fff, vl);
+        const auto range = __riscv_vsub_vx_u16m4(mag, 64u << 7, vl);
+        const auto invalid = __riscv_vmand_mm_b4(__riscv_vmsne_vx_u16m4_b4(mag, 0, vl),
+                __riscv_vmsgeu_vx_u16m4_b4(range, (190u - 64u) << 7, vl), vl);
+        if (__riscv_vfirst_m_b4(invalid, vl) >= 0) {
+            return false;
+        }
+        i += vl;
+    }
+    return true;
+}
+
+template <bool Widen>
+static inline vfloat64m2_t bf16_accumulate(vfloat64m2_t sum, vfloat32m1_t weight, float value, size_t vl) {
+    if constexpr (Widen) {
+        return __riscv_vfwmacc_vf_f64m2(sum, value, weight, vl);
+    }
+    return __riscv_vfwadd_wv_f64m2(sum, __riscv_vfmul_vf_f32m1(weight, value, vl), vl);
+}
+
+template <int NR, bool Widen = false>
 __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
         int64_t k, size_t vl, const float * GGML_RESTRICT packed,
         const uint16_t * const rhs[4], float * const out[4]) {
@@ -416,18 +442,18 @@ __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
     vfloat64m2_t sum1 = sum0;
     vfloat64m2_t sum2 = sum0;
     vfloat64m2_t sum3 = sum0;
-    // Each lane is one output: round the product to F32 before the K-ordered F64 add.
+    // Each lane is one output, with additions in the original K order.
     for (int64_t i = 0; i < k; ++i) {
         const vfloat32m1_t weight = __riscv_vle32_v_f32m1(packed + i * 32, vl);
-        sum0 = __riscv_vfwadd_wv_f64m2(sum0, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[0][i]), vl), vl);
+        sum0 = bf16_accumulate<Widen>(sum0, weight, bf16_to_f32_exact(rhs[0][i]), vl);
         if constexpr (NR > 1) {
-            sum1 = __riscv_vfwadd_wv_f64m2(sum1, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[1][i]), vl), vl);
+            sum1 = bf16_accumulate<Widen>(sum1, weight, bf16_to_f32_exact(rhs[1][i]), vl);
         }
         if constexpr (NR > 2) {
-            sum2 = __riscv_vfwadd_wv_f64m2(sum2, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[2][i]), vl), vl);
+            sum2 = bf16_accumulate<Widen>(sum2, weight, bf16_to_f32_exact(rhs[2][i]), vl);
         }
         if constexpr (NR > 3) {
-            sum3 = __riscv_vfwadd_wv_f64m2(sum3, __riscv_vfmul_vf_f32m1(weight, bf16_to_f32_exact(rhs[3][i]), vl), vl);
+            sum3 = bf16_accumulate<Widen>(sum3, weight, bf16_to_f32_exact(rhs[3][i]), vl);
         }
     }
     __riscv_vse32_v_f32m1(out[0], __riscv_vfncvt_f_f_w_f32m1(sum0, vl), vl);
@@ -443,7 +469,8 @@ __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
 }
 
 static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_tensor * dst,
-                                         const char * rhs, size_t rhs_row_size, size_t converted_bytes) {
+                                         const char * rhs, size_t rhs_row_size, size_t converted_bytes,
+                                         const uint16_t * repacked, size_t pitch) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     constexpr int64_t channels = 32;
@@ -457,7 +484,19 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
     const uintptr_t scratch_base = GGML_PAD((uintptr_t) ctx.workspace + scratch_offset, 64);
     float * packed = (float *) (scratch_base + ctx.ith * scratch_stride);
 
-    for (int64_t block = ctx.ith; block < n_blocks * src1->ne[2] * src1->ne[3]; block += ctx.nth) {
+    if (ctx.shared.data && ctx.shared.size >= scratch_stride) {
+        packed = static_cast<float *>(ctx.shared.data);
+    }
+
+    // Split the token groups when the N panels alone leave workers idle.
+    const int64_t blocks = n_blocks * src1->ne[2] * src1->ne[3];
+    const int64_t groups = (src1->ne[1] + 3) / 4;
+    const int64_t splits = std::min(groups, std::max<int64_t>(1, ctx.nth / blocks));
+    for (int64_t job = ctx.ith; job < blocks * splits; job += ctx.nth) {
+        const int64_t block = job % blocks;
+        const int64_t split = job / blocks;
+        const int64_t first = 4 * (groups * split / splits);
+        const int64_t end = std::min(src1->ne[1], 4 * (groups * (split + 1) / splits));
         const int64_t batch = block / n_blocks;
         const int64_t i12 = batch % src1->ne[2];
         const int64_t i13 = batch / src1->ne[2];
@@ -465,15 +504,24 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
         const size_t vl = __riscv_vsetvl_e32m1(std::min(channels, src0->ne[1] - col));
         const char * weight = (const char *) src0->data + (i12 / r2) * src0->nb[2] +
                               (i13 / r3) * src0->nb[3] + col * src0->nb[1];
-        // Private K-major panels include packing cost and preserve the original tensor storage.
+        // A repacked N128 panel contains four adjacent N32 slices per K step.
+        const uint16_t * slice = repacked ? repacked + (col / pitch) * pitch * k + col % pitch : nullptr;
+        auto bad = __riscv_vmclr_m_b32(vl);
         for (int64_t i = 0; i < k; ++i) {
-            const vuint16mf2_t bf16 = __riscv_vlse16_v_u16mf2((const uint16_t *) (weight + i * src0->nb[0]), src0->nb[1], vl);
+            const vuint16mf2_t bf16 = slice ? __riscv_vle16_v_u16mf2(slice + i * pitch, vl) :
+                __riscv_vlse16_v_u16mf2((const uint16_t *) (weight + i * src0->nb[0]), src0->nb[1], vl);
+            const auto mag = __riscv_vand_vx_u16mf2(bf16, 0x7fff, vl);
+            const auto range = __riscv_vsub_vx_u16mf2(mag, 64u << 7, vl);
+            bad = __riscv_vmor_mm_b32(bad, __riscv_vmand_mm_b32(__riscv_vmsne_vx_u16mf2_b32(mag, 0, vl),
+                __riscv_vmsgeu_vx_u16mf2_b32(range, (190u - 64u) << 7, vl), vl), vl);
             const vuint32m1_t bits = __riscv_vsll_vx_u32m1(__riscv_vzext_vf2_u32m1(bf16, vl), 16, vl);
             __riscv_vse32_v_f32m1(packed + i * channels, __riscv_vreinterpret_v_u32m1_f32m1(bits), vl);
         }
         const char * rhs_batch = rhs + batch * src1->ne[1] * rhs_row_size;
         char * out_batch = (char *) dst->data + i12 * dst->nb[2] + i13 * dst->nb[3] + col * dst->nb[0];
-        for (int64_t token = 0; token < src1->ne[1]; token += 4) {
+        const bool widen = __riscv_vfirst_m_b32(bad, vl) < 0 &&
+            bf16_widen_safe(reinterpret_cast<const uint16_t *>(rhs_batch + first * rhs_row_size), (end - first) * k);
+        for (int64_t token = first; token < end; token += 4) {
             const int nr = std::min<int64_t>(4, src1->ne[1] - token);
             const uint16_t * rows[4] = {};
             float * out[4] = {};
@@ -482,7 +530,13 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
                 out[i] = (float *) (out_batch + (token + i) * dst->nb[1]);
             }
             switch (nr) {
-                case 4: mul_mat_bf16_blocked_dot<4>(k, vl, packed, rows, out); break;
+                case 4:
+                    if (widen) {
+                        mul_mat_bf16_blocked_dot<4, true>(k, vl, packed, rows, out);
+                    } else {
+                        mul_mat_bf16_blocked_dot<4>(k, vl, packed, rows, out);
+                    }
+                    break;
                 case 3: mul_mat_bf16_blocked_dot<3>(k, vl, packed, rows, out); break;
                 case 2: mul_mat_bf16_blocked_dot<2>(k, vl, packed, rows, out); break;
                 case 1: mul_mat_bf16_blocked_dot<1>(k, vl, packed, rows, out); break;
@@ -641,7 +695,8 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
     if (__riscv_vlenb() == 128 &&
         src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
         vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1 && ne11 >= 8) {
-        forward_mul_mat_bf16_blocked(ctx, dst, wdata, row_size, needed);
+        forward_mul_mat_bf16_blocked(ctx, dst, wdata, row_size, needed,
+                                     repacked_weights ? bf16_repacked_data(src0) : nullptr, bf16_block_cols);
         return;
     }
 #endif
