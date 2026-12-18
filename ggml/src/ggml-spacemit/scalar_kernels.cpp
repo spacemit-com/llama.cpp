@@ -110,6 +110,38 @@ void forward_argsort_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t       nr   = ggml_nrows(src0);
     const ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(op, 0);
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    if (nr == 1 && ne0 == 256 && ctx.nth == 8 && order == GGML_SORT_ORDER_DESC && __riscv_vlenb() == 128) {
+        const auto * x = static_cast<const float *>(src0->data);
+        auto * y = static_cast<int32_t *>(op->data);
+        const auto scores = __riscv_vle32_v_f32m8(x, 256);
+        int32_t ranks[32];
+        bool tied = false;
+        const int first = ctx.ith * 32;
+        for (int i = 0; i < 32; ++i) {
+            const auto gt = __riscv_vmfgt_vf_f32m8_b4(scores, x[first + i], 256);
+            const auto eq = __riscv_vmfeq_vf_f32m8_b4(scores, x[first + i], 256);
+            ranks[i] = __riscv_vcpop_m_b4(gt, 256);
+            tied |= __riscv_vcpop_m_b4(eq, 256) != 1;
+        }
+
+        // Preserve std::sort's tie ordering when the ranks are not unique.
+        y[ctx.ith] = tied;
+        ctx.sync();
+        bool fallback = false;
+        for (int j = 0; j < 8; ++j) {
+            fallback |= y[j] != 0;
+        }
+        ctx.sync();
+        if (!fallback) {
+            for (int j = 0; j < 32; ++j) {
+                y[ranks[j]] = first + j;
+            }
+            return;
+        }
+    }
+#endif
+
     for (int64_t i = ctx.ith; i < nr; i += ctx.nth) {
         const int64_t i1 = i % src0->ne[1];
         const int64_t i2 = (i / src0->ne[1]) % src0->ne[2];

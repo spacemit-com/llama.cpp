@@ -2229,8 +2229,13 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 return true;
             case GGML_OP_GET_ROWS:
                 {
+                    if (op->src[0]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32) {
+                        spacemit_kernels::rvv::forward_get_rows<int16_t>(ctx, op);
+                        return true;
+                    }
                     if (op->src[0]->type == op->type) {
                         switch (op->src[0]->type) {
+                            case GGML_TYPE_I32:
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_get_rows<int32_t>(ctx, op);
                                 return true;
@@ -3985,7 +3990,7 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     if (!node.fused.empty()) {
         return ggml_spacemit_compute_fused(ctx, node);
     }
-    return ggml_spacemit_compute_forward(ctx, node.node);
+    return ggml_spacemit_compute_forward(ctx, node.node, node.traits);
 }
 
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const ggml_tensor * op) {
@@ -4234,8 +4239,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             break;
         case GGML_OP_GET_ROWS:
             if (op->src[0] && op->src[1] &&
-                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
-                op->type == op->src[0]->type &&
+                ((op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) ||
+                 (op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32) ||
+                 (op->src[0]->type == GGML_TYPE_F16 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32))) &&
+                op->nb[0] == ggml_type_size(op->type) &&
                 op->src[1]->type == GGML_TYPE_I32 && op->ne[0] == op->src[0]->ne[0] &&
                 op->src[0]->ne[2] == op->src[1]->ne[1] &&
                 op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
@@ -4443,8 +4450,11 @@ static void mul_mat_apply_scale(ggml::spacemit::context & ctx, ggml_tensor * op,
     }
 }
 
-bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) {
-    const auto * traits = ggml_spacemit_get_tensor_traits(op);
+bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op,
+                                   const ggml::spacemit::tensor_traits_base * traits) {
+    if (!traits) {
+        traits = ggml_spacemit_get_tensor_traits(op);
+    }
     if (!traits || !traits->compute_forward(ctx, op)) {
         return false;
     }

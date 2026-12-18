@@ -3762,9 +3762,18 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-        memcpy1d(((char *) dst->data + i10 * nb1 + i11 * nb2 + i12 * nb3) + cr0 * sizeof(T),
-                 ((char *) src0->data + i01 * nb01 + i11 * nb02 + i12 * nb03) + cr0 * sizeof(T),
-                 (cr1 - cr0) * sizeof(T));
+        const char * src = (const char *) src0->data + i01 * nb01 + i11 * nb02 + i12 * nb03;
+        char * out = (char *) dst->data + i10 * nb1 + i11 * nb2 + i12 * nb3;
+        if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            for (int c = cr0; c < cr1;) {
+                const size_t vl = __riscv_vsetvl_e16m2(cr1 - c);
+                const auto v = __riscv_vle16_v_f16m2((const _Float16 *) src + c, vl);
+                __riscv_vse32_v_f32m4((float *) out + c, __riscv_vfwcvt_f_f_v_f32m4(v, vl), vl);
+                c += vl;
+            }
+        } else {
+            memcpy1d(out + cr0 * sizeof(T), src + cr0 * sizeof(T), (cr1 - cr0) * sizeof(T));
+        }
     }
 }
 

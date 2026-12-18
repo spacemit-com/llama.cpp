@@ -41,8 +41,13 @@ enum spacemit_op_code {
 
 #define SPACEMIT_OP_MAX_KERN_PARAMS 32
 
+namespace ggml::spacemit {
+class tensor_traits_base;
+}
+
 struct spacemit_opnode {
     ggml_tensor * node = nullptr;
+    const ggml::spacemit::tensor_traits_base * traits = nullptr;
 
     std::vector<ggml_tensor *> fused;
 

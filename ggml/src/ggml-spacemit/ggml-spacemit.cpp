@@ -1033,6 +1033,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
             }
         }
     }
+    const int n_threads = sess->num_cores > 0 ? sess->num_cores : 1;
     if (cached == nullptr) {
         if (graph->uid != 0) {
             cached = &sess->cached_graphs[sess->next_graph_cache];
@@ -1071,33 +1072,33 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         }
         GGML_LOG_DEBUG("ggml-spacemit: %s graph %llu: %zu opnodes, %d fused\n", sess->c_name(),
                        (unsigned long long) graph->uid, cached->nodes.size(), n_fused);
+
+        size_t workspace_size = 0;
+        for (auto & node : cached->nodes) {
+            size_t node_workspace_size = 0;
+            if (ggml_spacemit_get_work_size(n_threads, node.node, &node_workspace_size)) {
+                workspace_size = std::max(workspace_size, node_workspace_size);
+            }
+            // Fused ops may need additional scratch; ask the same traits that will compute it.
+            node.traits = ggml_spacemit_get_tensor_traits(node.node);
+            if (node.traits) {
+                workspace_size = std::max(workspace_size, node.traits->fused_workspace_bytes(node));
+            }
+        }
+
+        if (sess->workspace_size < workspace_size) {
+            void * new_workspace = realloc(sess->workspace, workspace_size);
+            if (new_workspace == nullptr) {
+                GGML_LOG_ERROR("ggml-spacemit: failed to allocate work buffer (%zu bytes)\n", workspace_size);
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            sess->workspace      = new_workspace;
+            sess->workspace_size = workspace_size;
+        }
         cached->uid = graph->uid;
     }
     const auto & opnodes = cached->nodes;
 
-    int n_threads = sess->num_cores > 0 ? sess->num_cores : 1;
-    size_t workspace_size = 0;
-    for (const auto & node : opnodes) {
-        size_t node_workspace_size = 0;
-        if (ggml_spacemit_get_work_size(n_threads, node.node, &node_workspace_size)) {
-            workspace_size = std::max(workspace_size, node_workspace_size);
-        }
-        // Fused ops may need additional scratch; ask the same traits that will compute it.
-        const auto * traits = ggml_spacemit_get_tensor_traits(node.node);
-        if (traits) {
-            workspace_size = std::max(workspace_size, traits->fused_workspace_bytes(node));
-        }
-    }
-
-    if (sess->workspace_size < workspace_size) {
-        void * new_workspace = realloc(sess->workspace, workspace_size);
-        if (new_workspace == nullptr) {
-            GGML_LOG_ERROR("ggml-spacemit: failed to allocate work buffer (%zu bytes)\n", workspace_size);
-            return GGML_STATUS_ALLOC_FAILED;
-        }
-        sess->workspace      = new_workspace;
-        sess->workspace_size = workspace_size;
-    }
     auto * workspace = static_cast<uint8_t *>(sess->workspace);
 
     spert::StreamConfig stream_cfg;
