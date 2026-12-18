@@ -1370,7 +1370,7 @@ static bool im2col_3x3_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[1];
     const int32_t *     p = op->op_params;
     return w && x && w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == x->ne[2] &&
-           x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+           !ggml_is_empty(x) && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
            op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
            p[0] == 2 && p[1] == 2 && p[2] == 1 && p[3] == 1 && p[4] == 1 && p[5] == 1 && p[6] == 1;
 }
