@@ -598,7 +598,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
-// the log-mel graph always has this many frames, so its compute buffer does not depend on the audio length
+// The initial reservation covers the largest log-mel block.
 static const int64_t MTMD_LOG_MEL_N_FRAMES = 2048;
 
 struct mtmd_log_mel_graph {
@@ -607,14 +607,23 @@ struct mtmd_log_mel_graph {
     ggml_tensor * inp_samples = nullptr;
     ggml_tensor * inp_dft     = nullptr;
     ggml_tensor * inp_filters = nullptr;
-    ggml_tensor * out         = nullptr; // [MTMD_LOG_MEL_N_FRAMES, n_mel]
+    ggml_tensor * out         = nullptr; // [n_frames, n_mel]
 };
 
-static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & config) {
+// Short clips use a power-of-two block to limit DFT padding.
+// The block size never exceeds the initial reservation.
+static int64_t mtmd_log_mel_block_frames(int64_t n_frames) {
+    int64_t n = 128;
+    while (n < n_frames && n < MTMD_LOG_MEL_N_FRAMES) {
+        n *= 2;
+    }
+    return n;
+}
+
+static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & config, int64_t n_frames = MTMD_LOG_MEL_N_FRAMES) {
     const int64_t n_fft_bins = config.n_fft_bins;
     const int64_t frame_size = (n_fft_bins - 1) * 2;
     const int64_t n_mel      = config.n_mel;
-    const int64_t n_frames   = MTMD_LOG_MEL_N_FRAMES;
 
     mtmd_log_mel_graph g;
     ggml_init_params params = {
@@ -692,11 +701,12 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
 
     // the graph is small, plan its layout every time: the last graph on the shared scheduler can have the same size
     // the reserve splits the graph in place, so the graph to allocate is built again
-    if (!ggml_backend_sched_reserve(sched, mtmd_log_mel_build(config).gf)) {
+    const int64_t n_block = mtmd_log_mel_block_frames(n_frames);
+    if (!ggml_backend_sched_reserve(sched, mtmd_log_mel_build(config, n_block).gf)) {
         LOG_ERR("%s: failed to reserve compute graph\n", __func__);
         return false;
     }
-    auto g = mtmd_log_mel_build(config);
+    auto g = mtmd_log_mel_build(config, n_block);
     ggml_backend_sched_reset(sched);
     if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
@@ -705,8 +715,8 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
 
     // the last block is zero-padded, only its first n_cur frames are read back
     std::vector<float> block(ggml_nelements(g.inp_samples));
-    for (int64_t off = 0; off < n_frames; off += MTMD_LOG_MEL_N_FRAMES) {
-        const int64_t n_cur     = std::min(MTMD_LOG_MEL_N_FRAMES, n_frames - off);
+    for (int64_t off = 0; off < n_frames; off += n_block) {
+        const int64_t n_cur     = std::min(n_block, n_frames - off);
         const size_t  n_samples = (size_t) ((n_cur - 1) * config.hop_length + frame_size);
         std::fill(block.begin(), block.end(), 0.0f);
         std::copy(samples + off * config.hop_length, samples + off * config.hop_length + n_samples, block.begin());

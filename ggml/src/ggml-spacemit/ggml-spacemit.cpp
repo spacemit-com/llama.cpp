@@ -740,6 +740,24 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
         }
     }
 
+    if (n->op == GGML_OP_DSV4_HC_POST && n->ne[2] >= 8 && next_node &&
+        next_node->op == GGML_OP_RMS_NORM && next_node->src[0] == n) {
+        const int end = next_compute_index(graph, next_idx);
+        const int idxs[] = { next_idx, end };
+        const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+        if (end >= 0 && ggml_can_fuse_ext(graph, idxs, ops, 2)) {
+            ggml_tensor * mul = graph->nodes[end];
+            const ggml_tensor * w = mul->src[0] == next_node ? mul->src[1] : mul->src[0];
+            if (rms_norm_mul_fusable(next_node, mul) && ggml_is_contiguous(mul) &&
+                ggml_is_contiguous(w) && ggml_is_matrix(w) && w->ne[1] == n->ne[1]) {
+                nodes.emplace_back(n, std::vector<ggml_tensor *>{next_node, mul}, SPACEMIT_OP_HC_POST_RMS,
+                                   std::vector<ggml_tensor *>{mul});
+                i = end;
+                return true;
+            }
+        }
+    }
+
     // Pattern 1: RMS_NORM + MUL
     if (n->op == GGML_OP_RMS_NORM && next_node && next_node->op == GGML_OP_MUL) {
         const int          idxs[2] = { i, next_idx };
@@ -1315,10 +1333,13 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ARANGE:
         case GGML_OP_SCALE:
+        case GGML_OP_IM2COL:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM:
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1346,6 +1367,8 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_SSM_CONV:
         case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_LIGHTNING_INDEXER:
         case GGML_OP_CLAMP:
             supp = ggml_spacemit_get_tensor_traits(op) != nullptr;
             break;

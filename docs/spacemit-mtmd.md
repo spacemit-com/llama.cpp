@@ -20,7 +20,7 @@ Download and unpack the required packages:
 
 ```bash
 wget https://github.com/spacemit-com/toolchain/releases/download/v1.1.2/spacemit-toolchain-linux-glibc-x86_64-v1.1.2.tar.xz
-wget https://github.com/spacemit-com/spine-runtime/releases/download/0.6.3/spine-runtime.riscv64.0.6.3.tar.gz
+wget https://github.com/spacemit-com/spine-runtime/releases/download/0.7.5/spine-runtime.riscv64.0.7.5.tar.gz
 wget https://github.com/spacemit-com/onnxruntime/releases/download/2.0.2/spacemit-ort.riscv64.2.0.2.tar.gz
 ```
 
