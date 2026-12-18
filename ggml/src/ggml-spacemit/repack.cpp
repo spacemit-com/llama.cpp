@@ -2000,6 +2000,163 @@ int unpack_q8_0_32_to_f32(const ggml_tensor * t, void * data, size_t data_size) 
     return 0;
 }
 
+static void decode_q8_0x32_lane_to_q6_k_block(const block_q8_0x32 * src_subblocks, int64_t r, block_q6_K & dst) {
+    float vals[QK_K];
+    const size_t lane = (size_t(r) / 8) * 256 + (size_t(r) % 8) * 16;
+    for (int jj = 0; jj < 8; ++jj) {
+        const block_q8_0x32 & blk = src_subblocks[jj];
+        const float           d   = GGML_FP16_TO_FP32(blk.d[r]);
+        const auto *          qs  = reinterpret_cast<const int8_t *>(blk.qs);
+        for (int k = 0; k < 16; ++k) {
+            vals[jj * 32 + k]      = d * qs[lane + k];
+            vals[jj * 32 + k + 16] = d * qs[lane + 128 + k];
+        }
+    }
+    quantize_row_q6_K_ref(vals, &dst, QK_K);
+}
+
+static void encode_q6_k_block_to_q8_0x32_lane(const block_q6_K & src, block_q8_0x32 * dst_subblocks, int64_t r) {
+    int8_t aux8[QK4_1];
+    const float  d    = GGML_FP16_TO_FP32(src.d);
+    const size_t lane = (size_t(r) / 8) * 256 + (size_t(r) % 8) * 16;
+
+    for (int bi = 0; bi < 8; ++bi) {
+        const uint8_t * q4     = src.ql + 64 * (bi / 4);
+        const uint8_t * qh     = src.qh + 32 * (bi / 4);
+        const int       bi_idx = bi % 4;
+        if (bi_idx == 0) {
+            for (int l = 0; l < 32; ++l) {
+                aux8[l] = (int8_t) ((q4[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            }
+        } else if (bi_idx == 1) {
+            for (int l = 0; l < 32; ++l) {
+                aux8[l] = (int8_t) ((q4[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            }
+        } else if (bi_idx == 2) {
+            for (int l = 0; l < 32; ++l) {
+                aux8[l] = (int8_t) ((q4[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            }
+        } else {
+            for (int l = 0; l < 32; ++l) {
+                aux8[l] = (int8_t) ((q4[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            }
+        }
+
+        float       a_max_abs = 0.0f;
+        const float scale_0   = src.scales[bi * 2 + 0] * d;
+        const float scale_1   = src.scales[bi * 2 + 1] * d;
+        for (int l = 0; l < 16; ++l) {
+            a_max_abs = std::max(a_max_abs, std::abs(aux8[l] * scale_0));
+        }
+        for (int l = 16; l < 32; ++l) {
+            a_max_abs = std::max(a_max_abs, std::abs(aux8[l] * scale_1));
+        }
+
+        const float reflect_scale   = a_max_abs / ((1 << 7) - 1);
+        const float reflect_scale_0 = reflect_scale > 0.0f ? scale_0 / reflect_scale : 0.0f;
+        const float reflect_scale_1 = reflect_scale > 0.0f ? scale_1 / reflect_scale : 0.0f;
+
+        for (int l = 0; l < 16; ++l) {
+            aux8[l] = (int8_t) std::clamp(std::nearbyintf(aux8[l] * reflect_scale_0), -128.0f, 127.0f);
+        }
+        for (int l = 16; l < 32; ++l) {
+            aux8[l] = (int8_t) std::clamp(std::nearbyintf(aux8[l] * reflect_scale_1), -128.0f, 127.0f);
+        }
+
+        block_q8_0x32 & blk = dst_subblocks[bi];
+        blk.d[r]            = GGML_FP32_TO_FP16(reflect_scale);
+        memcpy(blk.qs + lane, aux8, 16);
+        memcpy(blk.qs + lane + 128, aux8 + 16, 16);
+    }
+}
+
+int unpack_q8_0_32_to_q6_k(const ggml_tensor * t, void * data, size_t data_size) {
+    const int64_t ne00 = t->ne[0];
+    if (t->type != GGML_TYPE_Q6_K || ne00 <= 0 || ne00 % QK_K != 0) {
+        return -1;
+    }
+    const int64_t nrows     = ggml_nrows(t);
+    const int64_t nblocks_k = ne00 / QK_K;
+    const int64_t nblocks_8 = ne00 / QK8_0;
+    if (data_size != static_cast<size_t>(nrows) * static_cast<size_t>(nblocks_k) * sizeof(block_q6_K)) {
+        return -1;
+    }
+
+    const auto * src = static_cast<const block_q8_0x32 *>(t->data);
+    auto *       dst = static_cast<block_q6_K *>(data);
+
+    for (int64_t n0 = 0; n0 < nrows; n0 += 32) {
+        const int64_t rows = std::min<int64_t>(32, nrows - n0);
+        for (int64_t xb = 0; xb < nblocks_k; ++xb) {
+            const block_q8_0x32 * subblocks = &src[(n0 / 32) * nblocks_8 + xb * 8];
+            for (int64_t row = 0; row < rows; ++row) {
+                decode_q8_0x32_lane_to_q6_k_block(subblocks, row, dst[(n0 + row) * nblocks_k + xb]);
+            }
+        }
+    }
+    return 0;
+}
+
+int patch_q6_k_to_q8_0_32(ggml_tensor * t, size_t byte_offset, const void * data, size_t size) {
+    const int64_t ne00 = t->ne[0];
+    if (t->type != GGML_TYPE_Q6_K || ne00 <= 0 || ne00 % QK_K != 0) {
+        return -1;
+    }
+    const int64_t nrows     = ggml_nrows(t);
+    const int64_t nblocks_k = ne00 / QK_K;
+    const int64_t nblocks_8 = ne00 / QK8_0;
+    const size_t  root_size = static_cast<size_t>(nrows) * static_cast<size_t>(nblocks_k) * sizeof(block_q6_K);
+    if (byte_offset > root_size || size > root_size - byte_offset) {
+        return -1;
+    }
+    if (size == 0) {
+        return 0;
+    }
+
+    auto *       dst       = static_cast<block_q8_0x32 *>(t->data);
+    const auto * in        = static_cast<const uint8_t *>(data);
+    const size_t end       = byte_offset + size;
+    const size_t first_blk = byte_offset / sizeof(block_q6_K);
+    const size_t last_blk  = (end - 1) / sizeof(block_q6_K);
+    const int64_t tail_g   = (nrows - 1) / 32;
+    const int64_t tail_rem = nrows % 32;
+
+    for (size_t blk_idx = first_blk; blk_idx <= last_blk; ++blk_idx) {
+        const int64_t   row       = static_cast<int64_t>(blk_idx / static_cast<size_t>(nblocks_k));
+        const int64_t   xb        = static_cast<int64_t>(blk_idx % static_cast<size_t>(nblocks_k));
+        const int64_t   g         = row / 32;
+        const int64_t   r         = row % 32;
+        block_q8_0x32 * subblocks = &dst[g * nblocks_8 + xb * 8];
+
+        const size_t blk_start = blk_idx * sizeof(block_q6_K);
+        const size_t blk_end   = blk_start + sizeof(block_q6_K);
+        block_q6_K   blk_src;
+        if (blk_start >= byte_offset && blk_end <= end) {
+            memcpy(&blk_src, in + (blk_start - byte_offset), sizeof(block_q6_K));
+        } else {
+            decode_q8_0x32_lane_to_q6_k_block(subblocks, r, blk_src);
+            const size_t ov_start = std::max(blk_start, byte_offset);
+            const size_t ov_end   = std::min(blk_end, end);
+            memcpy(reinterpret_cast<uint8_t *>(&blk_src) + (ov_start - blk_start),
+                   in + (ov_start - byte_offset),
+                   ov_end - ov_start);
+        }
+        encode_q6_k_block_to_q8_0x32_lane(blk_src, subblocks, r);
+
+        if (g == tail_g && tail_rem != 0) {
+            for (int64_t rp = tail_rem; rp < 32; ++rp) {
+                const size_t pad_lane = (size_t(rp) / 8) * 256 + (size_t(rp) % 8) * 16;
+                for (int bi = 0; bi < 8; ++bi) {
+                    subblocks[bi].d[rp] = 0;
+                    memset(subblocks[bi].qs + pad_lane, 0, 16);
+                    memset(subblocks[bi].qs + pad_lane + 128, 0, 16);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 template <> int repack<block_q8_0, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
 #if 1
     return q8_0x32_finish(t, repack_q8_0_to_q8_0_32_bl_ref(t, 32, data, data_size));

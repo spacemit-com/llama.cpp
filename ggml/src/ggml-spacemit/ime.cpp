@@ -1672,6 +1672,14 @@ private:
 #endif
         return ggml::cpu::riscv64_spacemit::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(t, data, data_size);
     }
+
+    void unpack(const ggml_tensor * t, void * data, size_t size) const override {
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> && INTER_SIZE == 32 && NB_COLS == 32) {
+            GGML_ASSERT(ggml::cpu::riscv64_spacemit::unpack_q8_0_32_to_q6_k(t, data, size) == 0);
+            return;
+        }
+        memcpy(data, t->data, size);
+    }
 };
 
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -3590,6 +3598,40 @@ static const tensor_traits_f32 f32_impl;
 }  // namespace ggml::cpu::riscv64_spacemit
 
 #if defined(RISCV64_SPACEMIT_IME2)
+static bool is_complete_zero_offset_view(const ggml_tensor * tensor, const ggml_tensor * root) {
+    if (tensor->type != root->type || !ggml_are_same_shape(tensor, root)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (tensor->nb[i] != root->nb[i]) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * view = tensor; view->view_src != nullptr; view = view->view_src) {
+        if (view->view_offs != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const ggml::spacemit::tensor_traits_base * ime2_q6_q8_alias_view_traits(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->view_src == nullptr ||
+        (tensor->type != GGML_TYPE_Q6_K && tensor->type != GGML_TYPE_Q8_0)) {
+        return nullptr;
+    }
+    const ggml_tensor * root = tensor->view_src;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    if (!is_complete_zero_offset_view(tensor, root)) {
+        return nullptr;
+    }
+    return root->extra
+        ? static_cast<const ggml::spacemit::tensor_traits_base *>(root->extra)
+        : ggml_spacemit_get_optimal_repack_type(root);
+}
+
 static const ggml_tensor * q6_compact_view_root(const ggml_tensor * tensor) {
     const ggml_tensor * root = tensor->view_src;
     if (root == nullptr) {
@@ -3607,19 +3649,7 @@ bool ggml_spacemit_q6_compact_view_supported(const ggml_tensor * tensor) {
 #if defined(RISCV64_SPACEMIT_IME2)
     const ggml_tensor * root = q6_compact_view_root(tensor);
     if (root != nullptr) {
-        if (tensor->type != root->type || !ggml_are_same_shape(tensor, root)) {
-            return false;
-        }
-        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-            if (tensor->nb[i] != root->nb[i]) {
-                return false;
-            }
-        }
-        for (const ggml_tensor * view = tensor; view->view_src != nullptr; view = view->view_src) {
-            if (view->view_offs != 0) {
-                return false;
-            }
-        }
+        return is_complete_zero_offset_view(tensor, root);
     }
 #else
     GGML_UNUSED(tensor);
@@ -3628,11 +3658,19 @@ bool ggml_spacemit_q6_compact_view_supported(const ggml_tensor * tensor) {
 }
 
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type(const ggml_tensor * cur) {
+    if (cur == nullptr) {
+        return nullptr;
+    }
 #if defined(RISCV64_SPACEMIT_IME2)
     const ggml_tensor * root = q6_compact_view_root(cur);
     if (root != nullptr) {
         return ggml_spacemit_q6_compact_view_supported(cur)
             ? static_cast<const ggml::spacemit::tensor_traits_base *>(root->extra) : nullptr;
+    }
+    if (cur->view_src != nullptr) {
+        if (const auto * alias_traits = ime2_q6_q8_alias_view_traits(cur)) {
+            return alias_traits;
+        }
     }
 #endif
     using ggml::cpu::riscv64_spacemit::f16_traits;
@@ -3746,12 +3784,17 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q6_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if ((ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
-                    if (!cur->view_src && cur->op == GGML_OP_NONE && ggml_is_contiguous(cur) &&
-                        cur->ne[0] == 2048 && cur->ne[1] == 248320 && cur->ne[2] == 1 && cur->ne[3] == 1) {
+                if ((ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2) &&
+                    !cur->view_src && ggml_is_contiguous(cur) && cur->ne[0] % QK_K == 0) {
+                    if (cur->op == GGML_OP_NONE && cur->ne[0] == 2048 && cur->ne[1] == 248320 &&
+                        cur->ne[2] == 1 && cur->ne[3] == 1) {
                         return &traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>();
                     }
-                    return &i8_traits<block_q6_K, 32, 32>();
+                    const int rank = ggml_n_dims(cur);
+                    const bool packed_experts = rank == 3 && cur->ne[1] % 32 == 0;
+                    if (rank == 2 || packed_experts) {
+                        return &i8_traits<block_q6_K, 32, 32>();
+                    }
                 }
 #endif
             }
@@ -3892,14 +3935,20 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             }
             break;
         case GGML_TYPE_Q6_K:
+            {
 #if defined(RISCV64_SPACEMIT_IME2)
-            if (ggml_spacemit_get_optimal_repack_type(tensor) ==
-                &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>()) {
-                return (ggml_nbytes(tensor) / sizeof(block_q6_K)) *
-                    (ggml::cpu::riscv64_spacemit::q6_compact_layout::tile_bytes / 32);
-            }
+                const auto * repack = ggml_spacemit_get_optimal_repack_type(tensor);
+                if (!repack) {
+                    return ggml_nbytes(tensor);
+                }
+                if (repack ==
+                    &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>()) {
+                    return (ggml_nbytes(tensor) / sizeof(block_q6_K)) *
+                        (ggml::cpu::riscv64_spacemit::q6_compact_layout::tile_bytes / 32);
+                }
 #endif
-            nbytes = remap_block_nbytes(sizeof(block_q6_K), sizeof(block_q8_0) * 8, 32);
+                nbytes = remap_block_nbytes(sizeof(block_q6_K), sizeof(block_q8_0) * 8, 32);
+            }
             break;
         case GGML_TYPE_Q8_0:
             if (!ggml_spacemit_get_optimal_repack_type(tensor)) {
@@ -3988,23 +4037,42 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     return ggml_spacemit_compute_forward(ctx, node.node);
 }
 
+bool ggml_spacemit_is_ime2_q6_q8_packed(const ggml_tensor * tensor) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (tensor == nullptr || (tensor->type != GGML_TYPE_Q6_K && tensor->type != GGML_TYPE_Q8_0)) {
+        return false;
+    }
+    const auto * traits = tensor->extra
+        ? static_cast<const ggml::spacemit::tensor_traits_base *>(tensor->extra)
+        : ggml_spacemit_get_optimal_repack_type(tensor);
+    return traits != nullptr;
+#else
+    GGML_UNUSED(tensor);
+    return false;
+#endif
+}
+
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const ggml_tensor * op) {
     if (op == nullptr) {
         return nullptr;
     }
 
-    // Views use logical byte offsets. An alias of a packed weight cannot
-    // directly feed either the dense IME or canonical scalar dot path.
+    // Views use logical byte offsets. Reject views of packed IME2 Q6_K/Q8_0
+    // weights unless they are complete zero-offset aliases.
+#if defined(RISCV64_SPACEMIT_IME2)
     if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
-        op->src[0] && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->view_src) {
-        const ggml_tensor * base = op->src[0]->view_src;
-        while (base->view_src) {
-            base = base->view_src;
-        }
-        if (base->extra || ggml_spacemit_get_optimal_repack_type(base)) {
-            return nullptr;
+        op->src[0] && op->src[0]->view_src) {
+        if (ime2_q6_q8_alias_view_traits(op->src[0]) == nullptr) {
+            const ggml_tensor * base = op->src[0]->view_src;
+            while (base->view_src) {
+                base = base->view_src;
+            }
+            if (ggml_spacemit_is_ime2_q6_q8_packed(base)) {
+                return nullptr;
+            }
         }
     }
+#endif
 
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
@@ -4367,8 +4435,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
         case GGML_OP_MUL_MAT:
             // Generic CPU dot fallback for dense or unsupported quantized
             // layouts which do not have a repacked Spacemit trait.
-            if (op->src[0] && op->src[0]->type == GGML_TYPE_Q8_0 &&
-                (op->src[0]->extra || ggml_spacemit_get_optimal_repack_type(op->src[0]))) {
+            if (op->src[0] && ggml_spacemit_is_ime2_q6_q8_packed(op->src[0])) {
                 break;
             }
             if (op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32 &&
@@ -4409,6 +4476,31 @@ void ggml_riscv64_spacemit_unpack_tensor(const ggml_tensor * tensor, void * data
         return;
     }
     memcpy(data, tensor->data, size);
+}
+
+int ggml_riscv64_spacemit_set_packed_q6_q8_slice(ggml_tensor * root, size_t byte_offset, const void * data, size_t size) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    const size_t root_size = ggml_nbytes(root);
+    GGML_ASSERT(byte_offset <= root_size && size <= root_size - byte_offset);
+    if (byte_offset == 0 && size == root_size) {
+        return ggml_riscv64_spacemit_repack_tensor(root, data, root_size);
+    }
+    if (root->type == GGML_TYPE_Q6_K &&
+        root->extra == &ggml::cpu::riscv64_spacemit::i8_traits<block_q6_K, 32, 32>()) {
+        return ggml::cpu::riscv64_spacemit::patch_q6_k_to_q8_0_32(root, byte_offset, data, size);
+    }
+    // Q8_0 and q6_compact unpack/repack are bit-for-bit lossless.
+    std::vector<uint8_t> root_data(root_size);
+    ggml_riscv64_spacemit_unpack_tensor(root, root_data.data(), root_size);
+    memcpy(root_data.data() + byte_offset, data, size);
+    return ggml_riscv64_spacemit_repack_tensor(root, root_data.data(), root_size);
+#else
+    GGML_UNUSED(root);
+    GGML_UNUSED(byte_offset);
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+    return -1;
+#endif
 }
 
 bool ggml_spacemit_get_work_size(int n_threads, const ggml_tensor * op, size_t * size) {

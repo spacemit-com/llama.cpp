@@ -871,6 +871,24 @@ static void ggml_backend_spacemit_buffer_clear(ggml_backend_buffer_t buffer, uin
     memset(base, value, buffer->size);
 }
 
+static const ggml_tensor * spacemit_packed_q6_q8_view_root(const ggml_tensor * tensor, size_t * view_offs_out) {
+    if (tensor == nullptr || tensor->view_src == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * root = tensor;
+    size_t view_offs = 0;
+    while (root->view_src) {
+        GGML_ASSERT(root->view_offs <= SIZE_MAX - view_offs);
+        view_offs += root->view_offs;
+        root = root->view_src;
+    }
+    if (root->extra && ggml_spacemit_is_ime2_q6_q8_packed(root)) {
+        *view_offs_out = view_offs;
+        return root;
+    }
+    return nullptr;
+}
+
 static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                       ggml_tensor *         tensor,
                                                       const void *          data,
@@ -885,16 +903,28 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
     }
 
     // Repacked tensors require a complete upload. Tensors without a repack trait
-    // can be updated byte by byte.
+    // can be updated byte by byte, except views aliasing packed IME2 Q6_K/Q8_0
+    // roots which must preserve the packed root layout.
     if (tensor->extra) {
         GGML_ASSERT(offset == 0);
         GGML_ASSERT(size == ggml_nbytes(tensor));
         auto ok = ggml_riscv64_spacemit_repack_tensor(tensor, data, size);
         GGML_ASSERT(ok == 0);
-    } else {
-        memcpy((char *) tensor->data + offset, data, size);
+        GGML_UNUSED(buffer);
+        return;
     }
-
+    size_t view_offs = 0;
+    if (const ggml_tensor * root = spacemit_packed_q6_q8_view_root(tensor, &view_offs)) {
+        const size_t root_size = ggml_nbytes(root);
+        GGML_ASSERT(view_offs <= root_size && offset <= root_size - view_offs &&
+                    size <= root_size - view_offs - offset);
+        auto ok = ggml_riscv64_spacemit_set_packed_q6_q8_slice(
+            const_cast<ggml_tensor *>(root), view_offs + offset, data, size);
+        GGML_ASSERT(ok == 0);
+        GGML_UNUSED(buffer);
+        return;
+    }
+    memcpy((char *) tensor->data + offset, data, size);
     GGML_UNUSED(buffer);
 }
 
@@ -913,9 +943,25 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
             ggml_riscv64_spacemit_unpack_tensor(tensor, logical_data.data(), logical_size);
             memcpy(data, logical_data.data() + offset, size);
         }
-    } else {
-        memcpy(data, (const char *) tensor->data + offset, size);
+        GGML_UNUSED(buffer);
+        return;
     }
+    size_t view_offs = 0;
+    if (const ggml_tensor * root = spacemit_packed_q6_q8_view_root(tensor, &view_offs)) {
+        const size_t root_size = ggml_nbytes(root);
+        GGML_ASSERT(view_offs <= root_size && offset <= root_size - view_offs &&
+                    size <= root_size - view_offs - offset);
+        if (view_offs == 0 && offset == 0 && size == root_size) {
+            ggml_riscv64_spacemit_unpack_tensor(root, data, root_size);
+        } else {
+            std::vector<uint8_t> root_data(root_size);
+            ggml_riscv64_spacemit_unpack_tensor(root, root_data.data(), root_size);
+            memcpy(data, root_data.data() + view_offs + offset, size);
+        }
+        GGML_UNUSED(buffer);
+        return;
+    }
+    memcpy(data, (const char *) tensor->data + offset, size);
     GGML_UNUSED(buffer);
 }
 
