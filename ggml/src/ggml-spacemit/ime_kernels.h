@@ -270,6 +270,13 @@ size_t gemm_i8i4_k256(a_pack          ap,
                       size_t          ldc);
 
 #if defined(RISCV64_SPACEMIT_IME2)
+void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
+                      const uint8_t * quant_b_data,
+                      float *         c_ptr,
+                      size_t          count_n,
+                      size_t          k_blks,
+                      size_t          ldc);
+
 void q6_compact_dot_tile(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks);
 #endif
 
@@ -294,6 +301,30 @@ size_t gemm_i8i5_k32(a_pack          ap,
                      size_t          count_n,
                      size_t          k_blks,
                      size_t          ldc);
+
+void pack_q4k_m4(uint8_t * data, size_t k_blks);
+
+size_t gemm_q4k_k256(a_pack          ap,
+                     size_t          blk_len,
+                     const uint8_t * quant_a_ptr,
+                     const uint8_t * quant_b_data,
+                     const uint8_t * quant_b_zp,
+                     float *         c_ptr,
+                     size_t          count_m,
+                     size_t          count_n,
+                     size_t          k_blks,
+                     size_t          ldc);
+
+size_t gemm_i8i4_k256_rows(a_pack           ap,
+                          size_t           blk_len,
+                          const uint8_t ** quant_a_ptr,
+                          const uint8_t *  quant_b_data,
+                          const uint8_t *  quant_b_zp,
+                          float **         c_ptr,
+                          size_t           count_m,
+                          size_t           count_n,
+                          size_t           k_blks,
+                          size_t           ldc);
 
 size_t gemm_i8i4_k32_rows(a_pack           ap,
                          size_t           blk_len,
@@ -384,6 +415,15 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                         size_t           count_n,
                                         size_t           ldc,
                                         bool             accumulate = false);
+
+// C += A * B for one K block; C holds the sum of the preceding K blocks.
+void gemm_kernel_f16f16f32_m16_vfwmadot_add(size_t           gemm_k,
+                                            const _Float16 * b_f16_k8,
+                                            const _Float16 * a_f16_k8,
+                                            float *          c_ptr,
+                                            size_t           count_m,
+                                            size_t           count_n,
+                                            size_t           ldc);
 
 // Pack row-major F16 rows into IME2 [K/8][panel rows][8] panels.
 void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,

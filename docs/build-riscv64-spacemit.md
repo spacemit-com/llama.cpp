@@ -17,9 +17,9 @@ prebuilt dependency, so `SPERT_DIR` must point at the extracted release tree (co
 and `lib/`), for example:
 
 ```bash
-wget https://github.com/spacemit-com/spine-runtime/releases/download/0.6.3/spine-runtime.riscv64.0.6.3.tar.gz
-tar xzf spine-runtime.riscv64.0.6.3.tar.gz
-export SPERT_DIR=${PWD}/spine-runtime.riscv64.0.6.3
+wget https://github.com/spacemit-com/spine-runtime/releases/download/0.7.5/spine-runtime.riscv64.0.7.5.tar.gz
+tar xzf spine-runtime.riscv64.0.7.5.tar.gz
+export SPERT_DIR=${PWD}/spine-runtime.riscv64.0.7.5
 ```
 
 The backend detects the IME (`.vmadot`) instructions your compiler supports and sets

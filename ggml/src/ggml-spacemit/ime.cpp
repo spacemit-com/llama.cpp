@@ -200,6 +200,11 @@ static gemm_path_i8 resolve_gemm_i8() {
             if constexpr (MOE && INTER_SIZE == 256) {
                 const auto hp_r1   = spacemit_kernels::rvv::quantize_a_i8_r1_hp;
                 const size_t hp_row = spacemit_kernels::q8_hp_blk_size(blk_len, true, true);
+                if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K>) {
+                    return { spacemit_kernels::ime2::gemm_q4k_k256, hp_r1,
+                             spacemit_kernels::rvv::quantize_a_i8_r4_hp_al, a_pack::r4_al, hp_row,
+                             spacemit_kernels::q8_hp_al_row_blk_size, spacemit_kernels::ime2::gemm_i8i4_k256_rows };
+                }
                 // A null zero-point pointer selects Q4_0's folded-nibble encoding.
                 return { spacemit_kernels::ime2::gemm_i8i4_k256, hp_r1,
                          spacemit_kernels::rvv::quantize_a_i8_r4_hp_al, a_pack::r4_al, hp_row,
@@ -521,6 +526,183 @@ private:
         return false;
     }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    // K3 estimates for the critical worker. Time is in ns unless marked ps.
+    struct q8_ime2_cost_model {
+        static constexpr int64_t bytes_per_kib                = 1024;
+        static constexpr int64_t half_ns_per_ns               = 2;
+        static constexpr int64_t ps_per_ns                    = 1000;
+        static constexpr int64_t excess_bytes_per_ns          = 32;
+        static constexpr int64_t pair_barrier_ns              = 109;
+
+        static constexpr int64_t tg_quant_ns_per_k32          = 64;
+        static constexpr int64_t tg_copy_ns_per_k32           = 283;
+        static constexpr int64_t tg_dot_ns_per_k32            = 52;
+        static constexpr int64_t tg_dot_fixed_ns              = 30;
+        static constexpr int64_t tg_direct_ns_per_k32         = 314;
+        static constexpr int64_t tg_direct_fixed_ns           = 90;
+        static constexpr int64_t tg_launch_ns                 = 190;
+        static constexpr int64_t tg_startup_fixed_ns          = 1600;
+        static constexpr int64_t tg_startup_ns_per_k32        = 35;
+        static constexpr int64_t tg_overlap_ns_per_k32        = 1;
+        static constexpr int64_t tg_burst_bytes               = 32 * bytes_per_kib;
+
+        static constexpr int64_t pp_quant_ns_per_k32          = 36;
+        static constexpr int64_t pp_tcm_ns_per_k32            = 86;
+        static constexpr int64_t pp_direct_half_ns_per_k32    = 197;
+        static constexpr int64_t pp_dot_fixed_ns              = 120;
+        static constexpr int64_t pp_scan_ns_per_k32           = 26;
+        static constexpr int64_t pp_copy_fixed_ns             = 610;
+        static constexpr int64_t pp_copy_ps_per_byte          = 90;
+        static constexpr int64_t pp_extra_stream_ps_per_byte  = 12;
+        static constexpr int64_t pp_startup_ns_per_stream     = 12000;
+        static constexpr int64_t pp_burst_bytes               = 256 * bytes_per_kib;
+    };
+
+    struct q8_ime2_plan {
+        static constexpr int64_t gemv_rows    = 1;
+        static constexpr int64_t workers      = 8;
+        static constexpr int64_t kernel_rows  = 8;
+        static constexpr int64_t panel_cols   = 32;
+        static constexpr int64_t shared_a     = 0;
+        static constexpr int64_t unsplit_n    = 1;
+
+        int64_t n_parts       = unsplit_n;
+        int64_t tile_m        = shared_a;  // Use the shared activation workspace until a private tile is selected.
+        int64_t tile_n        = panel_cols;
+        bool    direct_b      = false;
+        bool    overlap_first = false;
+        bool    overlap_tail  = false;
+    };
+
+    static __attribute__((noinline)) q8_ime2_plan plan_q8_ime2(
+            int64_t m, int64_t n, int64_t k_blocks, int64_t nth,
+            int64_t a_stride, int64_t b_stride, int64_t workspace, int64_t tcm) {
+        using model = q8_ime2_cost_model;
+        constexpr int64_t panel        = q8_ime2_plan::panel_cols;
+        constexpr int64_t growth       = 2;
+        constexpr int     single_panel = 1;
+        const int64_t wave        = nth * panel;
+        const int64_t panel_bytes = panel * b_stride;
+        q8_ime2_plan plan;
+        if (nth != q8_ime2_plan::workers || tcm <= 0 || n <= 0 || k_blocks <= 0) {
+            return plan;
+        }
+
+        if (m == q8_ime2_plan::gemv_rows) {
+            if (workspace > tcm) {
+                return plan;
+            }
+            const int64_t available = tcm - workspace;
+            if (n % wave != 0) {
+                plan.overlap_tail  = n > wave && n < wave + panel && panel_bytes <= available;
+                plan.overlap_first = plan.overlap_tail;
+                return plan;
+            }
+
+            const int64_t panels  = n / wave;
+            const int64_t quant   = model::tg_quant_ns_per_k32 * spacemit_kernels::div_round_up(k_blocks, nth);
+            const int64_t copy    = model::tg_copy_ns_per_k32 * k_blocks;
+            const int64_t dot     = model::tg_dot_ns_per_k32 * k_blocks + model::tg_dot_fixed_ns;
+            const int64_t stream  = panels * std::max(copy, dot);
+            const int64_t startup = model::tg_startup_fixed_ns + dot + model::tg_startup_ns_per_k32 * k_blocks;
+            int64_t best = quant + panels * (model::tg_direct_ns_per_k32 * k_blocks + model::tg_direct_fixed_ns);
+            plan.direct_b = true;
+            if (panel_bytes > available) {
+                return plan;
+            }
+
+            // One worker per pair quantizes while its partner stages the first panel.
+            constexpr int64_t workers_per_pair = 2;
+            constexpr int64_t panels_per_sync  = 2;
+            const int64_t waits   = spacemit_kernels::div_round_up(panels, panels_per_sync);
+            const int64_t overlap = std::max(workers_per_pair * quant, copy) + stream - copy + startup +
+                                    panels * (model::tg_launch_ns + model::tg_overlap_ns_per_k32 * k_blocks) +
+                                    waits * model::pair_barrier_ns;
+            if (overlap < best) {
+                best = overlap;
+                plan = { q8_ime2_plan::unsplit_n, q8_ime2_plan::shared_a, panel, false, true };
+            }
+
+            const int64_t burst = std::max<int64_t>(model::tg_burst_bytes, panel_bytes);
+            constexpr int64_t round_ns = model::tg_launch_ns + model::pair_barrier_ns;
+            int64_t rounds = panels;
+            for (int64_t width = single_panel; ; width *= growth) {
+                const int64_t extra = std::max<int64_t>(0, width * panel_bytes - burst);
+                const int64_t cost  = quant + stream + startup + (width - single_panel) * copy +
+                                      rounds * (round_ns + extra / model::excess_bytes_per_ns);
+                if (cost < best) {
+                    best = cost;
+                    plan = { q8_ime2_plan::unsplit_n, q8_ime2_plan::shared_a, width * panel };
+                }
+                if (rounds % growth != 0 || growth * width * panel_bytes > available ||
+                    width * copy >= (rounds / growth) * round_ns) {
+                    break;
+                }
+                rounds /= growth;
+            }
+            return plan;
+        }
+
+        constexpr int64_t mr               = q8_ime2_plan::kernel_rows;
+        constexpr int64_t max_tile_m       = 64;
+        constexpr int64_t direct_a_divisor = 2;
+        constexpr int     direct_width     = 0;
+        constexpr int     double_panel     = 2;
+        constexpr int     quad_panel       = 4;
+        if (m % (nth * mr) != 0 || m <= 0) {
+            return plan;
+        }
+
+        const int64_t rows   = m / nth;
+        const int64_t panels = spacemit_kernels::div_round_up(n, panel);
+        const int64_t calls  = (rows / mr) * panels;
+        int64_t best = INT64_MAX;
+        for (int64_t n_parts = q8_ime2_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
+            const int64_t local_m = rows * n_parts;
+            for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
+                const bool    direct = width == direct_width;
+                const int64_t tile_n = direct ? panel : width * panel;
+                if (direct ? n_parts != q8_ime2_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
+                    continue;
+                }
+                const int64_t b_bytes = width * panel_bytes;
+                if (mr * a_stride + b_bytes > tcm) {
+                    continue;
+                }
+                const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
+                int64_t tile_m = mr;
+                while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
+                    tile_m *= growth;
+                }
+                const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
+                const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
+                int64_t cost;
+                if (direct) {
+                    const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
+                    cost = quant + calls * (dot + model::pp_dot_fixed_ns) + sweeps * model::pp_scan_ns_per_k32 * k_blocks;
+                } else {
+                    const int64_t burst  = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
+                    const int64_t excess = std::max<int64_t>(0, b_bytes - burst);
+                    const int64_t extra_streams = n_parts - q8_ime2_plan::unsplit_n;
+                    const int64_t ps_per_byte = model::pp_copy_ps_per_byte + model::pp_extra_stream_ps_per_byte * extra_streams;
+                    const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
+                                         excess / model::excess_bytes_per_ns;
+                    const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
+                    const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
+                    cost = quant + calls * dot + startup + sweeps / width * copy;
+                }
+                if (cost < best) {
+                    best = cost;
+                    plan = { n_parts, tile_m, tile_n, direct };
+                }
+            }
+        }
+        return plan;
+    }
+#endif
+
+    // Other layouts and incomplete row groups retain the generic tiling paths.
     void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * op) const {
         constexpr size_t a_blk_len = INTER_SIZE;
         constexpr size_t b_blk_len = INTER_SIZE;
@@ -590,13 +772,91 @@ private:
         GGML_ASSERT(barrier_idx < static_cast<int64_t>(spine_init_barrier_count));
         spine_barrier_t * cur_barrier = &global_spine_env_info.init_barrier[barrier_idx];
 
+        bool    direct_decode = false;
+        bool    overlap_first = false;
+        bool    overlap_tail  = false;
+        int64_t staged_n_cols = NB_COLS;
+#if defined(RISCV64_SPACEMIT_IME2)
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> &&
+                      NB_COLS == q8_ime2_plan::panel_cols && INTER_SIZE == QK8_0) {
+            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && nth == q8_ime2_plan::workers &&
+                quantize_a_i8_r4 && tcm_buffer != nullptr) {
+                const auto plan = plan_q8_ime2(gemm_m, gemm_n, b_k_blks, nth, row_stride_a, row_stride_b,
+                                               gemm_workspace_size, tcm_buffer_size);
+                if (plan.tile_m != q8_ime2_plan::shared_a) {
+                    const bool direct_b   = plan.direct_b;
+                    const int64_t n_parts = plan.n_parts;
+                    const int64_t rows    = gemm_m / (nth / n_parts);
+                    const int64_t tile_m  = plan.tile_m;
+                    const int64_t tile_n  = plan.tile_n;
+                    const int64_t a_bytes = tile_m * row_stride_a;
+                    const int64_t b_bytes = direct_b ? 0 : tile_n * row_stride_b;
+                    // Direct tiles share the same N32 panel across workers. Only packed activations occupy TCM.
+                    auto * a = static_cast<uint8_t *>(tcm_buffer);
+                    auto * b = a + a_bytes;
+                    const int64_t n0 = ith % n_parts * tile_n;
+                    const int64_t m0 = ith / n_parts * (direct_b ? tile_m : rows);
+                    const int64_t step = direct_b ? nth : 1;
+                    for (int64_t offset = 0; offset < rows; offset += tile_m) {
+                        const int64_t m = m0 + offset * step;
+                        for (int64_t i = 0; i < tile_m; i += row_align) {
+                            const float * x = feature + (m + i) * gemm_k;
+                            spacemit_kernels::rvv::quantize_q8_0_m4(x, gemm_k, a + i * row_stride_a);
+                        }
+                        for (int64_t n = n0; n < gemm_n; n += n_parts * tile_n) {
+                            const int64_t count = std::min(tile_n, gemm_n - n);
+                            const uint8_t * panel = static_cast<const uint8_t *>(w_data) + n * row_stride_b;
+                            if (!direct_b) {
+                                spacemit_kernels::rvv::memcpy1d(b, panel, b_bytes);
+                                panel = b;
+                            }
+                            for (int64_t i = 0; i < tile_m; i += q8_ime2_plan::kernel_rows) {
+                                spacemit_kernels::ime2::gemm_i8i8_m8_k32(a + i * row_stride_a, panel,
+                                                                        output + (m + i) * gemm_n + n, count, b_k_blks, gemm_n);
+                            }
+                        }
+                    }
+                    return;
+                }
+                direct_decode = plan.direct_b;
+                overlap_first = plan.overlap_first;
+                overlap_tail  = plan.overlap_tail;
+                staged_n_cols = plan.tile_n;
+            }
+        }
+#endif
+
         if (gemm_m == 1) {
             const int64_t blk_stride_1row =
                 q8_al_layout() ? (int64_t) spacemit_kernels::q8_blk_size(a_blk_len, true) : block_stride_a;
-            int task_per_thread = spacemit_kernels::div_round_up(a_k_blks, nth);
-            int a_blk_start     = ith * task_per_thread;
-            int a_blk_end       = std::min(a_blk_start + task_per_thread, (int) a_k_blks);
-            if (a_blk_start < a_blk_end) {
+            // Even workers stage the first weight panels while the odd workers quantize disjoint K blocks.
+            const int nquant          = overlap_first ? nth / 2 : nth;
+            const int iquant          = overlap_first ? ith / 2 : ith;
+            const int task_per_thread = spacemit_kernels::div_round_up(a_k_blks, nquant);
+            const int a_blk_start     = iquant * task_per_thread;
+            const int a_blk_end       = std::min(a_blk_start + task_per_thread, (int) a_k_blks);
+            if (overlap_first && ith % 2 == 0) {
+                const int64_t bytes = per_nb_cols_wsize;
+                const int64_t panel = overlap_tail && ith == 0 ? nth : ith;
+                auto *       dst = static_cast<uint8_t *>(tcm_buffer) + gemm_workspace_size;
+                const auto * src = static_cast<const uint8_t *>(w_data) + panel * bytes;
+                // q8_0x32_lane_arrange stores each group of eight columns as
+                // two K16 halves. Include the entire first half and the valid
+                // lanes of the second. Preserve the full K32 pitch for GEMV.
+                constexpr size_t lanes = 8;
+                constexpr size_t half_k = QK8_0 / 2;
+                const size_t tail = overlap_tail && ith == 0 ? gemm_n - nth * NB_COLS : 0;
+                const size_t used = NB_COLS * sizeof(ggml_fp16_t) + (lanes + tail) * half_k;
+                if (tail && tail <= lanes && used <= __riscv_vsetvlmax_e8m2()) {
+                    const int64_t pitch = bytes / b_k_blks;
+                    for (int64_t i = 0; i < b_k_blks; ++i) {
+                        const auto data = __riscv_vle8_v_u8m2(src + i * pitch, used);
+                        __riscv_vse8_v_u8m2(dst + i * pitch, data, used);
+                    }
+                } else {
+                    spacemit_kernels::rvv::memcpy1d(dst, src, bytes);
+                }
+            } else if (a_blk_start < a_blk_end) {
                 quantize_a_i8_r1(a_blk_len, feature + a_blk_start * a_blk_len, (a_blk_end - a_blk_start) * a_blk_len,
                                   quant_a_buffer + a_blk_start * blk_stride_1row);
             }
@@ -625,6 +885,44 @@ private:
         }
 
         ctx.sync();
+
+        if (overlap_first || direct_decode) {
+            auto * a = static_cast<uint8_t *>(tcm_buffer);
+            auto * b = a + gemm_workspace_size;
+            spacemit_kernels::rvv::memcpy1d(a, quant_a_buffer, gemm_workspace_size);
+            const bool odd = ith % 2 != 0;
+            const int64_t panel_bytes = NB_COLS * row_stride_b;
+            if (overlap_tail) {
+                // Worker 0 stages the padded ninth panel and writes only the valid tail columns.
+                if (ith == 0) {
+                    const int64_t tail = nth * NB_COLS;
+                    gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, b, nullptr, output + tail, 1, gemm_n - tail, b_k_blks, gemm_n);
+                }
+                const auto * panel = odd || ith == 0 ? static_cast<const uint8_t *>(w_data) + ith * panel_bytes : b;
+                gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, panel, nullptr, output + ith * NB_COLS, 1, NB_COLS, b_k_blks, gemm_n);
+                return;
+            }
+            const int64_t panels = gemm_n / (nth * NB_COLS);
+            for (int64_t i = 0; i < panels; ++i) {
+                const int64_t n = (i * nth + ith) * NB_COLS;
+                const auto * panel = static_cast<const uint8_t *>(w_data) + n * row_stride_b;
+                if (overlap_first) {
+                    if (i != 0 || odd) {
+                        spacemit_kernels::rvv::memcpy1d(b, panel, panel_bytes);
+                    }
+                    panel = b;
+                }
+                const bool sync_pair = overlap_first && i % 2 == 0;
+                if (sync_pair && odd) {
+                    spine_barrier_wait(cur_barrier);
+                }
+                gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, panel, nullptr, output + n, 1, NB_COLS, b_k_blks, gemm_n);
+                if (sync_pair && !odd) {
+                    spine_barrier_wait(cur_barrier);
+                }
+            }
+            return;
+        }
 
         const int64_t gemm_m_stride     = gemm_n / gemm_m > 64 ? gemm_m : 16;
         const int64_t gemm_m_blocked    = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
@@ -668,7 +966,6 @@ private:
                 }
             }
         } else if (tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size) {
-            constexpr int64_t staged_n_cols = NB_COLS;
             const int64_t staged_b_bytes = staged_n_cols * row_stride_b;
             uint8_t * a_row = quant_a_buffer;
             uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
@@ -678,8 +975,7 @@ private:
             }
             uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
 
-            // Direct IME-from-DRAM GEMV path, decode only (gemm_m == 1), q4_0 only:
-            // q8_0 always loses to the staged TCM path here.
+            // Direct IME-from-DRAM GEMV for Q4_0.
             if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> && INTER_SIZE == 256 && NB_COLS == 32) {
                 if (gemm_m == 1 && a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
@@ -849,8 +1145,16 @@ private:
         if (!path.kernel) {
             GGML_ABORT("no kernel implementation found for the block type");
         }
-        const auto & gemm_kernel        = path.kernel;
-        const auto & gemm_rows_kernel_m2 = path.gemm_rows;
+        // A single token can still form an M4 group through repeated expert IDs.
+        const bool use_q4k_prepack = ne12 != 1;
+        auto gemm_kernel         = path.kernel;
+        auto gemm_rows_kernel_m2 = path.gemm_rows;
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256) {
+            if (!use_q4k_prepack) {
+                gemm_kernel         = spacemit_kernels::ime2::gemm_i8i4_k256;
+                gemm_rows_kernel_m2 = nullptr;
+            }
+        }
         const auto & quantize_a_i8_r1   = path.quantize_a_r1;
         const auto & quantize_a_i8_r4   = path.quantize_a_r4;
         const auto   a_pack_r4          = path.ap_r4;
@@ -881,6 +1185,10 @@ private:
                        !skip_m8_tail_padding;
         }
 
+        // Down projection has one input row per route. Full groups are packed
+        // directly from FP32. Only the ungrouped rows need the r1 format.
+        const bool tails_only = std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256 &&
+                                quantize_a_i8_r4 && ne01 % 32 == 0 && ne11 == n_ids && ne11 > 1 && ne12 > 1;
         if (!pad8_all && ne11 == 1) {
             for (int64_t ii = ith; ii < ne12 * a_k_blks; ii += nth) {
                 int64_t i12       = ii / a_k_blks;
@@ -888,7 +1196,7 @@ private:
                 quantize_a_i8_r1(a_blk_len, (float *) ((char *) src1->data + i12 * nb12) + ak_blk_id * a_blk_len,
                                   a_blk_len, quant_a_buffer + i12 * nbw2 + ak_blk_id * block_stride_a);
             }
-        } else if (!pad8_all) {
+        } else if (!pad8_all && !tails_only) {
             for (int64_t ii = ith; ii < ne12 * ne11; ii += nth) {
                 int64_t i12 = ii / ne11;
                 int64_t i11 = ii % ne11;
@@ -1013,12 +1321,36 @@ private:
 
         ctx.sync();
 
-        if (use_m4 && m4_n_groups[0] > 0) {
+        if (tails_only) {
+            for (int64_t vi = ith; vi < valid_ep_count[0]; vi += nth) {
+                const int64_t expert = valid_matrix_row_counts[vi];
+                const int64_t rows   = matrix_row_counts[expert];
+                for (int64_t r = rows - rows % 4; r < rows; ++r) {
+                    const mmid_row_mapping rm = MMID_MATRIX_ROW(expert, r);
+                    const auto * src = (const float *) ((const char *) src1->data + rm.i1 * nb11 + rm.i2 * nb12);
+                    quantize_a_i8_r1(a_blk_len, src, ne10, quant_a_buffer + rm.i1 * nbw1 + rm.i2 * nbw2);
+                }
+            }
+        }
+        if (use_m4 && (m4_n_groups[0] > 0 || tails_only)) {
             const int64_t n_groups = m4_n_groups[0];
             for (int64_t gi = ith; gi < n_groups; gi += nth) {
                 const int     cur_a = m4_groups[3 * gi + 0];
                 const int64_t r0    = m4_groups[3 * gi + 1];
                 const int     nr    = m4_groups[3 * gi + 2];
+                if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256) {
+                    const float * rows[4];
+                    for (int r = 0; r < 4; ++r) {
+                        const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + r);
+                        rows[r] = (const float *) ((const char *) src1->data + (rm.i1 % ne11) * nb11 + rm.i2 * nb12);
+                    }
+                    auto * out = m4_quant + m4_expert_offset[cur_a] + r0 * nbw1_m4;
+                    spacemit_kernels::rvv::quantize_a_i8_r4_hp_rows(a_blk_len, rows, ne10, out);
+                    if (use_q4k_prepack) {
+                        spacemit_kernels::ime2::pack_q4k_m4(out, a_k_blks);
+                    }
+                    continue;
+                }
                 for (int r = 0; r < nr; ++r) {
                     const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + r);
                     const float * src = (const float *) ((const char *) src1->data + (rm.i1 % ne11) * nb11 + rm.i2 * nb12);
@@ -1126,9 +1458,24 @@ private:
                 }
             }
         } else {
+            const bool q4k = std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256 && use_m4;
+            const bool split_experts = q4k && nth == 8 && ne01 % (nth * NB_COLS) == 0 &&
+                                       ne12 >= 16 && valid_ep_count_t >= 16 && n_as >= 16;
+            int64_t load[2] = {};
             for (int64_t valid_id = ith_es; valid_id < valid_ep_count_t; valid_id += nth_es) {
                 const int64_t cur_a = valid_matrix_row_counts[valid_id];
                 const int64_t cne1  = matrix_row_counts[cur_a];
+
+                if (split_experts) {
+                    // Two interleaved teams split N independently. Charge each panel load and the M4/M2/M1 calls.
+                    const int team = load[0] <= load[1] ? 0 : 1;
+                    load[team] += 3 + 4 * (cne1 / 4) + 3 * (cne1 % 4 / 2) + 2 * (cne1 % 2);
+                    if (ith % 2 != team) {
+                        continue;
+                    }
+                    nth_n = nth / 2;
+                    ith_n = ith / 2;
+                }
 
                 int64_t src1_cur_start = 0;
                 int64_t src1_cur_end   = cne1;
@@ -1333,10 +1680,201 @@ static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
 }
 #endif
 
+// A worker owns whole output rows so different cores never interleave channel writes.
+static void forward_im2col_3x3(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * x = op->src[1];
+    const int64_t ow = op->ne[1];
+    const int64_t oh = op->ne[2];
+    const int64_t rows = oh * op->ne[3];
+    const int64_t begin = rows * ctx.ith / ctx.nth;
+    const int64_t end = rows * (ctx.ith + 1) / ctx.nth;
+    for (int64_t row = begin; row < end; ++row) {
+        const int64_t y = 2 * (row % oh) - 1;
+        const char * batch = (const char *) x->data + (row / oh) * x->nb[3];
+        auto * dst = (_Float16 *) op->data + row * ow * op->ne[0];
+        for (int64_t c = 0; c < x->ne[2]; ++c) {
+            for (int ky = 0; ky < 3; ++ky) {
+                auto * tap = dst + c * 9 + ky * 3;
+                if (y + ky < 0 || y + ky >= x->ne[1]) {
+                    for (int64_t i = 0; i < ow; ++i) {
+                        auto * out = tap + i * op->ne[0];
+                        out[0] = out[1] = out[2] = 0;
+                    }
+                    continue;
+                }
+                const float * in = (const float *) (batch + c * x->nb[2] + (y + ky) * x->nb[1]);
+                for (int64_t i = 0; i < ow; ++i) {
+                    auto * out = tap + i * op->ne[0];
+                    out[0] = i > 0 ? (_Float16) in[2*i - 1] : 0;
+                    out[1] = (_Float16) in[2*i];
+                    out[2] = 2*i + 1 < x->ne[0] ? (_Float16) in[2*i + 1] : 0;
+                }
+            }
+        }
+    }
+}
+
+#if defined(RISCV64_SPACEMIT_IME2)
+static bool dense_f16_pair_supported(const ggml_tensor * op) {
+    const ggml_tensor * x = op->src[0];
+    const ggml_tensor * w = op->src[1];
+    if (!global_spine_env_info.use_ime2 || global_spine_env_info.vlen != 128 ||
+        !x || !w || x->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F16 ||
+        op->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(x) || !ggml_is_matrix(w) || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(op) || x->ne[0] != w->ne[0]) {
+        return false;
+    }
+    // Bound scratch space for the shared M panels and one N panel per worker.
+    const int64_t k = x->ne[0];
+    return k > 0 && k <= 8192 && (k == 9 || k % 8 == 0) &&
+           w->ne[1] > 0 && w->ne[1] <= 1024 && w->ne[1] % 16 == 0 && x->ne[1] >= 32;
+}
+
+// Row-major F16 rows into one [depth/8][panel][8] panel, two 64-bit words per K8 group.
+static void pack_f16_rows_k8(_Float16 * dst, const char * src, size_t row_bytes, int rows, int depth, int panel) {
+    const size_t step = (size_t) panel * 2;
+    for (int r = 0; r < rows; ++r) {
+        const char * in  = src + r * row_bytes;
+        uint64_t *   out = (uint64_t *) dst + r * 2;
+        for (int k = 0; k < depth; k += 8, in += 16, out += step) {
+            memcpy(out, in, 16);
+        }
+    }
+}
+
+// Columns [k0, k0 + kb) of rows [start, start + rows) as one zero-padded [kb/8][panel][8] panel.
+static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t start, int rows, int panel,
+                           int64_t k0, int64_t kb) {
+    const char * data = (const char *) src->data + start * src->nb[1];
+    if (rows != panel || src->ne[0] == 9) {
+        memset(dst, 0, panel * GGML_PAD(kb, 8) * sizeof(_Float16));
+    }
+    if (src->ne[0] == 9) {
+        // The first single-channel 3x3 convolution needs one padded K8 block.
+        for (int r = 0; r < rows; ++r) {
+            const auto * in = (const _Float16 *) (data + r * src->nb[1]);
+            memcpy(dst + r * 8, in, 8 * sizeof(_Float16));
+            dst[(panel + r) * 8] = in[8];
+        }
+        return;
+    }
+    pack_f16_rows_k8(dst, data + k0 * sizeof(_Float16), src->nb[1], rows, (int) kb, panel);
+}
+
+// K extent of one block: the packed rows of all M panels, m_pad * kc F16, fit the L2 of a core cluster.
+// A multiple of 72 keeps whole groups of eight 3x3 input channels together.
+static int64_t dense_f16_k_block(int64_t k, int64_t m_pad) {
+    if (k % 8 != 0) {
+        return k;
+    }
+    int64_t kc = 416 * 1024 / (int64_t) (m_pad * sizeof(_Float16));
+    kc = kc >= 72 ? kc / 72 * 72 : std::max<int64_t>(8, kc / 8 * 8);
+    return kc * 3 / 2 >= k ? k : kc;
+}
+
+// Packed M panels, then one N panel and one [m][32] result tile per worker.
+static size_t dense_f16_work_size(int n_threads, int64_t m, int64_t k) {
+    const int64_t m_pad = GGML_PAD(m, 16);
+    return 127 + (size_t) m_pad * k * sizeof(_Float16) +
+           (size_t) n_threads * (32 * k * sizeof(_Float16) + m_pad * 32 * sizeof(float));
+}
+
+// One K block at a time. A worker owns a range of N32 panels and keeps the F32 sums of a few of them
+// in [panel][m][32] tiles of its TCM, so each strided output row is written once.
+static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, const _Float16 * a, int64_t k, int64_t kc) {
+    const ggml_tensor * x     = op->src[0];
+    const int64_t       n     = op->ne[0];
+    const int64_t       m     = op->ne[1];
+    const int64_t       m_pad = GGML_PAD(m, 16);
+    const size_t b_bytes    = (size_t) 32 * kc * sizeof(_Float16);
+    const size_t tile_bytes = (size_t) m_pad * 32 * sizeof(float);
+    char *  scratch = (char *) (a + m_pad * k) + ctx.ith * (32 * k * sizeof(_Float16) + tile_bytes);
+    int64_t nb      = 1;
+    if (ctx.shared.data && ctx.shared.size >= b_bytes + tile_bytes) {
+        scratch = (char *) ctx.shared.data;
+        nb      = (ctx.shared.size - b_bytes) / tile_bytes;
+    } else {
+        GGML_ASSERT((uintptr_t) (scratch + b_bytes + tile_bytes) <= (uintptr_t) ctx.workspace + ctx.workspace_size);
+    }
+    auto * b     = (_Float16 *) scratch;
+    auto * tiles = (float *) (scratch + b_bytes);
+    const int64_t panels = (n + 31) / 32;
+    const int64_t p_end  = panels * (ctx.ith + 1) / ctx.nth;
+    for (int64_t p = panels * ctx.ith / ctx.nth; p < p_end; p += nb) {
+        const int64_t count = std::min(nb, p_end - p);
+        for (int64_t k0 = 0; k0 < k; k0 += kc) {
+            const int64_t kb = std::min(kc, k - k0);
+            for (int64_t q = 0; q < count; ++q) {
+                const int64_t j = (p + q) * 32;
+                pack_f16_panel(b, x, j, (int) std::min<int64_t>(32, n - j), 32, k0, kb);
+                float * tile = tiles + q * m_pad * 32;
+                for (int64_t i = 0; i < m; i += 16) {
+                    // packed A is [k/8][16][8] per M panel: 16 F16 per unit of K
+                    const _Float16 * ai   = a + i * k + k0 * 16;
+                    const size_t     rows = (size_t) std::min<int64_t>(16, m - i);
+                    if (k0 == 0) {
+                        spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
+                            kb, b, const_cast<_Float16 *>(ai), tile + i * 32, rows, 32, 32);
+                    } else {
+                        spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot_add(kb, b, ai, tile + i * 32, rows, 32, 32);
+                    }
+                }
+            }
+        }
+        for (int64_t q = 0; q < count; ++q) {
+            const int64_t j     = (p + q) * 32;
+            const size_t  bytes = (size_t) std::min<int64_t>(32, n - j) * sizeof(float);
+            const float * tile  = tiles + q * m_pad * 32;
+            for (int64_t i = 0; i < m; ++i) {
+                memcpy((float *) op->data + i * n + j, tile + i * 32, bytes);
+            }
+        }
+    }
+}
+
+static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * x     = op->src[0];
+    const int64_t       k     = GGML_PAD(x->ne[0], 8);
+    const int64_t       n     = op->ne[0];
+    const int64_t       m     = op->ne[1];
+    const int64_t       m_pad = GGML_PAD(m, 16);
+    auto * a = (_Float16 *) GGML_PAD((uintptr_t) ctx.workspace, 128);
+    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
+        pack_f16_panel(a + i * k, op->src[1], i, (int) std::min<int64_t>(16, m - i), 16, 0, op->src[1]->ne[0]);
+    }
+    ctx.sync();
+    const int64_t kc = dense_f16_k_block(k, m_pad);
+    if (kc < k) {
+        dense_f16_blocked(ctx, op, a, k, kc);
+        return;
+    }
+    auto * b = a + (m_pad + 32 * ctx.ith) * k;
+    GGML_ASSERT((uintptr_t) (b + 32 * k) <= (uintptr_t) ctx.workspace + ctx.workspace_size);
+    for (int64_t j = ctx.ith * 32; j < n; j += ctx.nth * 32) {
+        const int cols = (int) std::min<int64_t>(32, n - j);
+        pack_f16_panel(b, x, j, cols, 32, 0, x->ne[0]);
+        for (int64_t i = 0; i < m; i += 16) {
+            spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
+                k, b, a + i * k, (float *) op->data + i * n + j, (size_t) std::min<int64_t>(16, m - i), cols, n);
+        }
+    }
+}
+#endif
+
 class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         switch (op->op) {
+            case GGML_OP_TOP_K:
+                size = n_threads * GGML_PAD(op->src[0]->ne[0] * sizeof(int32_t), 64);
+                return true;
             case GGML_OP_MUL_MAT:
+#if defined(RISCV64_SPACEMIT_IME2)
+                if (dense_f16_pair_supported(op)) {
+                    size = dense_f16_work_size(n_threads, op->ne[1], GGML_PAD(op->src[0]->ne[0], 8));
+                    return true;
+                }
+#endif
                 if (op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32) {
                     const auto * traits = ggml_get_type_traits_cpu(op->src[0]->type);
                     if (traits && traits->vec_dot) {
@@ -1404,7 +1942,22 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
     bool compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) const override {
         switch (op->op) {
+            case GGML_OP_TOP_K:
+                spacemit_kernels::scalar::forward_top_k_f32(ctx, op);
+                return true;
+            case GGML_OP_LIGHTNING_INDEXER:
+                spacemit_kernels::scalar::forward_lightning_indexer_f32(ctx, op);
+                return true;
+            case GGML_OP_IM2COL:
+                forward_im2col_3x3(ctx, op);
+                return true;
             case GGML_OP_MUL_MAT:
+#if defined(RISCV64_SPACEMIT_IME2)
+                if (dense_f16_pair_supported(op)) {
+                    forward_dense_f16_pair(ctx, op);
+                    return true;
+                }
+#endif
                 if (op->src[0]->type == GGML_TYPE_F16 &&
                     op->src[1]->type == GGML_TYPE_F32 &&
                     op->src[0]->nb[0] == sizeof(_Float16) &&
@@ -1440,6 +1993,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     default:
                         GGML_ABORT("fatal error");
                 }
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+                spacemit_kernels::rvv::forward_hc_f32(ctx, op);
+                return true;
             case GGML_OP_ADD:
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
@@ -1494,12 +2051,19 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 }
                 return false;
             case GGML_OP_UNARY:
+                if (!ggml_is_contiguous(op->src[0])) {
+                    spacemit_kernels::rvv::forward_unary_strided_f32(ctx, op);
+                    return true;
+                }
                 switch (ggml_get_unary_op(op)) {
                     case GGML_UNARY_OP_TANH:
                         spacemit_kernels::rvv::forward_unary_tanh_f32(ctx, op);
                         return true;
                     case GGML_UNARY_OP_GELU:
                         spacemit_kernels::rvv::forward_unary_gelu_f32(ctx, op);
+                        return true;
+                    case GGML_UNARY_OP_GELU_ERF:
+                        spacemit_kernels::rvv::forward_unary_gelu_erf_f32(ctx, op);
                         return true;
                     case GGML_UNARY_OP_SILU:
                         spacemit_kernels::rvv::forward_unary_silu_f32(ctx, op);
@@ -1575,6 +2139,12 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 {
                     const ggml_tensor * src0 = op->src[0];
                     if (ggml_nelements(op) == 0) {
+                        return true;
+                    }
+                    if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_I32 &&
+                        ggml_is_contiguous(op) && ggml_is_contiguous(src0) &&
+                        ggml_nelements(src0) == ggml_nelements(op)) {
+                        spacemit_kernels::rvv::forward_cpy_i32_to_f32(ctx, op);
                         return true;
                     }
                     if (spacemit_cpy_dense_transpose_supported(op)) {
@@ -1688,6 +2258,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     const int32_t dim = ggml_get_op_params_i32(op, 0);
                     if (dim == 0 && op->type == op->src[0]->type) {
                         switch (op->src[0]->type) {
+                            case GGML_TYPE_I32:
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_concat<int32_t>(ctx, op);
                                 return true;
@@ -1707,7 +2278,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 spacemit_kernels::scalar::forward_l2_norm_f32(ctx, op);
                 return true;
             case GGML_OP_FILL:
-                spacemit_kernels::scalar::forward_fill_f32(ctx, op);
+                spacemit_kernels::scalar::forward_fill(ctx, op);
                 return true;
             case GGML_OP_CUMSUM:
                 spacemit_kernels::scalar::forward_cumsum_f32(ctx, op);
@@ -1749,6 +2320,9 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
         switch (node.opcode) {
+            case SPACEMIT_OP_GATED_RMS:
+                spacemit_kernels::rvv::forward_gated_rms_f32(ctx, node.node, node.fused[0], node.fused[1], node.fused[2]);
+                return true;
             case SPACEMIT_OP_RMS_NORM_MUL:
                 // out = rms_norm(x) * w in one pass; node.node = RMS_NORM, node.fused[0] = MUL
                 spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, node.node, node.fused[0]);
@@ -3383,6 +3957,12 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // They run at their original graph positions (see try_fuse_node); the allocator plans buffer
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
+        case SPACEMIT_OP_ADD_STREAMS:
+            spacemit_kernels::rvv::forward_add_streams_f32(ctx, node.node, node.fused[0]);
+            return true;
+        case SPACEMIT_OP_HC_POST_RMS:
+            spacemit_kernels::rvv::forward_hc_post_rms_f32(ctx, node.node, node.fused[0], node.fused[1]);
+            return true;
         case SPACEMIT_OP_SSM_CONV_PERSISTENT:
             spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
             return true;
@@ -3433,7 +4013,42 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
 
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
+        case GGML_OP_TOP_K:
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                op->src[0]->nb[0] == sizeof(float) && op->nb[0] == sizeof(int32_t) &&
+                op->src[0]->ne[0] > 0 && op->src[0]->ne[0] <= INT32_MAX &&
+                op->ne[0] >= 0 && op->ne[0] <= op->src[0]->ne[0]) {
+                return common;
+            }
+            break;
+        case GGML_OP_LIGHTNING_INDEXER:
+            if (op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F16 &&
+                op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && op->src[3]->nb[0] == sizeof(ggml_fp16_t) &&
+                op->nb[0] == sizeof(float) && op->src[0]->ne[0] <= INT32_MAX) {
+                return common;
+            }
+            break;
+        case GGML_OP_IM2COL: {
+            const ggml_tensor * w = op->src[0];
+            const ggml_tensor * x = op->src[1];
+            const int32_t * p = op->op_params;
+            if (w && x && w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == x->ne[2] &&
+                !ggml_is_empty(x) && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
+                p[0] == 2 && p[1] == 2 && p[2] == 1 && p[3] == 1 && p[4] == 1 && p[5] == 1 && p[6] == 1) {
+                return common;
+            }
+            break;
+        }
         case GGML_OP_MUL_MAT:
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (ggml::cpu::riscv64_spacemit::dense_f16_pair_supported(op)) {
+                return common;
+            }
+#endif
             if (op->src[0] && op->src[1] &&
                 (ggml_n_dims(op->src[0]) == 2 || (op->src[0]->type == GGML_TYPE_F32 && ggml_is_matrix(op->src[0]))) &&
                 op->src[1]->type == GGML_TYPE_F32) {
@@ -3472,6 +4087,31 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             }
             break;
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST: {
+            const bool pre = op->op == GGML_OP_DSV4_HC_PRE;
+            const auto * x = op->src[0];
+            const auto * y = op->src[1];
+            if (!x || !y || op->type != GGML_TYPE_F32 || x->type != op->type || y->type != op->type ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || !ggml_is_contiguous(op) ||
+                x->ne[0] != 2048 || y->ne[0] != x->ne[0] || y->ne[1] != 4 || y->ne[3] != 1) {
+                break;
+            }
+            if (pre) {
+                if (ggml_get_op_params_i32(op, 1) && ggml_are_same_shape(x, y) &&
+                    ggml_is_matrix(op) && op->ne[0] == x->ne[0] && op->ne[1] == x->ne[2]) {
+                    return common;
+                }
+            } else {
+                const auto * w = op->src[2];
+                if (!op->src[3] && w && w->type == op->type && ggml_is_matrix(w) && ggml_is_contiguous(w) &&
+                    w->ne[0] == 4 && w->ne[1] == y->ne[2] && ggml_is_matrix(x) &&
+                    x->ne[1] == y->ne[2] && ggml_are_same_shape(op, y)) {
+                    return common;
+                }
+            }
+            break;
+        }
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -3541,6 +4181,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             if (op->src[0] && ggml_nelements(op) == 0) {
                 return common;
             }
+            if (op->src[0] && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
+                ggml_nelements(op->src[0]) == ggml_nelements(op)) {
+                return common;
+            }
             if (spacemit_cpy_dense_transpose_supported(op)) {
                 return common;
             }
@@ -3607,7 +4252,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             break;
         case GGML_OP_CONCAT:
             if (op->src[0] && op->src[1] && ggml_get_op_params_i32(op, 0) == 0 &&
-                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_I32) &&
                 op->src[1]->type == op->src[0]->type && op->type == op->src[0]->type &&
                 op->nb[0] == ggml_type_size(op->type) &&
                 op->nb[1] == ggml_type_size(op->type) * (op->src[0]->ne[0] + op->src[1]->ne[0])) {
@@ -3615,9 +4260,17 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             }
             break;
         case GGML_OP_UNARY:
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op) &&
+                ggml_are_same_shape(op, op->src[0]) &&
+                (ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(op) == GGML_UNARY_OP_SILU)) {
+                return common;
+            }
             if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
                 (ggml_get_unary_op(op) == GGML_UNARY_OP_TANH    ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_GELU    ||
+                 (ggml_get_unary_op(op) == GGML_UNARY_OP_GELU_ERF && op->type == GGML_TYPE_F32 &&
+                  ggml_is_contiguous(op) && ggml_are_same_shape(op->src[0], op)) ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_SILU    ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_EXP     ||
                  ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID ||
@@ -3662,8 +4315,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             break;
         case GGML_OP_FILL:
-            if (op->src[0] && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16))
+            if (op->src[0] && op->type == op->src[0]->type &&
+                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                op->nb[0] == ggml_type_size(op->type)) {
                 return common;
+            }
             break;
         case GGML_OP_CUMSUM:
             if (op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32)
@@ -3767,9 +4423,44 @@ bool ggml_spacemit_get_work_size(int n_threads, const ggml_tensor * op, size_t *
     return traits != nullptr && traits->work_size(n_threads, op, *size);
 }
 
+static void mul_mat_apply_scale(ggml::spacemit::context & ctx, ggml_tensor * op, const ggml_tensor * scale) {
+    const ggml_tensor * ids = op->op == GGML_OP_MUL_MAT_ID ? op->src[2] : nullptr;
+    const bool per_channel = scale->ne[0] == op->ne[0] && (!ids || scale->ne[1] == op->src[0]->ne[2]);
+    const int64_t nr = ggml_nrows(op);
+    ctx.sync();
+    for (int64_t r = ctx.ith; r < nr; r += ctx.nth) {
+        const int64_t i1 = r % op->ne[1];
+        const int64_t i2 = r / op->ne[1] % op->ne[2];
+        const int64_t i3 = r / (op->ne[1] * op->ne[2]);
+        const char * s = (const char *) scale->data;
+        if (ids) {
+            const int32_t id = *(const int32_t *) ((const char *) ids->data + i1 * ids->nb[0] + i2 * ids->nb[1]);
+            if (id < 0) {
+                continue;
+            }
+            if (!ggml_is_scalar(scale)) {
+                s += id * (per_channel ? scale->nb[1] : scale->nb[0]);
+            }
+        }
+        float * dst = (float *) ((char *) op->data + i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
+        const size_t step = per_channel ? scale->nb[0] : 0;
+        for (int64_t i = 0; i < op->ne[0]; ++i) {
+            dst[i] *= *(const float *) (s + i * step);
+        }
+    }
+}
+
 bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const auto * traits = ggml_spacemit_get_tensor_traits(op);
-    return traits != nullptr && traits->compute_forward(ctx, op);
+    if (!traits || !traits->compute_forward(ctx, op)) {
+        return false;
+    }
+    if (op->op == GGML_OP_MUL_MAT && op->src[2]) {
+        mul_mat_apply_scale(ctx, op, op->src[2]);
+    } else if (op->op == GGML_OP_MUL_MAT_ID && op->src[3]) {
+        mul_mat_apply_scale(ctx, op, op->src[3]);
+    }
+    return true;
 }
 
 // Validate exact Q41/FP16 format identity, 2D layouts, bounded shapes and allocated byte ranges.
@@ -3789,6 +4480,9 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     }
     if (first->op != GGML_OP_MUL_MAT || second->op != GGML_OP_MUL_MAT) {
         FFN_REJECT("op not mul_mat");
+    }
+    if (first->src[2] || second->src[2]) {
+        FFN_REJECT("scaled projection");
     }
     if (!first->src[0] || !second->src[0] || !first->src[1]) {
         FFN_REJECT("null src");
