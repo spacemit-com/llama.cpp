@@ -1449,6 +1449,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     default:
                         GGML_ABORT("fatal error");
                 }
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+                spacemit_kernels::rvv::forward_hc_f32(ctx, op);
+                return true;
             case GGML_OP_ADD:
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
@@ -3397,6 +3401,9 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     // They run at their original graph positions (see try_fuse_node); the allocator plans buffer
     // reuse on that order, so they must not be merged into one opnode at the concat position.
     switch (node.opcode) {
+        case SPACEMIT_OP_HC_POST_RMS:
+            spacemit_kernels::rvv::forward_hc_post_rms_f32(ctx, node.node, node.fused[0], node.fused[1]);
+            return true;
         case SPACEMIT_OP_SSM_CONV_PERSISTENT:
             spacemit_kernels::rvv::forward_ssm_conv_persistent(ctx, node.node, node.extra_dsts[0]);
             return true;
@@ -3504,6 +3511,31 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             }
             break;
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST: {
+            const bool pre = op->op == GGML_OP_DSV4_HC_PRE;
+            const auto * x = op->src[0];
+            const auto * y = op->src[1];
+            if (!x || !y || op->type != GGML_TYPE_F32 || x->type != op->type || y->type != op->type ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || !ggml_is_contiguous(op) ||
+                x->ne[0] != 2048 || y->ne[0] != x->ne[0] || y->ne[1] != 4 || y->ne[3] != 1) {
+                break;
+            }
+            if (pre) {
+                if (ggml_get_op_params_i32(op, 1) && ggml_are_same_shape(x, y) &&
+                    ggml_is_matrix(op) && op->ne[0] == x->ne[0] && op->ne[1] == x->ne[2]) {
+                    return common;
+                }
+            } else {
+                const auto * w = op->src[2];
+                if (!op->src[3] && w && w->type == op->type && ggml_is_matrix(w) && ggml_is_contiguous(w) &&
+                    w->ne[0] == 4 && w->ne[1] == y->ne[2] && ggml_is_matrix(x) &&
+                    x->ne[1] == y->ne[2] && ggml_are_same_shape(op, y)) {
+                    return common;
+                }
+            }
+            break;
+        }
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
