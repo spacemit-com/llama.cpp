@@ -3990,7 +3990,7 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
     if (!node.fused.empty()) {
         return ggml_spacemit_compute_fused(ctx, node);
     }
-    return node.traits ? node.traits->compute_forward(ctx, node.node) : ggml_spacemit_compute_forward(ctx, node.node);
+    return ggml_spacemit_compute_forward(ctx, node.node, node.traits);
 }
 
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const ggml_tensor * op) {
@@ -4450,8 +4450,11 @@ static void mul_mat_apply_scale(ggml::spacemit::context & ctx, ggml_tensor * op,
     }
 }
 
-bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) {
-    const auto * traits = ggml_spacemit_get_tensor_traits(op);
+bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op,
+                                   const ggml::spacemit::tensor_traits_base * traits) {
+    if (!traits) {
+        traits = ggml_spacemit_get_tensor_traits(op);
+    }
     if (!traits || !traits->compute_forward(ctx, op)) {
         return false;
     }
