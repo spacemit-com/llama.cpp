@@ -426,6 +426,9 @@ bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * ds
 void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ssm, ggml_tensor * copy);
 void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, const ggml_tensor * rms, ggml_tensor * mul);
 void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
+void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * first, ggml_tensor * dst);
+void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
+                           ggml_tensor * gate, ggml_tensor * dst);
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 
@@ -447,6 +450,7 @@ void forward_unary_gelu_erf_f32(ggml::spacemit::context & ctx, ggml_tensor * op)
 void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_exp_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_sigmoid_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
+void forward_unary_strided_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_neg_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_unary_softplus_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 void forward_soft_max_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
