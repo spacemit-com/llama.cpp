@@ -385,6 +385,15 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                         size_t           ldc,
                                         bool             accumulate = false);
 
+// C += A * B for one K block; C holds the sum of the preceding K blocks.
+void gemm_kernel_f16f16f32_m16_vfwmadot_add(size_t           gemm_k,
+                                            const _Float16 * b_f16_k8,
+                                            const _Float16 * a_f16_k8,
+                                            float *          c_ptr,
+                                            size_t           count_m,
+                                            size_t           count_n,
+                                            size_t           ldc);
+
 // Pack row-major F16 rows into IME2 [K/8][panel rows][8] panels.
 void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
                     int rows, int depth, int panel_rows);
