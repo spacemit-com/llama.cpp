@@ -1145,10 +1145,12 @@ private:
         if (!path.kernel) {
             GGML_ABORT("no kernel implementation found for the block type");
         }
+        // A single token can still form an M4 group through repeated expert IDs.
+        const bool use_q4k_prepack = ne12 != 1;
         auto gemm_kernel         = path.kernel;
         auto gemm_rows_kernel_m2 = path.gemm_rows;
         if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256) {
-            if (ne12 == 1) {
+            if (!use_q4k_prepack) {
                 gemm_kernel         = spacemit_kernels::ime2::gemm_i8i4_k256;
                 gemm_rows_kernel_m2 = nullptr;
             }
@@ -1344,7 +1346,9 @@ private:
                     }
                     auto * out = m4_quant + m4_expert_offset[cur_a] + r0 * nbw1_m4;
                     spacemit_kernels::rvv::quantize_a_i8_r4_hp_rows(a_blk_len, rows, ne10, out);
-                    spacemit_kernels::ime2::pack_q4k_m4(out, a_k_blks);
+                    if (use_q4k_prepack) {
+                        spacemit_kernels::ime2::pack_q4k_m4(out, a_k_blks);
+                    }
                     continue;
                 }
                 for (int r = 0; r < nr; ++r) {
