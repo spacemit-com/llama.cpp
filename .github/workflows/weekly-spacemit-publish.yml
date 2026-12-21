@@ -1,0 +1,101 @@
+name: Weekly SpacemiT patch release
+
+on:
+  schedule:
+    - cron: '0 9 * * 5' # Friday 17:00 Beijing time
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: weekly-spacemit-patch
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: github.repository == 'spacemit-com/llama.cpp'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: mtmd-backend
+          fetch-depth: 0
+
+      - name: Check for merged PRs since the last version change
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git log --first-parent -1 --format=%H -- VERSION_NUMBER)
+          if [[ -z "$base" ]]; then
+            echo "::error::No VERSION_NUMBER change found on mtmd-backend."
+            exit 1
+          fi
+
+          commits=$(git rev-list --first-parent "$base..HEAD")
+          for sha in $commits; do
+            pr=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
+              --jq ".[] | select(.merged_at and .base.ref == \"mtmd-backend\" and .merge_commit_sha == \"$sha\") | .number")
+            if [[ -n "$pr" ]]; then
+              echo "Found merged PR #$pr at $sha after $base."
+              echo "bump=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No PR merged into mtmd-backend since $base."
+
+      - name: Merge the patch version bump and publish
+        if: steps.check.outputs.bump == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("VERSION_NUMBER")
+          match = re.fullmatch(r"([0-9]+\.[0-9]+\.)([0-9]+)\n?", path.read_text())
+          if not match:
+              raise SystemExit("::error::Expected MAJOR.MINOR.PATCH in VERSION_NUMBER")
+          path.write_text(f"{match[1]}{int(match[2]) + 1}\n")
+          PY
+
+          version=$(cat VERSION_NUMBER)
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            echo "::error::Release tag v$version already exists."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Bump version to $version" -- VERSION_NUMBER
+          head=$(git rev-parse HEAD)
+          branch="release/weekly-v$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git push origin "HEAD:refs/heads/$branch"
+
+          repo="repos/$GITHUB_REPOSITORY"
+          number=$(gh api "$repo/pulls" -f base=mtmd-backend -f head="$branch" \
+            -f title="Bump version to $version" \
+            -f body="Weekly patch release. Only VERSION_NUMBER changes. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '.number')
+          echo "Created release PR #$number."
+
+          current=$(gh api "$repo/git/ref/heads/mtmd-backend" --jq .object.sha)
+          if [[ "$current" != "$(git rev-parse HEAD^)" ]]; then
+            echo "::error::mtmd-backend changed during the run. Review PR #$number before merging."
+            exit 1
+          fi
+          merged=$(gh api --method PUT "$repo/pulls/$number/merge" \
+            -f sha="$head" -f merge_method=merge --jq '.merged')
+          if [[ "$merged" != true ]]; then
+            echo "::error::Could not merge release PR #$number."
+            exit 1
+          fi
+
+          # A push made with GITHUB_TOKEN does not trigger push workflows.
+          gh workflow run build-spacemit-mtmd.yml --ref mtmd-backend -f publish_release=true -f build_ohos=true
+          git push --force-with-lease="refs/heads/$branch:$head" origin --delete "$branch"
