@@ -180,21 +180,13 @@ static gemm_path_i8 resolve_gemm_i8() {
 
         if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0>) {
             const size_t al_row = spacemit_kernels::q8_m4al_row_blk_size;
-            if constexpr (MOE) {
-                return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1, nullptr, a_pack::r1, std_row, std_row };
-            } else {
-                return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1,
-                         spacemit_kernels::rvv::quantize_a_i8_r4_al, a_pack::r4_al, std_row, al_row };
-            }
+            return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1,
+                     spacemit_kernels::rvv::quantize_a_i8_r4_al, a_pack::r4_al, std_row, al_row };
         } else if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K>) {
-            if constexpr (MOE) {
-                return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1, nullptr, a_pack::r1, std_row, std_row };
-            } else {
-                // Q6_K uses the Q8_0 N32xK32 layout.
-                return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1,
-                         spacemit_kernels::rvv::quantize_a_i8_r4_al, a_pack::r4_al, std_row,
-                         spacemit_kernels::q8_m4al_row_blk_size };
-            }
+            // Q6_K uses the Q8_0 N32xK32 layout.
+            return { spacemit_kernels::ime2::gemm_i8i8_k32, std_r1,
+                     spacemit_kernels::rvv::quantize_a_i8_r4_al, a_pack::r4_al, std_row,
+                     spacemit_kernels::q8_m4al_row_blk_size };
         } else if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> || std::is_same_v<BLOC_TYPE, block_q4_1> ||
                              std::is_same_v<BLOC_TYPE, block_q4_K>) {
             if constexpr (MOE && INTER_SIZE == 256) {
@@ -462,6 +454,12 @@ private:
                         if (hp_aligned()) {
                             size += spacemit_kernels::q8_hp_al_align;
                         }
+                    }
+                    if constexpr (INTER_SIZE == QK8_0 && (std::is_same_v<BLOC_TYPE, block_q8_0> ||
+                                                          std::is_same_v<BLOC_TYPE, block_q6_K>)) {
+                        const size_t nbw1 = spacemit_kernels::div_round_up(op->src[1]->ne[0], QK8_0) *
+                                            spacemit_kernels::q8_m4al_row_blk_size;
+                        size += mmid_m4_work_size(n_threads, op, nbw1) + spacemit_kernels::q8_hp_al_align;
                     }
 
                     return true;
@@ -1222,9 +1220,11 @@ private:
         const size_t m8_grp_bytes = a_k_blks * spacemit_kernels::q8_hp_m8_blk_size;
         const int64_t n_rows_all = (int64_t) n_ids * ids->ne[1];
         auto align64 = [](uintptr_t p) { return (p + 63) & ~(uintptr_t) 63; };
-        const size_t nbw1_m4 = hp_aligned() ? a_k_blks * spacemit_kernels::q8_hp_al_row_blk_size : nbw1;
+        const size_t nbw1_m4 = hp_aligned()   ? a_k_blks * spacemit_kernels::q8_hp_al_row_blk_size :
+                               q8_al_layout() ? a_k_blks * path.row_stride_r4 :
+                                                nbw1;
         uintptr_t m4_ptr     = align64(reinterpret_cast<uintptr_t>(matrix_rows + n_as * row_capacity));
-        if (hp_aligned()) {
+        if (hp_aligned() || q8_al_layout()) {
             m4_ptr = (m4_ptr + spacemit_kernels::q8_hp_al_align - 1) & ~(uintptr_t) (spacemit_kernels::q8_hp_al_align - 1);
         }
         uint8_t * m4_quant         = reinterpret_cast<uint8_t *>(m4_ptr);
