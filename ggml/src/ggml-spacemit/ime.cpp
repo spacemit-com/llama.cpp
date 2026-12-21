@@ -1680,6 +1680,38 @@ static bool flash_attn_ext_f16_tiled_use_ime2(int64_t dk, int64_t dv) {
 }
 #endif
 
+static bool repeat_matrix_rows_supported(const ggml_tensor * op) {
+    const ggml_tensor * x = op->src[0];
+    return x && x->type == GGML_TYPE_F32 && op->type == x->type && ggml_is_matrix(x) && ggml_is_matrix(op) &&
+           x->ne[0] == op->ne[0] && x->ne[1] > 1 && op->ne[1] > x->ne[1] && op->ne[1] % x->ne[1] == 0 &&
+           ggml_is_contiguous(x) && ggml_is_contiguous(op);
+}
+
+static bool strided_f16_cast_supported(const ggml_tensor * op) {
+    const ggml_tensor * x = op->src[0];
+    return x && op->src[1] == op && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16 &&
+           x->nb[0] == sizeof(float) && !ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
+           ggml_are_same_shape(op, x);
+}
+
+static void forward_strided_f16_cast(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * x = op->src[0];
+    const int64_t rows = ggml_nrows(x);
+    for (int64_t i = rows * ctx.ith / ctx.nth; i < rows * (ctx.ith + 1) / ctx.nth; ++i) {
+        const int64_t plane = i / x->ne[1];
+        const size_t offset = (i % x->ne[1]) * x->nb[1] + (plane % x->ne[2]) * x->nb[2] +
+                              (plane / x->ne[2]) * x->nb[3];
+        const float * src = (const float *) ((const char *) x->data + offset);
+        auto * dst = (_Float16 *) op->data + i * x->ne[0];
+        for (int64_t j = 0; j < x->ne[0]; ) {
+            const size_t vl = __riscv_vsetvl_e32m4(x->ne[0] - j);
+            const auto v = __riscv_vle32_v_f32m4(src + j, vl);
+            __riscv_vse16_v_f16m2(dst + j, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
+            j += vl;
+        }
+    }
+}
+
 // A worker owns whole output rows so different cores never interleave channel writes.
 static void forward_im2col_3x3(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * x = op->src[1];
@@ -2151,6 +2183,10 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                         spacemit_kernels::rvv::forward_cpy_with_permute(ctx, op);
                         return true;
                     }
+                    if (strided_f16_cast_supported(op)) {
+                        forward_strided_f16_cast(ctx, op);
+                        return true;
+                    }
                     if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
                         ggml_is_contiguous(op) && ggml_nelements(src0) == ggml_nelements(op)) {
                         spacemit_kernels::rvv::forward_cpy_strided_f32(ctx, op);
@@ -2186,6 +2222,15 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 return true;
             case GGML_OP_REPEAT:
                 {
+                    if (repeat_matrix_rows_supported(op)) {
+                        const ggml_tensor * src = op->src[0];
+                        const int64_t rows = op->ne[1];
+                        for (int64_t i = rows * ctx.ith / ctx.nth; i < rows * (ctx.ith + 1) / ctx.nth; ++i) {
+                            memcpy((char *) op->data + i * op->nb[1],
+                                   (const char *) src->data + (i % src->ne[1]) * src->nb[1], src->nb[1]);
+                        }
+                        return true;
+                    }
                     const bool rows_equal         = ggml_nrows(op->src[0]) == ggml_nrows(op);
                     const bool broadcast_or_equal = op->src[0]->ne[0] == 1 || op->src[0]->ne[0] == op->ne[0];
 
@@ -4178,6 +4223,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             }
             break;
         case GGML_OP_CPY:
+            if (ggml::cpu::riscv64_spacemit::strided_f16_cast_supported(op)) {
+                return common;
+            }
             if (op->src[0] && ggml_nelements(op) == 0) {
                 return common;
             }
@@ -4223,6 +4271,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             }
             break;
         case GGML_OP_REPEAT:
+            if (ggml::cpu::riscv64_spacemit::repeat_matrix_rows_supported(op)) {
+                return common;
+            }
             if (op->src[0] && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)) {
                 const bool rows_equal = ggml_nrows(op->src[0]) == ggml_nrows(op);
                 const bool n0_matches = op->src[0]->ne[0] == 1 || op->src[0]->ne[0] == op->ne[0];
