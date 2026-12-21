@@ -6892,6 +6892,9 @@ static void ggml_compute_forward_im2col_f32(
 
     GGML_ASSERT(nb10 == sizeof(float));
 
+    // A view can retain padding after each image row.
+    const int64_t row_stride = nb11 / nb10;
+
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
         float * const wdata = (float *) dst->data;
@@ -6913,7 +6916,7 @@ static void ggml_compute_forward_im2col_f32(
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
                                 } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*row_stride + iiw]);
                                 }
                             }
                         }
@@ -6968,6 +6971,9 @@ static void ggml_compute_forward_im2col_f16(
 
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
+    // A view can retain padding after each image row.
+    const int64_t row_stride = nb11 / nb10;
+
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
@@ -6995,9 +7001,9 @@ static void ggml_compute_forward_im2col_f16(
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
                                 } else {
                                     if (src_data_f32 != nullptr) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]);
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*row_stride + iiw]);
                                     } else {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*IW + iiw];
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*row_stride + iiw];
                                     }
                                 }
                             }
