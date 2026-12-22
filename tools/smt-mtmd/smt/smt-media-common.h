@@ -8,10 +8,6 @@
 #include <unordered_map>
 #include <vector>
 
-namespace onnxruntime {
-extern const OrtApi * g_ort;
-}
-
 namespace smt_media {
 
 int get_ep_thread_num(const std::unordered_map<std::string, std::string> & ep_config,
@@ -25,9 +21,12 @@ std::unordered_map<std::string, std::string> make_provider_options(
     int                                                  default_intra_thread_num,
     int                                                  default_inter_thread_num);
 
-bool init_spacemit_execution_provider(Ort::SessionOptions &                                options,
-                                      const std::unordered_map<std::string, std::string> & provider_options,
-                                      std::string &                                        error_message);
+bool needs_spacemit_warmup(const std::unordered_map<std::string, std::string> & ep_config);
+
+Ort::Session create_spacemit_session(Ort::Env &                                           env,
+                                      const std::string &                                  model_path,
+                                      Ort::SessionOptions &                                options,
+                                      const std::unordered_map<std::string, std::string> & provider_options);
 
 std::vector<const char *> make_name_ptrs(const std::vector<std::string> & names);
 
