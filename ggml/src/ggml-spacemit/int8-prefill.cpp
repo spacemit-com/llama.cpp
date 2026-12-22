@@ -9,43 +9,12 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <new>
 
 namespace ggml::cpu::riscv64_spacemit {
 
 namespace ime2 = spacemit_kernels::ime2;
-
-static bool hp_enabled() {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_HP");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
-// One tile stores A[K/16][16][16], FP16 sa[K/32][16], then FP16 restore[16].
-static size_t hp_tile_bytes(size_t k) {
-    return (16 * k + k + 32 + 127) & ~size_t(127);
-}
-
-static bool use_scale_two_apack() {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_APACK");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
-static bool use_hp_bpack() {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_BPACK");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
 
 static void share_a16(ggml::spacemit::context & ctx, int8_t * a, float * sa, size_t k,
                       size_t first, size_t count, size_t lane) {
@@ -62,53 +31,6 @@ static void share_a16(ggml::spacemit::context & ctx, int8_t * a, float * sa, siz
     }
 }
 
-// Common TCM contract for the norm producer and its GEMM consumers.
-static int8_t * resident_a(ggml::spacemit::context & ctx, size_t panel_bytes) {
-    return static_cast<int8_t *>(ctx.shared.data) + panel_bytes;
-}
-
-bool int8_prefill_norm_pack(const ggml_tensor *       rms,
-                            ggml_tensor *             mul,
-                            const ggml_tensor *       next,
-                            ggml::spacemit::context & ctx) {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_NORM_PACK");
-        return !value || std::strcmp(value, "1") == 0;
-    }();
-    constexpr size_t k           = 1024;
-    constexpr size_t panel_bytes = 32 * (k + sizeof(float));
-    constexpr size_t tile_bytes  = panel_bytes / 2;
-    // One M group, one tile per worker. Check every fallback before writing any output or TCM.
-    if (!enabled || hp_enabled() || ctx.nth != 8 || mul->ne[0] != k || mul->ne[1] != 128 || mul->ne[2] != 1 ||
-        mul->ne[3] != 1 || !next || next->op != GGML_OP_MUL_MAT || next->src[1] != mul || !next->src[0] ||
-        next->src[0]->ne[0] != k || next->src[0]->ne[1] < 256 || !use_int8_prefill(next->src[0]) || !ctx.workspace ||
-        ctx.workspace_size < 8 * tile_bytes + 127 || !ctx.shared.data ||
-        ctx.shared.size < panel_bytes + 8 * tile_bytes || __riscv_vlenb() != 128) {
-        return false;
-    }
-    const auto * x = rms->src[0];
-    const auto * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
-    // The existing RMS_NORM_MUL matcher already checks F32 and the x/mul shapes.
-    if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
-        !ggml_is_contiguous(mul)) {
-        return false;
-    }
-    const size_t capacity = (ctx.shared.size - panel_bytes) / tile_bytes;
-    auto *       a        = resident_a(ctx, panel_bytes);
-    auto *       sa       = reinterpret_cast<float *>(a + capacity * 16 * k);
-    const size_t row      = ctx.ith * 16;
-    float        eps;
-    std::memcpy(&eps, rms->op_params, sizeof(eps));
-    ime2::pack_q8_rows_m16_rms_norm(static_cast<const float *>(x->data) + row * k, k, k, a + row * k, sa + row,
-                                    static_cast<const float *>(w->data), static_cast<float *>(mul->data) + row * k,
-                                    eps);
-    share_a16(ctx, a, sa, k, 0, ctx.nth, ctx.ith);
-    if (ctx.ith == 0 && std::getenv("GGML_SPACEMIT_INT8_TRACE")) {
-        std::fprintf(stderr, "int8_norm_pack %s -> %s M=128 K=1024\n", mul->name, next->src[0]->name);
-    }
-    return true;
-}
-
 static int8_t * aligned_workspace(ggml::spacemit::context & ctx, size_t count, size_t stride) {
     if (!ctx.workspace || ctx.workspace_size < 127 || count > (ctx.workspace_size - 127) / stride) {
         return nullptr;
@@ -116,92 +38,12 @@ static int8_t * aligned_workspace(ggml::spacemit::context & ctx, size_t count, s
     return reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace) + 127) & ~uintptr_t(127));
 }
 
-static bool hp_prefill_compute(const ggml_tensor *       weights,
-                               const ggml_tensor *       input,
-                               ggml_tensor *             output,
-                               ggml::spacemit::context & ctx) {
-    const size_t k           = weights->ne[0];
-    const size_t ncols       = weights->ne[1];
-    const size_t mt          = input->ne[1] / 16;
-    const size_t nt          = (ncols + 47) / 48;
-    const size_t panel_bytes = 48 * (k + sizeof(float));
-    const size_t tile_bytes  = hp_tile_bytes(k);
-    const bool   two_pass    = use_scale_two_apack();
-    const size_t b_bytes     = (panel_bytes + 127) & ~size_t(127);
-    if (!ctx.shared.data || ctx.shared.size < b_bytes + tile_bytes || __riscv_vlenb() != 128) {
-        return false;
-    }
-    const size_t capacity = (ctx.shared.size - b_bytes) / tile_bytes;
-    const size_t nth      = ctx.nth;
-    const size_t ith      = ctx.ith;
-    const size_t stride   = input->nb[1] / sizeof(float);
-    const auto * src      = static_cast<const float *>(input->data);
-    auto *       b        = static_cast<int8_t *>(ctx.shared.data);
-    auto *       sb       = reinterpret_cast<float *>(b + 48 * k);
-    auto *       a        = resident_a(ctx, b_bytes);
-    auto *       packed   = aligned_workspace(ctx, mt, tile_bytes);
-    const bool   shared   = nth > 1 && mt == nth && nt >= nth && packed;
-    const bool   hit      = shared && mt <= capacity && ctx.int8_input == input;
-    if (shared && !hit) {
-        for (size_t i = ith; i < mt; i += nth) {
-            ime2::pack_q8_rows_hp_m16(src + i * 16 * stride, stride, k, packed + i * tile_bytes, two_pass);
-        }
-        ctx.sync();
-    }
-    if (shared && mt <= capacity) {
-        ctx.int8_retained = input;
-    }
-    size_t groups = 1;
-    while (groups < nth && (groups * capacity < mt || nth / groups > nt)) {
-        do {
-            ++groups;
-        } while (nth % groups);
-    }
-    const size_t lanes = nth / groups;
-    const size_t lane  = ith % lanes;
-    const size_t group = ith / lanes;
-    const size_t end   = mt * (group + 1) / groups;
-    if (ith == 0 && std::getenv("GGML_SPACEMIT_INT8_TRACE")) {
-        std::fprintf(stderr, "int8_hp_m16n48 M=%zu N=%zu K=%zu shared=%d hit=%d apack_scale_two=%d\n", mt * 16, ncols,
-                     k, shared, hit, two_pass);
-    }
-    for (size_t m = mt * group / groups; m < end; m += capacity) {
-        const size_t count = std::min(capacity, end - m);
-        if (shared && !hit) {
-            std::memcpy(a, packed + m * tile_bytes, count * tile_bytes);
-        } else if (!shared) {
-            for (size_t i = 0; i < count; ++i) {
-                ime2::pack_q8_rows_hp_m16(src + (m + i) * 16 * stride, stride, k, a + i * tile_bytes, two_pass);
-            }
-        }
-        for (size_t n = nt * lane / lanes; n < nt * (lane + 1) / lanes; ++n) {
-            const size_t cols = std::min<size_t>(48, ncols - n * 48);
-            ime2::pack_q41_i8_n48(weights->data, k, n * 48, cols, b);
-            for (size_t i = 0; i < count; ++i) {
-                const size_t row = (m + i) * 16;
-                auto *       dst = static_cast<uint8_t *>(output->data) + row * output->nb[1];
-                ime2::gemm_kernel_i8i8_hp_m16n48(a + i * tile_bytes, b, sb, src + row * stride, stride, k, cols,
-                                                 reinterpret_cast<float *>(dst) + n * 48, output->nb[1]);
-            }
-        }
-    }
-    if (shared && !hit) {
-        ctx.sync();
-    }
-    return true;
-}
-
 bool int8_prefill_compute(const ggml_tensor *       weights,
                           const ggml_tensor *       input,
                           ggml_tensor *             output,
                           ggml::spacemit::context & ctx) {
-    const size_t k     = weights->ne[0];
-    const bool   bpack = use_hp_bpack();
-    const bool   hp    = hp_enabled();
-    const bool   k32   = hp && bpack && k > 0 && k % 64 == 0;
-    if (hp && !bpack && k > 0 && k % 128 == 0 && k <= ime2::Q8_HP_M16_MAX_K) {
-        return hp_prefill_compute(weights, input, output, ctx);
-    }
+    const size_t k           = weights->ne[0];
+    const bool   k32         = k > 0 && k % 64 == 0;
     const int    ith         = ctx.ith;
     const int    nth         = ctx.nth;
     void *       tcm         = ctx.shared.data;
@@ -274,27 +116,18 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
     const auto * src   = static_cast<const uint8_t *>(input->data);
     auto *       out   = static_cast<uint8_t *>(output->data);
     auto *       b     = static_cast<int8_t *>(tcm);
-    auto *       a     = resident_a(ctx, cache && !bases ? 0 : panel_bytes * (ping_pong ? 2 : 1));
+    auto *       a     = b + (cache && !bases ? 0 : panel_bytes * (ping_pong ? 2 : 1));
     auto *       sa    = reinterpret_cast<float *>(a + capacity * 16 * k);
     const bool   hit   = shared_pack && ctx.int8_input == input;
     if (shared_pack) {
         ctx.int8_retained = input;
-    }
-    static const bool trace     = std::getenv("GGML_SPACEMIT_INT8_TRACE") != nullptr;
-    size_t            fallbacks = 0;
-    if (ith == 0 && trace) {
-        std::fprintf(stderr, "int8_m16 %s M=%zu N=%zu K=%zu workers=%d tcm=%zu groups=%zu hit=%d shared=%d "
-                             "k32=%d shared_b=%d capacity=%zu pair=%d ping_pong=%d\n",
-                     weights->name, mt * 16, nt * 32, k, nth, tcm_size, groups, hit, shared_pack, k32,
-                     cache != nullptr, capacity, bases != nullptr, ping_pong);
     }
     const auto pack_hp    = weights->type == GGML_TYPE_Q4_0 ? ime2::pack_q40_i8_hp_n32 : ime2::pack_q41_i8_hp_n32;
     auto       pack_panel = [&](size_t n, int8_t * dst) {
         const auto * blocks = static_cast<const Q41Block<32, 32, 2> *>(weights->data) + n * (k / 32);
         const bool   direct = k32 && pack_hp(blocks, dst, k / 32);
         if (!direct) {
-            ime2::pack_q41_i8_n32(blocks, k, dst, bpack);
-            fallbacks += k32;
+            ime2::pack_q41_i8_n32(blocks, k, dst);
         }
         return direct;
     };
@@ -379,9 +212,6 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
         if ((last - first) & 1) {
             compute(last - 1, b, pack_panel(last - 1, b));
         }
-    }
-    if (trace && fallbacks) {
-        std::fprintf(stderr, "int8_k32 %s worker=%d fallback_panels=%zu\n", weights->name, ith, fallbacks);
     }
     return true;
 }

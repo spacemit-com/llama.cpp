@@ -26,9 +26,6 @@
 #include "spacemit-context.h"
 
 #include "ime.h"
-#if defined(RISCV64_SPACEMIT_IME2)
-#    include "int8-prefill.h"
-#endif
 #include "repack.h"
 #include "spacemit-env.h"
 #include "spine_mem_pool.h"
@@ -1138,43 +1135,26 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
             auto & ctx = contexts[ith];
             ctx.reset(*runtime, ith, runtime->grid_dim(0), workspace, workspace_size, shared);
 
-            for (size_t idx = 0; idx < opnodes.size(); ++idx) {
-                const auto & node = opnodes[idx];
+            for (const auto & node : opnodes) {
                 ggml_tensor * op = node.node;
                 ctx.int8_input = ctx.int8_retained;
                 ctx.int8_retained = nullptr;
 
                 ggml_profile_log_spacemit_op_begin(op, (int) ith, (int) runtime->grid_dim(0));
 
-                bool packed_norm = false;
-#if defined(RISCV64_SPACEMIT_IME2)
-                if (node.opcode == SPACEMIT_OP_RMS_NORM_MUL && node.fused.size() == 1 && node.extra_dsts.empty() &&
-                    idx + 1 < opnodes.size() && opnodes[idx + 1].fused.empty()) {
-                    auto * mul = node.fused[0];
-                    const auto * x = op->src[0];
-                    const auto * w = mul->src[0] == op ? mul->src[1] : mul->src[0];
-                    // In-place rows are safe; shifted aliases could overwrite a different worker's input.
-                    if ((x->data == mul->data || !tensor_data_overlaps(x, mul)) && !tensor_data_overlaps(w, mul)) {
-                        packed_norm = int8_prefill_norm_pack(op, mul, opnodes[idx + 1].node, ctx);
-                    }
-                }
-#endif
-                if (!packed_norm && !ggml_spacemit_compute_opnode(ctx, node)) {
+                if (!ggml_spacemit_compute_opnode(ctx, node)) {
                     throw std::runtime_error(std::string("ggml-spacemit: failed to dispatch op ") +
                                              ggml_op_desc(op) + " (" + ggml_type_name(op->type) + ")");
                 }
                 ggml_profile_log_spacemit_op_end(op, (int) ith, (int) runtime->grid_dim(0));
 
-                // A fused producer replaces the old TCM entry with its own output.
                 // Ordinary RVV kernels leave worker TCM intact between projections.
-                if (packed_norm) {
-                    ctx.int8_retained = node.dst();
-                } else if (ctx.int8_input && op->type == GGML_TYPE_F32 &&
-                           ((node.fused.empty() && (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_ROPE)) ||
-                            node.opcode == SPACEMIT_OP_RMS_NORM_MUL)) {
+                if (ctx.int8_input && op->type == GGML_TYPE_F32 &&
+                    ((node.fused.empty() && (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_ROPE)) ||
+                     node.opcode == SPACEMIT_OP_RMS_NORM_MUL)) {
                     ctx.int8_retained = ctx.int8_input;
                 }
-                if (!packed_norm && ctx.int8_retained &&
+                if (ctx.int8_retained &&
                     (!node.extra_dsts.empty() || tensor_data_overlaps(node.dst(), ctx.int8_retained))) {
                     ctx.int8_retained = nullptr;
                 }

@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <functional>
 #include <type_traits>
-#include <string_view>
 
 #include <packed_ptr.hpp>
 
@@ -96,31 +95,6 @@ void quantize_a_i8_r4(size_t blk_len, const float * a_ptr, size_t count_k, uint8
 }  // namespace ime1
 
 namespace ime2 {
-
-// Human-readable contracts for the public IME2 kernels.
-namespace description {
-struct kernel {
-    std::string_view inputs;
-    std::string_view output;
-    std::string_view quantization;
-};
-
-inline constexpr kernel gemm_kernel_f16f16f32_m16_vfwmadot{
-    "packed F16 A/B: [K/8][M16|N32][K8]",
-    "F32 accumulator/output",
-    "No quantization scale or zero-point handling; operands must already be F16"};
-
-inline constexpr kernel gemm_kernel_i8i4_m4_q40{
-    "quantized A and Q41Block B, N32 panels",
-    "F32 output",
-    "Q4_0-style fixed zero point 8; block scales are part of the B representation"};
-
-inline constexpr kernel gemm_kernel_i8i4_m1_q40{
-    "quantized A and Q41Block B, N32 panels",
-    "F32 output",
-    "Q4_0-style fixed zero point 8; block scales are part of the B representation"};
-}  // namespace description
-
 
 // Concrete implementations accept the minimum alignment and equivalent layouts.
 namespace detail {
@@ -384,26 +358,13 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
                            size_t          k_blks);
 
 // K3 VLEN=1024, RNE. A: [K/16][16][16], B: [K/16][N][16]. Input strides in floats, output strides in bytes.
-constexpr size_t Q8_HP_M16_MAX_K = 4096;
-void             pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, float * sa);
-void             pack_q8_rows_m16_rms_norm(const float * src,
-                                           size_t        stride,
-                                           int           k,
-                                           int8_t *      dst,
-                                           float *       sa,
-                                           const float * weight,
-                                           float *       output,
-                                           float         eps);
-// HP N48: positive K divisible by 128, up to Q8_HP_M16_MAX_K. FP16 scales then restore[16] follow A.
-void             pack_q8_rows_hp_m16(const float * src, size_t stride, size_t k, int8_t * dst, bool two_pass);
-
+void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, float * sa);
 // Q41Block -> signed bytes with per-K32 FP16 scales. Dynamic zp > 128 requires the per-column fallback.
 extern "C" bool pack_q41_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
-void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst, bool rvv);
-void            pack_q41_i8_n48(const void * src, size_t k, size_t n, size_t cols, int8_t * dst);
+void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst);
 
-// The integer kernel takes K/32 blocks. HP takes K elements (N32: K % 64 == 0, N48: K % 128 == 0).
+// The integer kernel takes K/32 blocks. HP takes K elements (K % 64 == 0).
 extern "C" void gemm_kernel_i8i8_m16n32(const int8_t * a,
                                         const int8_t * b,
                                         size_t         blocks,
@@ -417,16 +378,6 @@ void            gemm_kernel_i8i8_hp_m16n32(const int8_t * a,
                                            uint8_t *      out,
                                            size_t         stride,
                                            const float *  sa);
-void            gemm_kernel_i8i8_hp_m16n48(const int8_t * a,
-                                           const int8_t * b,
-                                           const float *  sb,
-                                           const float *  x,
-                                           size_t         stride,
-                                           size_t         k,
-                                           size_t         cols,
-                                           float *        out,
-                                           size_t         row_bytes);
-
 // Interleave GEMV A rows: input K32 block = [f32 scale][i16 -sum][32 i8].
 // Output = k_blks * 152 bytes, each [4 f32 scales][4 i16 -sum][4x32 i8].
 // count_m is 1..4; missing rows are zero padded. Source/destination cannot overlap.

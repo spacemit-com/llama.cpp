@@ -2487,7 +2487,7 @@ static bool use_f16_link(const ggml_tensor * cur) {
 
 #if defined(RISCV64_SPACEMIT_IME2)
 // INT8 and F16 share the same resident Q41Block weights.
-bool use_int8_prefill(const ggml_tensor * t) {
+static bool use_int8_prefill(const ggml_tensor * t) {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
         return value && std::strcmp(value, "1") == 0;
