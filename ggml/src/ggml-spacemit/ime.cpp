@@ -63,8 +63,7 @@ static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
     return src->ne[3] <= 1 || src->nb[3] == src->ne[2] * src->nb[2];
 }
 
-// The CONT transpose kernel takes its shape from dst, so it only works when
-// CONT does not also reshape (dst has the same shape as the transposed src0).
+// The CONT transpose kernel takes its shape from dst, so dst must have the same shape as the transposed src0.
 static bool cont_is_plain_transpose(const ggml_tensor * op) {
     return ggml_are_same_shape(op, op->src[0]);
 }
