@@ -39,6 +39,7 @@ using smt_media::extract_string_value;
 using smt_media::find_closing_brace;
 using smt_media::get_io_names;
 using smt_media::has_spacemit_ep_affinity;
+using smt_media::init_spacemit_execution_provider;
 using smt_media::make_name_ptrs;
 using smt_media::make_tensor_bool;
 using smt_media::make_tensor_f32;
@@ -289,10 +290,27 @@ static bool decode_audio_file(const std::string & path, int target_sample_rate, 
     return !pcmf32_mono.empty();
 }
 
+static void append_optional_spacemit_ep(Ort::SessionOptions &    session_options,
+                                        const char *             session_name,
+                                        const smt_audio_config & config) {
+    std::unordered_map<std::string, std::string> provider_options =
+        smt_media::make_provider_options(config.ep_config, config.intra_thread_num, config.inter_thread_num);
+
+    std::string error_message;
+    if (!init_spacemit_execution_provider(session_options, provider_options, error_message)) {
+        throw std::runtime_error(std::string("[SMT][audio] failed to initialize Spacemit EP for ") + session_name +
+                                 ": " + error_message);
+    }
+    std::cerr << "[SMT][audio] Spacemit EP enabled for " << session_name << " (";
+    for (const auto & pair : provider_options) {
+        std::cerr << ", " << pair.first << "=" << pair.second;
+    }
+    std::cerr << ")\n";
+}
+
 static gemma4_encoder_input_shape get_gemma4_encoder_input_shape(const Ort::Session & session) {
     for (size_t i = 0; i < session.GetInputCount(); ++i) {
-        const auto type_info  = session.GetInputTypeInfo(i);
-        const auto input_info = type_info.GetTensorTypeAndShapeInfo();
+        const auto input_info = session.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
         const auto shape      = input_info.GetShape();
         if (shape.size() != 3) {
             continue;
@@ -348,16 +366,8 @@ struct smt_audio_context::impl {
             encoder_options.SetInterOpNumThreads(config.inter_thread_num);
         }
 
-#if defined(SMT_SPACEMIT_EP_PLUGIN)
-        const auto provider_options = smt_media::make_provider_options(
-            config.ep_config, config.intra_thread_num, config.inter_thread_num);
-        auto encoder = std::make_unique<gemma4_encoder_session>(
-            smt_media::create_spacemit_session(env, model_path, encoder_options, provider_options));
-        std::cerr << "[SMT][audio] Spacemit EP enabled for Gemma4 encoder: " << model_path << "\n";
-#else
         std::cerr << "[SMT][audio] using ORT CPU for Gemma4 encoder: " << model_path << "\n";
         auto encoder = std::make_unique<gemma4_encoder_session>(Ort::Session(env, model_path.c_str(), encoder_options));
-#endif
         encoder->model_path       = model_path;
         encoder->input_names      = get_io_names(encoder->session, true);
         encoder->output_names     = get_io_names(encoder->session, false);
@@ -421,6 +431,8 @@ std::unique_ptr<smt_audio_context> smt_audio_context::create(const std::string &
         }
     }
 
+    onnxruntime::g_ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+
     d.frontend_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     d.backend_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
@@ -435,19 +447,15 @@ std::unique_ptr<smt_audio_context> smt_audio_context::create(const std::string &
                   << " to avoid conflicting with EP-managed affinity\n";
     }
 
-    if (!gemma4_single_encoder) {
-        const auto provider_options = smt_media::make_provider_options(
-            d.config.ep_config, d.config.intra_thread_num, d.config.inter_thread_num);
-        d.frontend_session = smt_media::create_spacemit_session(
-            d.env, d.config.frontend_model_path, d.frontend_options, provider_options);
-        d.backend_session = smt_media::create_spacemit_session(
-            d.env, d.config.backend_model_path, d.backend_options, provider_options);
+    if (gemma4_single_encoder) {
+        // Keep dynamic Gemma4 encoder sessions lazy; initializing them during server warmup regresses
+        // ORT CPU dynamic-shape runs on K3.
+    } else {
+        append_optional_spacemit_ep(d.frontend_options, "frontend", d.config);
+        append_optional_spacemit_ep(d.backend_options, "backend", d.config);
 
-        std::cerr << "[SMT][audio] Spacemit EP enabled for frontend and backend";
-        for (const auto & pair : provider_options) {
-            std::cerr << " " << pair.first << "=" << pair.second;
-        }
-        std::cerr << "\n";
+        d.frontend_session = Ort::Session(d.env, d.config.frontend_model_path.c_str(), d.frontend_options);
+        d.backend_session  = Ort::Session(d.env, d.config.backend_model_path.c_str(), d.backend_options);
 
         d.frontend_input_names      = get_io_names(d.frontend_session, true);
         d.frontend_output_names     = get_io_names(d.frontend_session, false);
@@ -465,7 +473,7 @@ std::unique_ptr<smt_audio_context> smt_audio_context::create(const std::string &
             throw std::runtime_error("Unexpected SMT audio ONNX IO signature");
         }
 
-        if (warmup && smt_media::needs_spacemit_warmup(provider_options)) {
+        if (warmup) {
             std::cerr << "[SMT][audio] warmup ONNX sessions";
             if (!d.arch_name.empty()) {
                 std::cerr << " for " << d.arch_name;

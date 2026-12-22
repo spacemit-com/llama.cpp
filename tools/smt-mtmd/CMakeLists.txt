@@ -25,12 +25,13 @@ if(LLAMA_SERVER_SMT_MTMD)
 
     set(SPACEMIT_ORT_INC_DIR "${SPACEMIT_ORT_DIR}/include")
     set(SPACEMIT_ORT_LIB_DIR "${SPACEMIT_ORT_DIR}/lib")
+    set(SPACEMIT_ORT_SAMPLE_DIR "${SPACEMIT_ORT_DIR}/samples")
 
-    if(EXISTS "${SPACEMIT_ORT_INC_DIR}/spacemit_ep/onnxruntime_ep_spacemit_env.h")
-        target_compile_definitions(${TARGET} PRIVATE SMT_SPACEMIT_EP_PLUGIN)
-        target_include_directories(${TARGET} PRIVATE "${SPACEMIT_ORT_INC_DIR}/onnxruntime")
-    elseif(NOT EXISTS "${SPACEMIT_ORT_INC_DIR}/spacemit_ort_env.h")
-        message(FATAL_ERROR "Missing SpacemiT EP headers in SPACEMIT_ORT_DIR='${SPACEMIT_ORT_DIR}'")
+    if(NOT EXISTS "${SPACEMIT_ORT_SAMPLE_DIR}/spine_vision_engine.cc")
+        message(FATAL_ERROR "Could not find spine_vision_engine.cc in SPACEMIT_ORT_DIR='${SPACEMIT_ORT_DIR}'")
+    endif()
+    if(NOT EXISTS "${SPACEMIT_ORT_SAMPLE_DIR}/spine_llm_argparser.cc")
+        message(FATAL_ERROR "Could not find spine_llm_argparser.cc in SPACEMIT_ORT_DIR='${SPACEMIT_ORT_DIR}'")
     endif()
 
     if(EXISTS "${SPACEMIT_ORT_LIB_DIR}/libonnxruntime.so")
@@ -68,6 +69,8 @@ if(LLAMA_SERVER_SMT_MTMD)
         smt/qwen3-tts/qwen3_tts_runtime.h
         smt/qwen3-tts/qwen3_tts_talker.cpp
         smt/qwen3-tts/qwen3_tts_talker.h
+        ${SPACEMIT_ORT_SAMPLE_DIR}/spine_vision_engine.cc
+        ${SPACEMIT_ORT_SAMPLE_DIR}/spine_llm_argparser.cc
     )
     target_include_directories(${TARGET} PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/smt
@@ -80,6 +83,7 @@ if(LLAMA_SERVER_SMT_MTMD)
         ${CMAKE_SOURCE_DIR}/vendor
         ${CMAKE_SOURCE_DIR}/ggml/src
         ${CMAKE_CURRENT_SOURCE_DIR}/smt/qwen3-tts
+        ${SPACEMIT_ORT_SAMPLE_DIR}
         ${SPACEMIT_ORT_INC_DIR}
     )
     target_link_libraries(${TARGET} PRIVATE mtmd llama ggml-cpu ${ONNXRUNTIME_LIB})

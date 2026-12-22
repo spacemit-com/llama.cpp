@@ -160,7 +160,8 @@ runtime_config load_config(const std::string & config_dir) {
             }
         }
     }
-    config.ep_config = smt_media::make_provider_options(config.ep_config, config.codec_threads, 1);
+    config.ep_config.try_emplace("SPACEMIT_EP_INTRA_THREAD_NUM", std::to_string(config.codec_threads));
+    config.ep_config.try_emplace("SPACEMIT_EP_INTER_THREAD_NUM", "1");
 
     for (const std::string * path :
          { &config.tokenizer_model, &config.text_embedding_model, &config.codec_decoder_model, &config.talker_model,
@@ -506,14 +507,15 @@ struct runtime::impl {
 
         Ort::SessionOptions codec_options;
         codec_options.SetIntraOpNumThreads(config.codec_threads);
-        codec_session = std::make_unique<Ort::Session>(smt_media::create_spacemit_session(
-            ort_env, config.codec_decoder_model, codec_options, config.ep_config));
+        std::string ep_error;
+        if (!smt_media::init_spacemit_execution_provider(codec_options, config.ep_config, ep_error)) {
+            throw std::runtime_error("failed to initialize SpaceMIT EP: " + ep_error);
+        }
+        codec_session     = std::make_unique<Ort::Session>(ort_env, config.codec_decoder_model.c_str(), codec_options);
         codec_input_name  = session_name(*codec_session, true);
         codec_output_name = session_name(*codec_session, false);
-        if (smt_media::needs_spacemit_warmup(config.ep_config)) {
-            std::vector<std::array<int32_t, code_groups>> warmup(codec_bucket);
-            (void) decode_codec_chunk(warmup, 0);
-        }
+        std::vector<std::array<int32_t, code_groups>> warmup(codec_bucket);
+        (void) decode_codec_chunk(warmup, 0);
 
         talker_worker.invoke("initialize", [this] {
             talker = std::make_unique<talker_engine>(config.talker_model, config.code_predictor_model, config.aux_model,
