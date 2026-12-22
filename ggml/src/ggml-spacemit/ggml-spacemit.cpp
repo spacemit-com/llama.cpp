@@ -241,24 +241,27 @@ static ggml_tensor * ssm_conv_cache_store_match(const ggml_cgraph * graph, int c
 // MUL_MAT op param set by graph_optimize when the im2col input is kept allocated until the product runs
 static constexpr int MUL_MAT_PARAM_IM2COL_INPUT_KEPT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
 
-// The only node that reads the storage of t, directly or through views. Null if there is none or
-// more than one, if t is a view, or if t or one of its views is a graph output or written in place.
+// The only node that reads the storage of t, directly or through views.
+// Returns null if there is none or more than one, if t is a view, or if t or any view of t is a graph output or written in place.
 static ggml_tensor * sole_reader(const ggml_cgraph * graph, const ggml_tensor * t, int * idx) {
     if (t->view_src || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return nullptr;
     }
     ggml_tensor * reader = nullptr;
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        ggml_tensor * n = graph->nodes[i];
-        if (n->view_src == t) {
+    for (int i = 0; i < graph->n_nodes + graph->n_leafs; ++i) {
+        ggml_tensor * n = i < graph->n_nodes ? graph->nodes[i] : graph->leafs[i - graph->n_nodes];
+        if (n != t && tensor_storage_root(n) == t) {
             if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_op_is_empty(n->op)) {
                 return nullptr;
             }
             continue;
         }
+        if (i >= graph->n_nodes) {
+            continue;
+        }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             const ggml_tensor * s = n->src[j];
-            if (s && (s == t || s->view_src == t)) {
+            if (s && tensor_storage_root(s) == t) {
                 if (reader && reader != n) {
                     return nullptr;
                 }
@@ -270,9 +273,35 @@ static ggml_tensor * sole_reader(const ggml_cgraph * graph, const ggml_tensor * 
     return reader;
 }
 
-// im2col -> reshape -> mul_mat as built by ggml_conv_2d: the product, when it is the only reader of
-// the im2col matrix and can pack its panels from the im2col input. Nothing may be computed between
-// the two nodes, so the input still holds what the im2col would have read.
+// Verify against the full-graph hash set that neither col nor any view of col is exposed outside mm.
+static bool im2col_only_consumed_by_product(const ggml_cgraph * graph, const ggml_tensor * col,
+                                            const ggml_tensor * mm) {
+    const auto & tensors = graph->visited_hash_set;
+    if (tensors.size == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < tensors.size; ++i) {
+        if (!ggml_bitset_get(tensors.used, i)) {
+            continue;
+        }
+        const ggml_tensor * t = tensors.keys[i];
+        if (t != col && t != mm->src[0] && tensor_storage_root(t) == col) {
+            return false;
+        }
+        if (t == mm || t == mm->src[0]) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (t->src[j] && tensor_storage_root(t->src[j]) == col) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Match im2col -> reshape -> mul_mat when the product is the only reader of the im2col matrix and can pack panels directly.
+// Nothing may be computed between the two nodes, so the input still holds what the im2col would have read.
 static ggml_tensor * conv2d_im2col_product(const ggml_cgraph * graph, int ci, int * mm_idx) {
     const ggml_tensor * col = graph->nodes[ci];
     if (col->op != GGML_OP_IM2COL) {
@@ -280,7 +309,7 @@ static ggml_tensor * conv2d_im2col_product(const ggml_cgraph * graph, int ci, in
     }
     ggml_tensor * mm = sole_reader(graph, col, mm_idx);
     if (!mm || *mm_idx < ci || !mm->src[0] || mm->src[0]->view_src != col ||
-        mm->src[1] == col || (mm->src[1] && mm->src[1]->view_src == col) || !ggml_spacemit_conv2d_im2col_fusable(mm)) {
+        (mm->src[1] && tensor_storage_root(mm->src[1]) == col) || !ggml_spacemit_conv2d_im2col_fusable(mm)) {
         return nullptr;
     }
     for (int i = ci + 1; i < *mm_idx; ++i) {
@@ -1280,10 +1309,13 @@ static void ggml_backend_spacemit_graph_optimize(ggml_backend_t backend, ggml_cg
             ggml_set_op_params_i32(c, GDN_PARAM_CACHE_ONLY, 1);
         }
         int mm_idx = -1;
-        if (c->op == GGML_OP_IM2COL && !params->is_split_export(params->exports, c)) {
+        if (c->op == GGML_OP_IM2COL && tensors.size && output_roots.count(c) == 0 &&
+            !params->is_split_export(params->exports, c)) {
             if (ggml_tensor * mm = conv2d_im2col_product(graph, i, &mm_idx)) {
-                params->add_alloc_dep(params->user_data, c->src[1], mm);
-                ggml_set_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT, 1);
+                if (im2col_only_consumed_by_product(graph, c, mm)) {
+                    params->add_alloc_dep(params->user_data, c->src[1], mm);
+                    ggml_set_op_params_i32(mm, MUL_MAT_PARAM_IM2COL_INPUT_KEPT, 1);
+                }
             }
         }
         ggml_tensor * ssm     = nullptr;
