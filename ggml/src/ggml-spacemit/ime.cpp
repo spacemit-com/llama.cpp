@@ -1910,15 +1910,15 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 if (op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32) {
                     const auto * traits = ggml_get_type_traits_cpu(op->src[0]->type);
                     if (traits && traits->vec_dot) {
-                    const size_t row_size = ggml_row_size(traits->vec_dot_type, op->src[1]->ne[0]);
-                    const size_t bytes = row_size * op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3];
                         if (op->src[1]->type != traits->vec_dot_type) {
-                            size = bytes;
-#if defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-                            if (op->src[0]->type == GGML_TYPE_BF16 &&
-                                traits->vec_dot_type == GGML_TYPE_BF16 && traits->nrows == 1 && op->src[1]->ne[1] >= 8) {
+                            const size_t row_size = ggml_row_size(traits->vec_dot_type, op->src[1]->ne[0]);
+                            size = row_size * op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3];
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+                            if (global_spine_env_info.vlen == 128 && op->src[0]->type == GGML_TYPE_BF16 &&
+                                traits->vec_dot_type == GGML_TYPE_BF16 && traits->nrows == 1) {
+                                // Only the per-worker weight panels may need workspace.
                                 const size_t panel_bytes = GGML_PAD(op->src[0]->ne[0] * 32 * sizeof(float), 64);
-                                size = GGML_PAD(bytes, 64) + 63 + n_threads * panel_bytes;
+                                size = op->src[1]->ne[1] >= 8 ? 63 + n_threads * panel_bytes : 0;
                             }
 #endif
                             return true;

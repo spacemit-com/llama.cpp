@@ -110,18 +110,11 @@ void forward_mul_mat_f32_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst, c
     }
 }
 
-static inline float bf16_exact(uint16_t v) {
-    uint32_t bits = uint32_t(v) << 16;
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
-// Repacked weights retain the original BF16 values. Each vector lane computes one
-// output with the same rounded F32 products and K-ordered F64 additions as CPU.
+// Each lane multiplies BF16 weights by the original F32 activations
+// and accumulates the F32 products in K order in F64.
 template <int LMUL>
 __attribute__((noinline)) static void vec_dot_bf16_columns(
-        size_t k, size_t columns, size_t pitch, const uint16_t * packed_weights, const uint16_t * rhs, float * out) {
+        size_t k, size_t columns, size_t pitch, const uint16_t * packed_weights, const float * rhs, float * out) {
     // VLEN1024 gives 32 F32 lanes per register. Preserve the N128 storage
     // pitch even when multiple workers process slices of the same panel.
     static_assert(LMUL == 1 || LMUL == 2 || LMUL == 4);
@@ -146,14 +139,14 @@ __attribute__((noinline)) static void vec_dot_bf16_columns(
                 return __riscv_vreinterpret_f32m4(__riscv_vwsll(__riscv_vle16_v_u16m2(row, vl), 16, vl));
             }
         }();
-        sum = __riscv_vfwadd_wv(sum, __riscv_vfmul(weight, bf16_exact(rhs[i]), vl), vl);
+        sum = __riscv_vfwadd_wv(sum, __riscv_vfmul(weight, rhs[i], vl), vl);
     }
     __riscv_vse32(out, __riscv_vfncvt_f(sum, vl), vl);
 }
 
 void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
-                              const uint16_t * packed_weights, size_t block_cols,
-                              const char * rhs_data, size_t rhs_row_size) {
+                              const uint16_t * packed_weights, size_t block_cols) {
+    const ggml_tensor * src1 = dst->src[1];
     const size_t k = dst->src[0]->ne[0];
     const size_t n = dst->ne[0];
     const size_t batches2 = dst->ne[2];
@@ -172,7 +165,8 @@ void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
     for (size_t job = ctx.ith; job < tiles * batches2 * batches3; job += ctx.nth) {
         const size_t col = (job % tiles) * width;
         const size_t batch = job / tiles;
-        const auto * rhs = reinterpret_cast<const uint16_t *>(rhs_data + batch * rhs_row_size);
+        const auto * rhs = reinterpret_cast<const float *>(static_cast<const char *>(src1->data) +
+                (batch % batches2) * src1->nb[2] + (batch / batches2) * src1->nb[3]);
         auto * row = static_cast<char *>(dst->data) + (batch % batches2) * nb2 + (batch / batches2) * nb3;
         const size_t lane = col % block_cols;
         dot(k, width, block_cols, packed_weights + (col - lane) * k + lane, rhs,

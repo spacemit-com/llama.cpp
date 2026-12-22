@@ -364,8 +364,7 @@ inline void fa_store_tile(float * dst, int64_t dst_stride, float * VKQ32, int64_
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
 void forward_mul_mat_f32_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst, const uint16_t * packed);
 void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
-                              const uint16_t * packed_weights, size_t block_cols,
-                              const char * rhs_data, size_t rhs_row_size);
+                              const uint16_t * packed_weights, size_t block_cols);
 #endif
 void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
 void quantize_a_i8_r4_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
