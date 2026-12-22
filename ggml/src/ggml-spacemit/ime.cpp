@@ -9,6 +9,9 @@
 #include "ggml-cpu.h"
 #include "ime_kernels.h"
 #include "repack.h"
+#if defined(RISCV64_SPACEMIT_IME2)
+#    include "int8-prefill.h"
+#endif
 #include "rvv_kernels.h"
 #include "scalar_kernels.h"
 #include "spacemit-context.h"
@@ -2482,6 +2485,18 @@ static bool use_f16_link(const ggml_tensor * cur) {
 #endif
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+// INT8 and F16 share the same resident Q41Block weights.
+bool use_int8_prefill(const ggml_tensor * t) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
+           t->ne[0] > 0 && t->ne[0] <= INT32_MAX / (127 * 127) && t->ne[1] > 0;
+}
+#endif
+
 constexpr size_t Q4_0_F16_SPLIT_K_MIN     = 2048;
 constexpr size_t Q4_0_F16_SPLIT_N_M_MAX   = 256;
 
@@ -2849,6 +2864,14 @@ private:
                 return true;
             }
         }
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (M >= 16 && M % 16 == 0 && use_int8_prefill(src0) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            a_src_stride % sizeof(float) == 0 &&
+            int8_prefill_compute(src0, src1, dst, ctx)) {
+            return true;
+        }
+#endif
 
         if (q4_0_f16_split_n(K, M) && K % KB == 0) {
             // Keep all padded A rows in TCM and reuse them across this worker's N tiles.
@@ -3447,11 +3470,11 @@ private:
         GGML_LOG_DEBUG("%s: repack tensor %s (type %s) with q4_0_q41block_f16\n", __func__, t->name, ggml_type_name(t->type));
         switch (t->type) {
             case GGML_TYPE_Q4_0:
-                return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q41(t, data, data_size);
+                return repack_q4_0_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_1:
-                return ggml::cpu::riscv64_spacemit::repack_q4_1_to_q41(t, data, data_size);
+                return repack_q4_1_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_K:
-                return ggml::cpu::riscv64_spacemit::repack_q4_k_to_q41(t, data, data_size);
+                return repack_q4_k_to_q41(t, data, data_size);
             default:
                 GGML_ABORT("q41_f16: unsupported weight type %s", ggml_type_name(t->type));
         }

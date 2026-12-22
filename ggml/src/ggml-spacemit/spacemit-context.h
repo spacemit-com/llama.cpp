@@ -21,6 +21,8 @@ struct context {
     void *                  workspace     = nullptr;
     size_t                  workspace_size = 0;
     spert::SharedBufferView shared        = {};
+    const ggml_tensor *     int8_input     = nullptr;
+    const ggml_tensor *     int8_retained  = nullptr;
 
     void reset(spert::Context & runtime_in, uint32_t ith_in, uint32_t nth_in,
                void * workspace_in, size_t workspace_size_in, spert::SharedBufferView shared_in) {
@@ -30,6 +32,8 @@ struct context {
         workspace      = workspace_in;
         workspace_size = workspace_size_in;
         shared         = shared_in;
+        int8_input     = nullptr;
+        int8_retained  = nullptr;
     }
 
     void clear() {
@@ -39,6 +43,8 @@ struct context {
         workspace      = nullptr;
         workspace_size = 0;
         shared         = {};
+        int8_input     = nullptr;
+        int8_retained  = nullptr;
     }
 
     void sync() { runtime->sync(); }
