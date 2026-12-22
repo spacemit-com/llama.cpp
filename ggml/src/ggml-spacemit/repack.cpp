@@ -1140,8 +1140,6 @@ static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_
 }
 
 // Offsets passed by GGML (including views) address canonical Q6_K bytes.
-// Decode only intersecting tiles. A write must also preserve the other three
-// rows contributing to each residual byte.
 void ggml::cpu::riscv64_spacemit::q6_compact_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value) {
     GGML_ASSERT(offset <= ggml_nbytes(root) && size <= ggml_nbytes(root) - offset);
     if (size == 0) {

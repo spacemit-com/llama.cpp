@@ -3486,8 +3486,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
         return i1 * t->nb[1] + row % t->ne[2] * t->nb[2] + row / t->ne[2] * t->nb[3];
     }
 
-    // Stage one output panel per worker. Pair barriers stagger reads for GEMV.
-    // The two lanes must run the same number of iterations, including the last partial pair.
     template<class Compute>
     static void panels(ggml::spacemit::context & ctx, const uint8_t * weights, size_t tiles, size_t bytes,
                        uint8_t * stage, bool single_row, Compute compute) {
@@ -3500,11 +3498,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
                 spacemit_kernels::rvv::memcpy1d(stage, weights + tile * bytes, bytes);
             }
         };
-        // For GEMV on complete groups of four workers, let the two pairs
-        // stream neighbouring N32 panels in each phase: [0, 1], then [2, 3].
-        // Synchronize both handoffs so neither lane starts a competing read.
-        // The extra rendezvous costs more than it saves on short streams.
-        // Use one K3 cluster L2 (1 MiB) per worker as a conservative cutoff.
         constexpr size_t min_stream_bytes = 1u << 20;
         if (single_row && stage && ctx.nth % 4 == 0 && tiles / ctx.nth > min_stream_bytes / bytes) {
             const size_t first = ctx.ith / 4 * 4 + ctx.ith % 4 / 2;
@@ -3552,8 +3545,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
 
     // One Q8_K scale per input row and K256. Interleave K16 chunks in IME row order.
     static void quantize(const ggml_tensor * x, const uint8_t * src, uint8_t * dst, size_t width, size_t lane) {
-        // Match the RISC-V Q8_K signed extremum and round-to-nearest-even.
-        // Q6_K is symmetric, so the 16 block sums for affine weights are unnecessary.
         const auto * values = reinterpret_cast<const float *>(src);
         const auto v = x->nb[0] == sizeof(float) ? __riscv_vle32_v_f32m8(values, QK_K) :
                                                   __riscv_vlse32_v_f32m8(values, x->nb[0], QK_K);
@@ -3666,7 +3657,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
             return rows >= 16 && expanded <= space ? 16 : 4;
         };
 
-        // Counting sort by expert. Each slot has its own output even for repeated IDs.
         if (ctx.ith == 0) {
             std::fill_n(starts, count + 1, 0);
             for (size_t i = 0; i < routes; ++i) {
@@ -3688,8 +3678,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
                     order[cursor[id]++] = i;
                 }
             }
-            // Reuse the cursors for the padded activation offsets. A single kernel
-            // width per expert lets every group reuse the same decoded N32 panel.
             size_t next = 0;
             for (size_t e = 0; e < count; ++e) {
                 cursor[e] = next;
@@ -3749,7 +3737,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
                 const size_t cols = std::min<size_t>(32, n - col);
                 const auto * b = weights + tile * panel_stride(w);
                 if (broadcast) {
-                    // A repeated expert sees the same input in every broadcast slot.
                     float * first = dst(order[starts[e]]) + col;
                     q6_compact_dot_tile(a, b, first, blocks, cols);
                     for (size_t r = starts[e] + 1; r < starts[e + 1]; ++r) {
@@ -3852,7 +3839,6 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
                 }
             }
         };
-        // Short streams do not amortize the pair barriers. Split M as well as N.
         if (tiles <= 4 * ctx.nth || panel != blocks * q6_compact_layout::tile_bytes) {
             for (size_t task = ctx.ith; task < tiles * (groups + tail); task += ctx.nth) {
                 const size_t tile = task % tiles;
@@ -4212,8 +4198,9 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
 #if defined(RISCV64_SPACEMIT_IME2)
             if (ggml_spacemit_get_optimal_repack_type(tensor)) {
                 // Each expert starts on a fresh panel, including when N is not divisible by 32.
-                return tensor->ne[2] * ((tensor->ne[1] + 31) / 32) * (tensor->ne[0] / QK_K) *
-                       ggml::cpu::riscv64_spacemit::q6_compact_layout::tile_bytes;
+                nbytes = tensor->ne[2] * ((tensor->ne[1] + 31) / 32) * (tensor->ne[0] / QK_K) *
+                         ggml::cpu::riscv64_spacemit::q6_compact_layout::tile_bytes;
+                break;
             }
 #endif
             return ggml_nbytes(tensor);

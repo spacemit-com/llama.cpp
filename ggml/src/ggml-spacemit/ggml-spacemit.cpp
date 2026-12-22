@@ -898,8 +898,6 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
             (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
     }
 
-    // Other repacked tensors require a complete upload. Tensors without a repack trait
-    // can be updated byte by byte.
     if (tensor->extra) {
         GGML_ASSERT(offset == 0);
         GGML_ASSERT(size == ggml_nbytes(tensor));

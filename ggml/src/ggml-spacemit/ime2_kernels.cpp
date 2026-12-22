@@ -4927,10 +4927,7 @@ void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-// For prefill, decode one N32 panel into private scratch once for all rows.
 // Fold the signed K16 scale into w exactly: w = 128 * hi + lo, 0 <= lo < 128.
-// Both parts fit signed IME operands. Each K256 dot is bounded by
-// 256 * 128 * 32 * 128, including the signed -128 scale.
 void q6_expand_panel(const uint8_t * packed, uint8_t * dst, size_t blocks) {
     using layout = ggml::cpu::riscv64_spacemit::q6_compact_layout;
     const auto lane = __riscv_vsrl_vx_u8m1(__riscv_vid_v_u8m1(128), 4, 128);
@@ -5043,8 +5040,6 @@ void q6_dot_m16(const uint8_t * a, const uint8_t * b, float * output, size_t blo
 #undef Q6_STORE_PAIR
 }
 
-// A signed K16 dot for each N8 slice. Two byte-wide multiply-adds recover
-// the fourth slice from the residual stored by q6_compact_pack_tile.
 #define Q6_DOT_HALF(A) \
     "vl1r.v v12, (t3)\n\t" \
     "addi t3, t3, 128\n\t" \
