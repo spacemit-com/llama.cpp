@@ -853,6 +853,30 @@ void pack_q41_i8_n32(const void * data, size_t k, int8_t * panel) {
     }
 }
 
+bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel) {
+    const bool direct = k > 0 && k % 64 == 0 &&
+                        (q40 ? pack_q40_i8_hp_n32 : pack_q41_i8_hp_n32)(blocks, panel, k / 32);
+    if (!direct) {
+        pack_q41_i8_n32(blocks, k, panel);
+    }
+    return direct;
+}
+
+void gemm_int8_prefill_m16n32(const int8_t * a,
+                              const int8_t * panel,
+                              size_t         k,
+                              uint8_t *      out,
+                              size_t         stride,
+                              const float *  sa,
+                              bool           hp) {
+    if (hp) {
+        gemm_kernel_i8i8_hp_m16n32(a, panel, k, out, stride, sa);
+    } else {
+        const auto * sb = reinterpret_cast<const float *>(panel + 32 * k);
+        gemm_kernel_i8i8_m16n32(a, panel, k / 32, out, stride, sa, sb);
+    }
+}
+
 void gemm_kernel_i8i2k_m1(const uint8_t * quant_a_ptr,
                           const uint8_t * quant_b_data,
                           float *         c_ptr,

@@ -122,14 +122,9 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
     if (shared_pack) {
         ctx.int8_retained = input;
     }
-    const auto pack_hp    = weights->type == GGML_TYPE_Q4_0 ? ime2::pack_q40_i8_hp_n32 : ime2::pack_q41_i8_hp_n32;
-    auto       pack_panel = [&](size_t n, int8_t * dst) {
+    auto pack_panel = [&](size_t n, int8_t * dst) {
         const auto * blocks = static_cast<const Q41Block<32, 32, 2> *>(weights->data) + n * (k / 32);
-        const bool   direct = k32 && pack_hp(blocks, dst, k / 32);
-        if (!direct) {
-            ime2::pack_q41_i8_n32(blocks, k, dst);
-        }
-        return direct;
+        return ime2::pack_int8_prefill_b_n32(blocks, k, weights->type == GGML_TYPE_Q4_0, dst);
     };
     panel_state * self    = nullptr;
     panel_state * peer    = nullptr;
@@ -166,13 +161,8 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
         const auto compute = [&](size_t n, const int8_t * panel, bool direct) {
             for (size_t i = 0; i < count; ++i) {
                 auto * tile = out + (m + i) * 16 * output->nb[1] + n * 32 * sizeof(float);
-                if (direct) {
-                    ime2::gemm_kernel_i8i8_hp_m16n32(a + i * 16 * k, panel, k, tile, output->nb[1], sa + i * 16);
-                } else {
-                    const auto * sb = reinterpret_cast<const float *>(panel + 32 * k);
-                    ime2::gemm_kernel_i8i8_m16n32(a + i * 16 * k, panel, k / 32, tile, output->nb[1],
-                                                  sa + i * 16, sb);
-                }
+                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, tile, output->nb[1], sa + i * 16,
+                                                direct);
             }
         };
         const size_t first = nt * lane / lanes;

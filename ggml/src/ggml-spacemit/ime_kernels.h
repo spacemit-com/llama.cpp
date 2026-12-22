@@ -363,6 +363,8 @@ void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, flo
 extern "C" bool pack_q41_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst);
+// Pack one INT8-prefill N32 panel; returns true when the HP layout was produced.
+bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel);
 
 // The integer kernel takes K/32 blocks. HP takes K elements (K % 64 == 0).
 extern "C" void gemm_kernel_i8i8_m16n32(const int8_t * a,
@@ -378,6 +380,13 @@ void            gemm_kernel_i8i8_hp_m16n32(const int8_t * a,
                                            uint8_t *      out,
                                            size_t         stride,
                                            const float *  sa);
+void            gemm_int8_prefill_m16n32(const int8_t * a,
+                                         const int8_t * panel,
+                                         size_t         k,
+                                         uint8_t *      out,
+                                         size_t         stride,
+                                         const float *  sa,
+                                         bool           hp);
 // Interleave GEMV A rows: input K32 block = [f32 scale][i16 -sum][32 i8].
 // Output = k_blks * 152 bytes, each [4 f32 scales][4 i16 -sum][4x32 i8].
 // count_m is 1..4; missing rows are zero padded. Source/destination cannot overlap.
