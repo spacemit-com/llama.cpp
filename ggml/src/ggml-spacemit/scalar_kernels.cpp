@@ -429,8 +429,8 @@ static void vec_dot_bf16_rvv_ordered_x2(int n, float * GGML_RESTRICT s,
     s[1] = (float) __riscv_vfmv_f_s_f64m1_f64(sum1);
 }
 
-// Keep the explicit F32 multiply for extreme exponents. In the normal
-// range widening uses the full F32 activation in the F64 multiply-add.
+// Check the exponent range on the original F32 activations.
+// Keep the explicit F32 multiply for extreme exponents.
 static bool bf16_widen_safe(const float * data, size_t count) {
     for (size_t i = 0; i < count;) {
         const size_t vl = __riscv_vsetvl_e32m4(count - i);

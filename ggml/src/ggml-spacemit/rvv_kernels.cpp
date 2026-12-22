@@ -110,8 +110,8 @@ void forward_mul_mat_f32_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst, c
     }
 }
 
-// Each lane multiplies BF16 weights by the original F32 activations
-// and accumulates the F32 products in K order in F64.
+// Each lane handles one output column of the packed BF16 panel.
+// Accumulate F32 products in K order in F64.
 template <int LMUL>
 __attribute__((noinline)) static void vec_dot_bf16_columns(
         size_t k, size_t columns, size_t pitch, const uint16_t * packed_weights, const float * rhs, float * out) {
