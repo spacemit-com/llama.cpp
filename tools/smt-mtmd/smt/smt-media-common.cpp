@@ -4,15 +4,14 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <stdexcept>
 
-#if defined(SMT_SPACEMIT_EP_PLUGIN)
-#    include <spacemit_ep/onnxruntime_ep_spacemit_env.h>
-#    include <algorithm>
-#    include <mutex>
-#elif !defined(_WIN32)
+#if !defined(_WIN32)
 #    include <dlfcn.h>
 #endif
+
+namespace onnxruntime {
+const OrtApi * g_ort = NULL;
+}
 
 namespace smt_media {
 
@@ -42,40 +41,17 @@ std::unordered_map<std::string, std::string> make_provider_options(
     if (provider_options.find("SPACEMIT_EP_INTER_THREAD_NUM") == provider_options.end()) {
         provider_options["SPACEMIT_EP_INTER_THREAD_NUM"] = std::to_string(default_inter_thread_num);
     }
-#if defined(SMT_SPACEMIT_EP_PLUGIN)
-    provider_options.try_emplace("SPACEMIT_EP_IMPL_BACKEND", "default");
-#endif
     return provider_options;
 }
 
-bool needs_spacemit_warmup(const std::unordered_map<std::string, std::string> & ep_config) {
-#if defined(SMT_SPACEMIT_EP_PLUGIN)
-    const auto backend = ep_config.find("SPACEMIT_EP_IMPL_BACKEND");
-    return backend != ep_config.end() && backend->second != "default";
-#else
-    (void) ep_config;
-    return true;
-#endif
-}
-
-Ort::Session create_spacemit_session(Ort::Env &                                           env,
-                                      const std::string &                                  model_path,
-                                      Ort::SessionOptions &                                options,
-                                      const std::unordered_map<std::string, std::string> & provider_options) {
-#if defined(SMT_SPACEMIT_EP_PLUGIN)
-    // The first session also initializes the EP's process-wide operator registry.
-    static std::mutex session_mutex;
-    std::lock_guard<std::mutex> lock(session_mutex);
-    const auto devices = env.GetEpDevices();
-    if (std::none_of(devices.begin(), devices.end(), [](const auto & device) {
-            const char * name = device.EpName();
-            return name && std::strcmp(name, spacemit::kSpacemiTEpName) == 0;
-        })) {
-        spacemit::RegisterSpacemiTEpLibrary(env);
-    }
-    spacemit::AppendSpacemiTEpToSessionOptions(env, options, provider_options);
-#elif defined(_WIN32)
-    throw std::runtime_error("SpacemiT EP dynamic loading is not supported on Windows");
+bool init_spacemit_execution_provider(Ort::SessionOptions &                                options,
+                                      const std::unordered_map<std::string, std::string> & provider_options,
+                                      std::string &                                        error_message) {
+#if defined(_WIN32)
+    (void) options;
+    (void) provider_options;
+    error_message = "SpacemiT EP dynamic loading is not supported on Windows";
+    return false;
 #else
     std::vector<const char *> keys;
     std::vector<const char *> values;
@@ -88,19 +64,26 @@ Ort::Session create_spacemit_session(Ort::Env &                                 
 
     void * handle = dlopen("libspacemit_ep.so", RTLD_NOW);
     if (!handle) {
-        throw std::runtime_error(std::string("failed to load libspacemit_ep.so: ") + dlerror());
+        error_message = std::string("failed to load libspacemit_ep.so: ") + dlerror();
+        return false;
     }
 
     auto * ep_init =
         reinterpret_cast<OrtStatus * (*) (OrtSessionOptions *, const char * const *, const char * const *, size_t)>(
             dlsym(handle, "OrtSessionOptionsSpaceMITEnvInit"));
     if (!ep_init) {
-        throw std::runtime_error(std::string("failed to find OrtSessionOptionsSpaceMITEnvInit: ") + dlerror());
+        error_message = std::string("failed to find OrtSessionOptionsSpaceMITEnvInit: ") + dlerror();
+        return false;
     }
 
-    Ort::ThrowOnError(ep_init(options, keys.data(), values.data(), keys.size()));
+    if (OrtStatus * status = ep_init(options, keys.data(), values.data(), keys.size())) {
+        error_message = Ort::GetApi().GetErrorMessage(status);
+        Ort::GetApi().ReleaseStatus(status);
+        return false;
+    }
+
+    return true;
 #endif
-    return Ort::Session(env, model_path.c_str(), options);
 }
 
 std::vector<const char *> make_name_ptrs(const std::vector<std::string> & names) {

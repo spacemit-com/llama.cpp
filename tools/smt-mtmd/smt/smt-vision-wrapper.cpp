@@ -24,6 +24,7 @@ using smt_media::find_closing_brace;
 using smt_media::get_ep_thread_num;
 using smt_media::get_io_names;
 using smt_media::has_spacemit_ep_affinity;
+using smt_media::init_spacemit_execution_provider;
 using smt_media::make_name_ptrs;
 using smt_media::make_tensor_f32;
 using smt_media::normalize_path;
@@ -55,13 +56,18 @@ class smt_ort_vision_engine {
                       << " to avoid conflicting with EP-managed affinity\n";
         }
 
-        session_ = smt_media::create_spacemit_session(env_, model_path_, session_options_, provider_options_);
+        std::string error_message;
+        if (!init_spacemit_execution_provider(session_options_, provider_options_, error_message)) {
+            throw std::runtime_error("[SMT][vision] failed to initialize Spacemit EP: " + error_message);
+        }
+
         std::cerr << "[SMT][vision] Spacemit EP enabled (";
         for (const auto & pair : provider_options_) {
             std::cerr << ", " << pair.first << "=" << pair.second;
         }
         std::cerr << ")\n";
 
+        session_          = Ort::Session(env_, model_path_.c_str(), session_options_);
         input_names_      = get_io_names(session_, true);
         output_names_     = get_io_names(session_, false);
         input_names_raw_  = make_name_ptrs(input_names_);
@@ -437,11 +443,14 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
         d.arch_name = canonicalize_vision_architecture(d.config.architectures[0]);
     }
 
-    // 2. Create vision engine and session
+    // 2. Initialize ORT API
+    onnxruntime::g_ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+
+    // 3. Create vision engine and session
     d.vision_engine =
         std::make_unique<smt_ort_vision_engine>(d.config.vision_model_path, d.config.ep_config, d.arch_name);
     (void) d.vision_engine->create_session();
-    if (warmup && smt_media::needs_spacemit_warmup(d.config.ep_config)) {
+    if (warmup) {
         warmup_vision_engine(*d.vision_engine, d.arch_name);
     }
 
