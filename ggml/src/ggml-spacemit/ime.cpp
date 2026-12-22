@@ -720,7 +720,7 @@ private:
         const float * feature = (const float *) src1->data;
         float *       output  = (float *) dst->data;
 
-        const int64_t gemm_m = ne11 * ne12 * ne13;
+        int64_t       gemm_m = ne11 * ne12 * ne13;
         const int64_t gemm_k = ne10;
         const int64_t gemm_n = ne01;
 
@@ -740,7 +740,7 @@ private:
         const int64_t b_k_blks = spacemit_kernels::div_round_up(gemm_k, b_blk_len);
 
         const int64_t row_stride_a        = a_k_blks * block_stride_a;
-        const int64_t gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
+        int64_t       gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
 
         if (ith == 0 && ctx.workspace_size < gemm_workspace_size) {
             GGML_ABORT("wsize less than gemm_workspace_size");
@@ -758,7 +758,7 @@ private:
         auto * quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
 
         constexpr int64_t row_align = 4;
-        const int64_t     row_blks  = spacemit_kernels::div_round_up(gemm_m, row_align);
+        int64_t           row_blks  = spacemit_kernels::div_round_up(gemm_m, row_align);
 
         const int64_t row_stride_b      = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
         const int64_t per_mb_rows_wsize = row_align * row_stride_a;
@@ -779,12 +779,14 @@ private:
                       NB_COLS == q8_ime2_plan::panel_cols && INTER_SIZE == QK8_0) {
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && nth == q8_ime2_plan::workers &&
                 quantize_a_i8_r4 && tcm_buffer != nullptr) {
-                const auto plan = plan_q8_ime2(gemm_m, gemm_n, b_k_blks, nth, row_stride_a, row_stride_b,
+                constexpr int64_t group = q8_ime2_plan::workers * q8_ime2_plan::kernel_rows;
+                const int64_t head_m = gemm_m > group ? gemm_m - gemm_m % group : gemm_m;
+                const auto plan = plan_q8_ime2(head_m, gemm_n, b_k_blks, nth, row_stride_a, row_stride_b,
                                                gemm_workspace_size, tcm_buffer_size);
                 if (plan.tile_m != q8_ime2_plan::shared_a) {
                     const bool direct_b   = plan.direct_b;
                     const int64_t n_parts = plan.n_parts;
-                    const int64_t rows    = gemm_m / (nth / n_parts);
+                    const int64_t rows    = head_m / (nth / n_parts);
                     const int64_t tile_m  = plan.tile_m;
                     const int64_t tile_n  = plan.tile_n;
                     const int64_t a_bytes = tile_m * row_stride_a;
@@ -814,12 +816,20 @@ private:
                             }
                         }
                     }
-                    return;
+                    if (head_m == gemm_m) {
+                        return;
+                    }
+                    feature += head_m * gemm_k;
+                    output  += head_m * gemm_n;
+                    gemm_m  -= head_m;
+                    row_blks            = spacemit_kernels::div_round_up(gemm_m, row_align);
+                    gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
+                } else {
+                    direct_decode = plan.direct_b;
+                    overlap_first = plan.overlap_first;
+                    overlap_tail  = plan.overlap_tail;
+                    staged_n_cols = plan.tile_n;
                 }
-                direct_decode = plan.direct_b;
-                overlap_first = plan.overlap_first;
-                overlap_tail  = plan.overlap_tail;
-                staged_n_cols = plan.tile_n;
             }
         }
 #endif
