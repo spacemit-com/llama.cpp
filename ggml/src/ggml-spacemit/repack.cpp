@@ -1105,6 +1105,9 @@ static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, siz
                         q[b] = q6_signed_bits(src + row * row_stride_blocks * 210, group * 16 + k);
                     }
                 }
+                // Store a residual in the six spare bits. For packed bytes p0..2,
+                // p0 + 4*p1 + 16*p2 recovers q3 modulo 64 without masking each part.
+                q[3] = (q[3] - 4u * q[0] - 16u * q[1]) & 63;
                 for (size_t b = 0; b < 3; ++b) {
                     payload[b * 128 + r * 16 + k] = (q[b] << 2) | ((q[3] >> (b * 2)) & 3);
                 }
@@ -1113,8 +1116,8 @@ static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, siz
     }
 }
 
-static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride) {
-    for (size_t r = 0; r < 32; ++r) {
+static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride, size_t rows) {
+    for (size_t r = 0; r < rows; ++r) {
         block_q6_K & block = raw[r * stride];
         memset(&block, 0, sizeof(block));
         memcpy(&block.d, tile + 2 * r, sizeof(block.d));
@@ -1125,7 +1128,7 @@ static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_
             for (size_t i = 0; i < 16; ++i) {
                 const uint8_t * lane = payload + (r % 8) * 16 + i;
                 const uint8_t bits = r < 24 ? lane[(r / 8) * 128] >> 2 :
-                    ((lane[0] & 3) | ((lane[128] & 3) << 2) | ((lane[256] & 3) << 4));
+                    ((lane[0] + 4 * lane[128] + 16 * lane[256]) & 63);
                 const uint8_t code = bits ^ 32;
                 const size_t k = group * 16 + i;
                 const size_t q = k / 32 % 4;
@@ -1136,322 +1139,91 @@ static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_
     }
 }
 
-int ggml::cpu::riscv64_spacemit::repack_q6_head_compact(ggml_tensor * t, const void * data, size_t size) {
-    if (size != ggml_nbytes(t) || !ggml_is_contiguous(t) || t->ne[0] != 2048 || t->ne[1] != 248320) {
+// Offsets passed by GGML (including views) address canonical Q6_K bytes.
+// Decode only intersecting tiles. A write must also preserve the other three
+// rows contributing to each residual byte.
+void ggml::cpu::riscv64_spacemit::q6_compact_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value) {
+    GGML_ASSERT(offset <= ggml_nbytes(root) && size <= ggml_nbytes(root) - offset);
+    if (size == 0) {
+        return;
+    }
+    constexpr size_t bytes = sizeof(block_q6_K);
+    const size_t blocks = root->ne[0] / QK_K;
+    const size_t n = root->ne[1];
+    const size_t panels = (n + 31) / 32;
+    const size_t first = offset / bytes;
+    const size_t last = (offset + size - 1) / bytes;
+    for (size_t matrix = first / blocks / n; matrix <= last / blocks / n; ++matrix) {
+        const size_t begin = std::max(first / blocks, matrix * n) - matrix * n;
+        const size_t end = std::min(last / blocks - matrix * n + 1, n);
+        for (size_t t = begin / 32; t <= (end - 1) / 32; ++t) {
+            const size_t rows = std::min<size_t>(32, n - 32 * t);
+            const size_t row = matrix * n + t * 32;
+            for (size_t k = 0; k < blocks; ++k) {
+                auto * tile = static_cast<uint8_t *>(root->data) +
+                              ((matrix * panels + t) * blocks + k) * q6_compact_layout::tile_bytes;
+                block_q6_K raw[32];
+                q6_compact_unpack_tile(tile, raw, 1, rows);
+                for (size_t r = 0; r < rows; ++r) {
+                    const size_t pos = ((row + r) * blocks + k) * bytes;
+                    const size_t lo = std::max(pos, offset);
+                    const size_t hi = std::min(pos + bytes, offset + size);
+                    if (lo >= hi) {
+                        continue;
+                    }
+                    auto * part = reinterpret_cast<uint8_t *>(&raw[r]) + (lo - pos);
+                    if (dst) {
+                        memcpy(static_cast<uint8_t *>(dst) + (lo - offset), part, hi - lo);
+                    } else if (src) {
+                        memcpy(part, static_cast<const uint8_t *>(src) + (lo - offset), hi - lo);
+                    } else {
+                        memset(part, value, hi - lo);
+                    }
+                }
+                if (!dst) {
+                    q6_compact_pack_tile(raw, 1, rows, tile);
+                }
+            }
+        }
+    }
+}
+
+int ggml::cpu::riscv64_spacemit::repack_q6_compact(ggml_tensor * t, const void * data, size_t size) {
+    if (size != ggml_nbytes(t) || !ggml_is_contiguous(t) || t->ne[0] % QK_K != 0) {
         return -1;
     }
     static_assert(sizeof(block_q6_K) == 210);
     const size_t blocks = t->ne[0] / QK_K;
     auto * dst = static_cast<uint8_t *>(t->data);
     const auto * src = static_cast<const block_q6_K *>(data);
-    for (int64_t n = 0; n < t->ne[1]; n += 32) {
-        for (size_t b = 0; b < blocks; ++b) {
-            q6_compact_pack_tile(src + n * blocks + b, blocks, 32, dst);
-            dst += q6_compact_layout::tile_bytes;
+    for (int64_t expert = 0; expert < t->ne[2]; ++expert) {
+        for (int64_t n = 0; n < t->ne[1]; n += 32) {
+            for (size_t b = 0; b < blocks; ++b) {
+                q6_compact_pack_tile(src + n * blocks + b, blocks, std::min<int64_t>(32, t->ne[1] - n), dst);
+                dst += q6_compact_layout::tile_bytes;
+            }
         }
+        src += t->ne[1] * blocks;
     }
     return 0;
 }
 
-void ggml::cpu::riscv64_spacemit::unpack_q6_head_compact(const ggml_tensor * t, void * data, size_t size) {
-    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[0] == 2048 && t->ne[1] == 248320);
+void ggml::cpu::riscv64_spacemit::unpack_q6_compact(const ggml_tensor * t, void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[0] % QK_K == 0);
     const size_t blocks = t->ne[0] / QK_K;
     const auto * src = static_cast<const uint8_t *>(t->data);
     auto * dst = static_cast<block_q6_K *>(data);
-    for (int64_t n = 0; n < t->ne[1]; n += 32) {
-        for (size_t b = 0; b < blocks; ++b) {
-            q6_compact_unpack_tile(src, dst + n * blocks + b, blocks);
-            src += q6_compact_layout::tile_bytes;
+    for (int64_t expert = 0; expert < t->ne[2]; ++expert) {
+        for (int64_t n = 0; n < t->ne[1]; n += 32) {
+            for (size_t b = 0; b < blocks; ++b) {
+                q6_compact_unpack_tile(src, dst + n * blocks + b, blocks, std::min<int64_t>(32, t->ne[1] - n));
+                src += q6_compact_layout::tile_bytes;
+            }
         }
+        dst += t->ne[1] * blocks;
     }
 }
 #endif
-
-static int repack_q6_k_to_q8_0_32_bl_ref(ggml_tensor *              t,
-                                         int                        interleave_block,
-                                         const void * GGML_RESTRICT data,
-                                         size_t                     data_size) {
-    GGML_ASSERT(t->type == GGML_TYPE_Q6_K);
-    GGML_ASSERT(interleave_block == 32);
-    GGML_ASSERT(QK_K / QK4_1 == 8);
-
-    constexpr int nrows_interleaved = 32;
-
-    block_q8_0x32 *    dst = (block_q8_0x32 *) t->data;
-    const block_q6_K * src = (const block_q6_K *) data;
-    block_q8_0         dst_tmp[32];
-    int8_t             aux8[QK4_1];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[0] % QK_K != 0) {
-        return -1;
-    }
-
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        int64_t nrow_real = std::min((int64_t) nrow - b, (int64_t) nrows_interleaved);
-        for (int64_t x = 0; x < nblocks; x++) {
-            for (int bi = 0; bi < 8; bi++) {
-                int i = 0;
-                for (; i < nrow_real; i++) {
-                    const uint8_t * q4     = src[x + i * nblocks].ql;
-                    const uint8_t * qh     = src[x + i * nblocks].qh;
-                    const int8_t *  scales = src[x + i * nblocks].scales;
-                    float           d      = GGML_FP16_TO_FP32(src[x + i * nblocks].d);
-
-                    q4 += 64 * (bi / 4);
-                    qh += 32 * (bi / 4);
-                    int8_t * GGML_RESTRICT a = aux8;
-
-                    int8_t bi_idx = bi % 4;
-
-                    if (bi_idx == 0) {
-                        for (int l = 0; l < 32; ++l) {
-                            a[l] = (int8_t) ((q4[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                        }
-                    } else if (bi_idx == 1) {
-                        for (int l = 0; l < 32; ++l) {
-                            a[l] = (int8_t) ((q4[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                        }
-                    } else if (bi_idx == 2) {
-                        for (int l = 0; l < 32; ++l) {
-                            a[l] = (int8_t) ((q4[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                        }
-                    } else if (bi_idx == 3) {
-                        for (int l = 0; l < 32; ++l) {
-                            a[l] = (int8_t) ((q4[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                        }
-                    }
-                    a = aux8;
-
-                    float a_max_abs = 0.0f;
-                    float scale_0   = scales[bi * 2 + 0] * d;
-                    float scale_1   = scales[bi * 2 + 1] * d;
-                    for (int l = 0; l < 16; ++l) {
-                        a_max_abs = std::max(a_max_abs, std::abs(a[l] * scale_0));
-                    }
-
-                    for (int l = 16; l < 32; ++l) {
-                        a_max_abs = std::max(a_max_abs, std::abs(a[l] * scale_1));
-                    }
-
-                    float reflect_scale   = a_max_abs / ((1 << 7) - 1);
-                    float reflect_scale_0 = scale_0 / reflect_scale;
-                    float reflect_scale_1 = scale_1 / reflect_scale;
-
-                    for (int l = 0; l < 16; ++l) {
-                        float a_temp = std::clamp(std::nearbyintf(a[l] * reflect_scale_0), -128.0f, 127.0f);
-                        a[l]         = (int8_t) (a_temp);
-                    }
-
-                    for (int l = 16; l < 32; ++l) {
-                        float a_temp = std::clamp(std::nearbyintf(a[l] * reflect_scale_1), -128.0f, 127.0f);
-                        a[l]         = (int8_t) (a_temp);
-                    }
-
-                    dst_tmp[i].d = GGML_FP32_TO_FP16(reflect_scale);
-
-                    memcpy(dst_tmp[i].qs, a, 32 * sizeof(int8_t));
-                }
-
-                for (; i < nrows_interleaved; i++) {
-                    memset(&dst_tmp[i], 0, sizeof(block_q8_0));
-                }
-
-                *dst++ = make_block_q8_0x32(dst_tmp, interleave_block);
-            }
-        }
-        src += nrows_interleaved * nblocks;
-    }
-    return 0;
-
-    GGML_UNUSED(data_size);
-}
-
-// RVV optimized version of repack_q6_k_to_q8_0_32_bl
-// Vectorizes the Q6_K dequant -> requant pipeline using RVV intrinsics.
-// For each sub-block (bi), dequant 32 Q6_K values to int6 -> apply two sub-block scales ->
-// find max abs -> compute reflect_scale -> requant to int8 -> gather d with stride load.
-static int repack_q6_k_to_q8_0_32_bl(ggml_tensor *              t,
-                                     int                        interleave_block,
-                                     const void * GGML_RESTRICT data,
-                                     size_t                     data_size) {
-    GGML_ASSERT(t->type == GGML_TYPE_Q6_K);
-    GGML_ASSERT(interleave_block == 32);
-    GGML_ASSERT(QK_K / QK4_1 == 8);
-
-    constexpr int nrows_interleaved = 32;
-
-    block_q8_0x32 *    dst     = (block_q8_0x32 *) t->data;
-    const block_q6_K * src     = (const block_q6_K *) data;
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
-        return -1;
-    }
-
-    const ptrdiff_t row_stride = (ptrdiff_t) nblocks * sizeof(block_q6_K);
-
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
-            for (int bi = 0; bi < 8; bi++) {
-                // --- 1) Gather 32 d values with stride load ---
-                // We need to compute reflect_scale per row first, so gather d later.
-                // Process each row: dequant Q6_K sub-block -> requant to Q8_0
-                for (int i = 0; i < nrows_interleaved; i++) {
-                    const block_q6_K * src_blk = &src[x + i * nblocks];
-                    const uint8_t *    q4      = src_blk->ql + 64 * (bi / 4);
-                    const uint8_t *    qh      = src_blk->qh + 32 * (bi / 4);
-                    const int8_t *     scales  = src_blk->scales;
-                    float              d       = GGML_FP16_TO_FP32(src_blk->d);
-
-                    int8_t bi_idx = bi % 4;
-
-                    // --- Dequant 32 Q6_K values to int6 (range [-32, 31]) using RVV ---
-                    // vl = 32 for e8m2 (VLEN=256) or loop for smaller VLEN
-                    const size_t vl16 = __riscv_vsetvl_e8m1(16);
-
-                    vint8m1_t va_lo, va_hi;  // 16 elements each
-
-                    if (bi_idx == 0) {
-                        // a[l] = (q4[l] & 0xF) | (((qh[l] >> 0) & 3) << 4) - 32
-                        vuint8m1_t vq4_lo = __riscv_vle8_v_u8m1(q4, vl16);
-                        vuint8m1_t vq4_hi = __riscv_vle8_v_u8m1(q4 + 16, vl16);
-                        vuint8m1_t vqh_lo = __riscv_vle8_v_u8m1(qh, vl16);
-                        vuint8m1_t vqh_hi = __riscv_vle8_v_u8m1(qh + 16, vl16);
-
-                        vuint8m1_t vlo4_lo = __riscv_vand_vx_u8m1(vq4_lo, 0x0F, vl16);
-                        vuint8m1_t vlo4_hi = __riscv_vand_vx_u8m1(vq4_hi, 0x0F, vl16);
-                        vuint8m1_t vh_lo   = __riscv_vsll_vx_u8m1(__riscv_vand_vx_u8m1(vqh_lo, 0x03, vl16), 4, vl16);
-                        vuint8m1_t vh_hi   = __riscv_vsll_vx_u8m1(__riscv_vand_vx_u8m1(vqh_hi, 0x03, vl16), 4, vl16);
-
-                        vuint8m1_t vcomb_lo = __riscv_vor_vv_u8m1(vlo4_lo, vh_lo, vl16);
-                        vuint8m1_t vcomb_hi = __riscv_vor_vv_u8m1(vlo4_hi, vh_hi, vl16);
-
-                        va_lo = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_lo), 32, vl16);
-                        va_hi = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_hi), 32, vl16);
-                    } else if (bi_idx == 1) {
-                        // a[l] = (q4[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4) - 32
-                        vuint8m1_t vq4_lo = __riscv_vle8_v_u8m1(q4 + 32, vl16);
-                        vuint8m1_t vq4_hi = __riscv_vle8_v_u8m1(q4 + 48, vl16);
-                        vuint8m1_t vqh_lo = __riscv_vle8_v_u8m1(qh, vl16);
-                        vuint8m1_t vqh_hi = __riscv_vle8_v_u8m1(qh + 16, vl16);
-
-                        vuint8m1_t vlo4_lo = __riscv_vand_vx_u8m1(vq4_lo, 0x0F, vl16);
-                        vuint8m1_t vlo4_hi = __riscv_vand_vx_u8m1(vq4_hi, 0x0F, vl16);
-                        vuint8m1_t vh_lo   = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_lo, 2, vl16), 0x03, vl16), 4, vl16);
-                        vuint8m1_t vh_hi = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_hi, 2, vl16), 0x03, vl16), 4, vl16);
-
-                        vuint8m1_t vcomb_lo = __riscv_vor_vv_u8m1(vlo4_lo, vh_lo, vl16);
-                        vuint8m1_t vcomb_hi = __riscv_vor_vv_u8m1(vlo4_hi, vh_hi, vl16);
-
-                        va_lo = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_lo), 32, vl16);
-                        va_hi = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_hi), 32, vl16);
-                    } else if (bi_idx == 2) {
-                        // a[l] = (q4[l] >> 4) | (((qh[l] >> 4) & 3) << 4) - 32
-                        vuint8m1_t vq4_lo = __riscv_vle8_v_u8m1(q4, vl16);
-                        vuint8m1_t vq4_hi = __riscv_vle8_v_u8m1(q4 + 16, vl16);
-                        vuint8m1_t vqh_lo = __riscv_vle8_v_u8m1(qh, vl16);
-                        vuint8m1_t vqh_hi = __riscv_vle8_v_u8m1(qh + 16, vl16);
-
-                        vuint8m1_t vhi4_lo = __riscv_vsrl_vx_u8m1(vq4_lo, 4, vl16);
-                        vuint8m1_t vhi4_hi = __riscv_vsrl_vx_u8m1(vq4_hi, 4, vl16);
-                        vuint8m1_t vh_lo   = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_lo, 4, vl16), 0x03, vl16), 4, vl16);
-                        vuint8m1_t vh_hi = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_hi, 4, vl16), 0x03, vl16), 4, vl16);
-
-                        vuint8m1_t vcomb_lo = __riscv_vor_vv_u8m1(vhi4_lo, vh_lo, vl16);
-                        vuint8m1_t vcomb_hi = __riscv_vor_vv_u8m1(vhi4_hi, vh_hi, vl16);
-
-                        va_lo = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_lo), 32, vl16);
-                        va_hi = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_hi), 32, vl16);
-                    } else {  // bi_idx == 3
-                        // a[l] = (q4[l+32] >> 4) | (((qh[l] >> 6) & 3) << 4) - 32
-                        vuint8m1_t vq4_lo = __riscv_vle8_v_u8m1(q4 + 32, vl16);
-                        vuint8m1_t vq4_hi = __riscv_vle8_v_u8m1(q4 + 48, vl16);
-                        vuint8m1_t vqh_lo = __riscv_vle8_v_u8m1(qh, vl16);
-                        vuint8m1_t vqh_hi = __riscv_vle8_v_u8m1(qh + 16, vl16);
-
-                        vuint8m1_t vhi4_lo = __riscv_vsrl_vx_u8m1(vq4_lo, 4, vl16);
-                        vuint8m1_t vhi4_hi = __riscv_vsrl_vx_u8m1(vq4_hi, 4, vl16);
-                        vuint8m1_t vh_lo   = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_lo, 6, vl16), 0x03, vl16), 4, vl16);
-                        vuint8m1_t vh_hi = __riscv_vsll_vx_u8m1(
-                            __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(vqh_hi, 6, vl16), 0x03, vl16), 4, vl16);
-
-                        vuint8m1_t vcomb_lo = __riscv_vor_vv_u8m1(vhi4_lo, vh_lo, vl16);
-                        vuint8m1_t vcomb_hi = __riscv_vor_vv_u8m1(vhi4_hi, vh_hi, vl16);
-
-                        va_lo = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_lo), 32, vl16);
-                        va_hi = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(vcomb_hi), 32, vl16);
-                    }
-
-                    // --- Widen to i16 for scaled abs computation ---
-                    float scale_0 = scales[bi * 2 + 0] * d;
-                    float scale_1 = scales[bi * 2 + 1] * d;
-
-                    // Widen i8 -> i16 -> f32 for abs*scale computation
-                    vint16m2_t va_lo_w = __riscv_vsext_vf2_i16m2(va_lo, vl16);
-                    vint16m2_t va_hi_w = __riscv_vsext_vf2_i16m2(va_hi, vl16);
-
-                    // Compute |a[l] * scale_0| for lo half, |a[l] * scale_1| for hi half
-                    vfloat32m4_t vf_lo = __riscv_vfcvt_f_x_v_f32m4(__riscv_vsext_vf2_i32m4(va_lo_w, vl16), vl16);
-                    vfloat32m4_t vf_hi = __riscv_vfcvt_f_x_v_f32m4(__riscv_vsext_vf2_i32m4(va_hi_w, vl16), vl16);
-
-                    vfloat32m4_t vabs_lo = __riscv_vfabs_v_f32m4(__riscv_vfmul_vf_f32m4(vf_lo, scale_0, vl16), vl16);
-                    vfloat32m4_t vabs_hi = __riscv_vfabs_v_f32m4(__riscv_vfmul_vf_f32m4(vf_hi, scale_1, vl16), vl16);
-
-                    // Find max abs across both halves
-                    vfloat32m4_t vabs_max = __riscv_vfmax_vv_f32m4(vabs_lo, vabs_hi, vl16);
-
-                    // Reduce to scalar max
-                    vfloat32m1_t vzero     = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-                    vfloat32m1_t vmax_red  = __riscv_vfredmax_vs_f32m4_f32m1(vabs_max, vzero, vl16);
-                    float        a_max_abs = __riscv_vfmv_f_s_f32m1_f32(vmax_red);
-
-                    float reflect_scale   = a_max_abs / 127.0f;
-                    float reflect_scale_0 = scale_0 / reflect_scale;
-                    float reflect_scale_1 = scale_1 / reflect_scale;
-
-                    // --- Requant: a[l] = clamp(nearbyint(a[l] * reflect_scale_x), -128, 127) ---
-                    vfloat32m4_t vscaled_lo = __riscv_vfmul_vf_f32m4(vf_lo, reflect_scale_0, vl16);
-                    vfloat32m4_t vscaled_hi = __riscv_vfmul_vf_f32m4(vf_hi, reflect_scale_1, vl16);
-
-                    // fcvt.x rounds to nearest (using current rounding mode)
-                    vint32m4_t vi_lo = __riscv_vfcvt_x_f_v_i32m4(vscaled_lo, vl16);
-                    vint32m4_t vi_hi = __riscv_vfcvt_x_f_v_i32m4(vscaled_hi, vl16);
-
-                    // Clamp to [-128, 127]
-                    vi_lo = __riscv_vmax_vx_i32m4(vi_lo, -128, vl16);
-                    vi_lo = __riscv_vmin_vx_i32m4(vi_lo, 127, vl16);
-                    vi_hi = __riscv_vmax_vx_i32m4(vi_hi, -128, vl16);
-                    vi_hi = __riscv_vmin_vx_i32m4(vi_hi, 127, vl16);
-
-                    // Narrow i32 -> i16 -> i8
-                    vint16m2_t vi16_lo = __riscv_vncvt_x_x_w_i16m2(vi_lo, vl16);
-                    vint16m2_t vi16_hi = __riscv_vncvt_x_x_w_i16m2(vi_hi, vl16);
-                    vint8m1_t  vi8_lo  = __riscv_vncvt_x_x_w_i8m1(vi16_lo, vl16);
-                    vint8m1_t  vi8_hi  = __riscv_vncvt_x_x_w_i8m1(vi16_hi, vl16);
-
-                    // Store d and qs directly into dst block
-                    dst->d[i]   = GGML_FP32_TO_FP16(reflect_scale);
-                    int8_t * dq = (int8_t *) dst->qs + i * QK8_0;
-                    __riscv_vse8_v_i8m1(dq, vi8_lo, vl16);
-                    __riscv_vse8_v_i8m1(dq + 16, vi8_hi, vl16);
-                }
-                dst++;
-            }
-        }
-        src += nrows_interleaved * nblocks;
-    }
-    return 0;
-
-    GGML_UNUSED(data_size);
-}
 
 static int repack_q8_0_to_q8_0_32_bl_ref(ggml_tensor *              t,
                                          int                        interleave_block,
@@ -1898,14 +1670,6 @@ template <> int repack<block_q4_K, 256, 32>(ggml_tensor * t, const void * data, 
 
 template <> int repack<block_q4_K, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_k_to_q4_1_32_bl(t, 32, data, data_size);
-}
-
-template <> int repack<block_q6_K, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
-#if 1
-    return q8_0x32_finish(t, repack_q6_k_to_q8_0_32_bl_ref(t, 32, data, data_size));
-#else
-    return repack_q6_k_to_q8_0_32_bl(t, 32, data, data_size);
-#endif
 }
 
 // Q5_0 -> Q8_0 at load time, exact: Q5_0 value d * (q - 16) with q in [0, 31] is Q8_0 with the same d and

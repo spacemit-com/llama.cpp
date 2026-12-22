@@ -841,9 +841,6 @@ static void * ggml_backend_spacemit_buffer_get_base(ggml_backend_buffer_t buffer
 
 static enum ggml_status ggml_backend_spacemit_buffer_init_tensor(ggml_backend_buffer_t buffer,
                                                                    ggml_tensor *         tensor) {
-    if (!ggml_spacemit_q6_compact_view_supported(tensor)) {
-        GGML_ABORT("SPACEMIT: unsupported view into compact Q6_K tensor %s", tensor->name);
-    }
     tensor->extra =
         (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
 
@@ -858,6 +855,14 @@ static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buf
                                                          size_t                offset,
                                                          size_t                size) {
     GGML_ASSERT(tensor);
+    const size_t logical_size = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
+        ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, nullptr, value);
+        return;
+    }
+#endif
     memset((char *) tensor->data + offset, value, size);
 
     GGML_UNUSED(buffer);
@@ -876,7 +881,16 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                       const void *          data,
                                                       size_t                offset,
                                                       size_t                size) {
-    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+    const size_t logical_size = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
+        if (tensor != root || offset != 0 || size != logical_size) {
+            ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, data, 0);
+            return;
+        }
+    }
+#endif
 
     if (!tensor->extra && (tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_F32) &&
         ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
@@ -884,7 +898,7 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
             (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
     }
 
-    // Repacked tensors require a complete upload. Tensors without a repack trait
+    // Other repacked tensors require a complete upload. Tensors without a repack trait
     // can be updated byte by byte.
     if (tensor->extra) {
         GGML_ASSERT(offset == 0);
@@ -905,6 +919,14 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
                                                      size_t                size) {
     const size_t logical_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
+        if (tensor != root || offset != 0 || size != logical_size) {
+            ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, data, nullptr, 0);
+            return;
+        }
+    }
+#endif
     if (tensor->extra) {
         if (offset == 0 && size == logical_size) {
             ggml_riscv64_spacemit_unpack_tensor(tensor, data, size);
