@@ -247,7 +247,6 @@ void forward_pad_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const size_t  nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
     const size_t  nb1  = op->nb[1],   nb2  = op->nb[2],   nb3  = op->nb[3];
 
-    // Same op_params layout as the CPU backend: left/right padding per dim, then the circular flag.
     const int32_t lp0 = ggml_get_op_params_i32(op, 0), rp0 = ggml_get_op_params_i32(op, 1);
     const int32_t lp1 = ggml_get_op_params_i32(op, 2), rp1 = ggml_get_op_params_i32(op, 3);
     const int32_t lp2 = ggml_get_op_params_i32(op, 4), rp2 = ggml_get_op_params_i32(op, 5);
@@ -283,8 +282,14 @@ void forward_pad_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         }
 
         const char * src_row = (const char *)src0->data + (i1 - lp1)*nb01 + (i2 - lp2)*nb02 + (i3 - lp3)*nb03;
-        for (int64_t i0 = 0; i0 < ne0; ++i0) {
-            dst_row[i0] = (i0 >= lp0 && i0 < ne0 - rp0) ? *(const float *)(src_row + (i0 - lp0)*nb00) : 0.0f;
+        if (nb00 == sizeof(float) && lp0 >= 0 && rp0 >= 0) {
+            std::memset(dst_row, 0, lp0 * sizeof(float));
+            std::memcpy(dst_row + lp0, src_row, ne00 * sizeof(float));
+            std::memset(dst_row + lp0 + ne00, 0, rp0 * sizeof(float));
+        } else {
+            for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                dst_row[i0] = (i0 >= lp0 && i0 < ne0 - rp0) ? *(const float *)(src_row + (i0 - lp0)*nb00) : 0.0f;
+            }
         }
     }
 }
