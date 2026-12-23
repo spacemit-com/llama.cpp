@@ -1738,6 +1738,17 @@ static void forward_im2col_3x3(ggml::spacemit::context & ctx, ggml_tensor * op) 
     }
 }
 
+static bool im2col_3x3_supported(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    const int32_t *     p = op->op_params;
+    return w && x && w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == x->ne[2] &&
+           !ggml_is_empty(x) && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+           !ggml_spacemit_is_f32_as_q8_0(x) &&
+           op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
+           p[0] == 2 && p[1] == 2 && p[2] == 1 && p[3] == 1 && p[4] == 1 && p[5] == 1 && p[6] == 1;
+}
+
 #if defined(RISCV64_SPACEMIT_IME2)
 static bool dense_f16_pair_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
@@ -1804,9 +1815,106 @@ static size_t dense_f16_work_size(int n_threads, int64_t m, int64_t k) {
            (size_t) n_threads * (32 * k * sizeof(_Float16) + m_pad * 32 * sizeof(float));
 }
 
+// Columns [j, j + cols) of the im2col matrix (one column per output pixel), input channels
+// [c0, c0 + cn), as one zero-padded [9 * cn / 8][32][8] panel packed from the im2col input.
+// cn is a multiple of 8, or 1 for a single-channel input, whose nine taps pad to two K8 blocks.
+static void pack_im2col_3x3_panel(_Float16 * dst, const ggml_tensor * col, int64_t j, int cols, int64_t c0, int64_t cn) {
+    const ggml_tensor * x  = col->src[1];
+    const int64_t       w  = x->ne[0];
+    const int64_t       h  = x->ne[1];
+    const int64_t       ow = col->ne[1];
+    const int64_t       oh = col->ne[2];
+    // runs of output pixels that share one output row
+    struct run {
+        const char * plane;
+        int64_t      oy;
+        int          ox;
+        int          len;
+        int          at;
+    };
+    run runs[32];
+    int n_runs = 0;
+    for (int r = 0; r < cols; ) {
+        const int64_t row = (j + r) / ow;
+        const int     ox  = (int) ((j + r) % ow);
+        const int     len = (int) std::min<int64_t>(cols - r, ow - ox);
+        runs[n_runs++] = { (const char *) x->data + (row / oh) * x->nb[3], row % oh, ox, len, r };
+        r += len;
+    }
+    // t[9 * channel + 3 * ky + kx][pixel] for eight channels, i.e. nine K8 blocks
+    alignas(64) uint16_t t[72 * 32];
+    const int group  = cn == 1 ? 1 : 8;
+    const int blocks = cn == 1 ? 2 : 9;
+    if (cols < 32 || group < 8) {
+        memset(t, 0, sizeof(t));
+    }
+    const vfloat32m2_t zero = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+    for (int64_t g = 0; g < cn; g += 8) {
+        for (int c = 0; c < group; ++c) {
+            // A large channel plane is first read here: fetch the rows of the next one early.
+            if (x->nb[2] >= 8192 && c0 + g + c + 1 < x->ne[2]) {
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &  s     = runs[i];
+                    const char * plane = s.plane + (c0 + g + c + 1) * x->nb[2];
+                    for (int64_t y = std::max<int64_t>(0, 2 * s.oy - 1); y <= std::min<int64_t>(h - 1, 2 * s.oy + 1); ++y) {
+                        const int64_t first = std::max<int64_t>(0, 2 * (int64_t) s.ox - 1);
+                        const int64_t count = std::min<int64_t>(w - first, 2 * s.len + 1);
+                        const char * row = plane + y * x->nb[1] + first * sizeof(float);
+                        for (int64_t o = 0; o < count * (int64_t) sizeof(float); o += 64) {
+                            __builtin_prefetch(row + o, 0, 3);
+                        }
+                    }
+                }
+            }
+            for (int ky = 0; ky < 3; ++ky) {
+                uint16_t * taps = t + (c * 9 + ky * 3) * 32;
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &   s = runs[i];
+                    const int64_t y = 2 * s.oy - 1 + ky;
+                    if (y < 0 || y >= h) {
+                        for (int kx = 0; kx < 3; ++kx) {
+                            memset(taps + kx * 32 + s.at, 0, s.len * sizeof(uint16_t));
+                        }
+                        continue;
+                    }
+                    // Even and odd input pixels of the run are the centre and right taps; the left tap is
+                    // the right tap of the previous output pixel.
+                    const float * in    = (const float *) (s.plane + (c0 + g + c) * x->nb[2] + y * x->nb[1]) + 2 * s.ox;
+                    const size_t  avail = (size_t) std::min<int64_t>(2 * s.len, w - 2 * s.ox);
+                    const vfloat16m1_t v      = __riscv_vfncvt_f_f_w_f16m1(__riscv_vle32_v_f32m2_tu(zero, in, avail), 64);
+                    const vuint32m1_t  pairs  = __riscv_vreinterpret_v_u16m1_u32m1(__riscv_vreinterpret_v_f16m1_u16m1(v));
+                    const vuint16mf2_t centre = __riscv_vnsrl_wx_u16mf2(pairs, 0, s.len);
+                    const vuint16mf2_t right  = __riscv_vnsrl_wx_u16mf2(pairs, 16, s.len);
+                    uint16_t first = 0;
+                    if (s.ox > 0) {
+                        const _Float16 f = (_Float16) in[-1];
+                        memcpy(&first, &f, sizeof(first));
+                    }
+                    __riscv_vse16_v_u16mf2(taps + s.at, __riscv_vslide1up_vx_u16mf2(right, first, s.len), s.len);
+                    __riscv_vse16_v_u16mf2(taps + 32 + s.at, centre, s.len);
+                    __riscv_vse16_v_u16mf2(taps + 64 + s.at, right, s.len);
+                }
+            }
+        }
+        // each [8][32] block becomes [32][8] panel rows
+        auto * out = (uint16_t *) (dst + g / 8 * 9 * 256);
+        for (int q = 0; q < blocks; ++q) {
+            const uint16_t * tq = t + q * 8 * 32;
+            const vuint16mf2x8_t block = __riscv_vcreate_v_u16mf2x8(
+                __riscv_vle16_v_u16mf2(tq, 32), __riscv_vle16_v_u16mf2(tq + 32, 32),
+                __riscv_vle16_v_u16mf2(tq + 64, 32), __riscv_vle16_v_u16mf2(tq + 96, 32),
+                __riscv_vle16_v_u16mf2(tq + 128, 32), __riscv_vle16_v_u16mf2(tq + 160, 32),
+                __riscv_vle16_v_u16mf2(tq + 192, 32), __riscv_vle16_v_u16mf2(tq + 224, 32));
+            __riscv_vsseg8e16_v_u16mf2x8(out + q * 256, block, 32);
+        }
+    }
+}
+
 // One K block at a time. A worker owns a range of N32 panels and keeps the F32 sums of a few of them
 // in [panel][m][32] tiles of its TCM, so each strided output row is written once.
-static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, const _Float16 * a, int64_t k, int64_t kc) {
+// With col set, the N panels are packed from the input of that im2col node instead of op->src[0].
+static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, const _Float16 * a, int64_t k, int64_t kc,
+                              const ggml_tensor * col) {
     const ggml_tensor * x     = op->src[0];
     const int64_t       n     = op->ne[0];
     const int64_t       m     = op->ne[1];
@@ -1830,8 +1938,13 @@ static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, c
         for (int64_t k0 = 0; k0 < k; k0 += kc) {
             const int64_t kb = std::min(kc, k - k0);
             for (int64_t q = 0; q < count; ++q) {
-                const int64_t j = (p + q) * 32;
-                pack_f16_panel(b, x, j, (int) std::min<int64_t>(32, n - j), 32, k0, kb);
+                const int64_t j    = (p + q) * 32;
+                const int     cols = (int) std::min<int64_t>(32, n - j);
+                if (col) {
+                    pack_im2col_3x3_panel(b, col, j, cols, k0 / 9, col->src[1]->ne[2] == 1 ? 1 : kb / 9);
+                } else {
+                    pack_f16_panel(b, x, j, cols, 32, k0, kb);
+                }
                 float * tile = tiles + q * m_pad * 32;
                 for (int64_t i = 0; i < m; i += 16) {
                     // packed A is [k/8][16][8] per M panel: 16 F16 per unit of K
@@ -1857,20 +1970,26 @@ static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, c
     }
 }
 
+static _Float16 * dense_f16_pack_a(ggml::spacemit::context & ctx, const ggml_tensor * op, int64_t k) {
+    const int64_t m = op->ne[1];
+    auto * a = (_Float16 *) GGML_PAD((uintptr_t) ctx.workspace, 128);
+    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
+        pack_f16_panel(a + i * k, op->src[1], i, (int) std::min<int64_t>(16, m - i), 16, 0, op->src[1]->ne[0]);
+    }
+    ctx.sync();
+    return a;
+}
+
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * x     = op->src[0];
     const int64_t       k     = GGML_PAD(x->ne[0], 8);
     const int64_t       n     = op->ne[0];
     const int64_t       m     = op->ne[1];
     const int64_t       m_pad = GGML_PAD(m, 16);
-    auto * a = (_Float16 *) GGML_PAD((uintptr_t) ctx.workspace, 128);
-    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
-        pack_f16_panel(a + i * k, op->src[1], i, (int) std::min<int64_t>(16, m - i), 16, 0, op->src[1]->ne[0]);
-    }
-    ctx.sync();
+    auto * a = dense_f16_pack_a(ctx, op, k);
     const int64_t kc = dense_f16_k_block(k, m_pad);
     if (kc < k) {
-        dense_f16_blocked(ctx, op, a, k, kc);
+        dense_f16_blocked(ctx, op, a, k, kc, nullptr);
         return;
     }
     auto * b = a + (m_pad + 32 * ctx.ith) * k;
@@ -1883,6 +2002,33 @@ static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * 
                 k, b, a + i * k, (float *) op->data + i * n + j, (size_t) std::min<int64_t>(16, m - i), cols, n);
         }
     }
+}
+
+// ggml_conv_2d is mul_mat(reshape(im2col(x)), kernel). The product packs its N panels from x and the
+// im2col node is skipped, so the K x N F16 matrix is never materialized.
+static const ggml_tensor * conv2d_im2col_of(const ggml_tensor * mm) {
+    const ggml_tensor * r = mm->src[0];
+    return r && r->op == GGML_OP_RESHAPE && r->view_src && r->view_src == r->src[0] && r->view_offs == 0 &&
+           r->view_src->op == GGML_OP_IM2COL ? r->view_src : nullptr;
+}
+
+static bool conv2d_im2col_fused_supported(const ggml_tensor * mm) {
+    if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] || mm->src[2]) {
+        return false;
+    }
+    const ggml_tensor * col = conv2d_im2col_of(mm);
+    return col && im2col_3x3_supported(col) && dense_f16_pair_supported(mm) &&
+           mm->src[1]->type == GGML_TYPE_F16 && (col->src[1]->ne[2] % 8 == 0 || col->src[1]->ne[2] == 1) &&
+           mm->src[0]->ne[0] == col->ne[0];
+}
+
+static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor * mm) {
+    const ggml_tensor * col      = conv2d_im2col_of(mm);
+    const int64_t       channels = col->src[1]->ne[2];
+    const int64_t       k        = GGML_PAD(col->ne[0], 8);
+    // K blocks of whole groups of eight channels; a single channel is one padded block.
+    const int64_t kc = channels == 1 ? k : std::max<int64_t>(72, dense_f16_k_block(k, GGML_PAD(mm->ne[1], 16)) / 72 * 72);
+    dense_f16_blocked(ctx, mm, dense_f16_pack_a(ctx, mm, k), k, kc, col);
 }
 #endif
 
@@ -3937,6 +4083,24 @@ const ggml_tensor * ggml_spacemit_q6_compact_root(const ggml_tensor * t) {
     return nullptr;
 }
 
+// F32 metadata and strides survive Q8_0 packing. Consult the actual trait
+// after allocation and the same selection rule before buffer initialization.
+bool ggml_spacemit_is_f32_as_q8_0(const ggml_tensor * tensor) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    using namespace ggml::cpu::riscv64_spacemit;
+    const auto * packed = &traits_instance<tensor_traits_f32_as_q8_0>();
+    for (auto * t = tensor; t; t = t->view_src) {
+        if (t->type == GGML_TYPE_F32 &&
+            (t->extra ? t->extra == packed : ggml_spacemit_get_optimal_repack_type(t) == packed)) {
+            return true;
+        }
+    }
+#else
+    GGML_UNUSED(tensor);
+#endif
+    return false;
+}
+
 const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type(const ggml_tensor * cur) {
 #if defined(RISCV64_SPACEMIT_IME2)
     if (cur->view_src && cur->type == GGML_TYPE_Q6_K) {
@@ -4250,6 +4414,15 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
     return std::max(nbytes, ggml_nbytes(tensor));
 }
 
+bool ggml_spacemit_conv2d_im2col_fusable(const ggml_tensor * mm) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    return ggml::cpu::riscv64_spacemit::conv2d_im2col_fused_supported(mm);
+#else
+    GGML_UNUSED(mm);
+    return false;
+#endif
+}
+
 bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_opnode & node) {
     // Single-op opnodes with a special opcode: the two halves of the concat -> ssm_conv fusion.
     // They run at their original graph positions (see try_fuse_node); the allocator plans buffer
@@ -4267,6 +4440,11 @@ bool ggml_spacemit_compute_opnode(ggml::spacemit::context & ctx, const spacemit_
         case SPACEMIT_OP_GDN_STATE_STORE:
             spacemit_kernels::rvv::forward_gdn_state_store(ctx, node.node, node.extra_dsts[0]);
             return true;
+#if defined(RISCV64_SPACEMIT_IME2)
+        case SPACEMIT_OP_MUL_MAT_IM2COL:
+            ggml::cpu::riscv64_spacemit::forward_conv2d_im2col_f16(ctx, node.node);
+            return true;
+#endif
         case SPACEMIT_OP_CONCAT_STATE:
             // only the trailing columns read back through views (the conv state update)
             if (!spacemit_kernels::rvv::forward_concat_dim0_transposed_f32(ctx, node.node,
@@ -4337,18 +4515,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
                 return common;
             }
             break;
-        case GGML_OP_IM2COL: {
-            const ggml_tensor * w = op->src[0];
-            const ggml_tensor * x = op->src[1];
-            const int32_t * p = op->op_params;
-            if (w && x && w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == x->ne[2] &&
-                !ggml_is_empty(x) && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
-                op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
-                p[0] == 2 && p[1] == 2 && p[2] == 1 && p[3] == 1 && p[4] == 1 && p[5] == 1 && p[6] == 1) {
+        case GGML_OP_IM2COL:
+            if (ggml::cpu::riscv64_spacemit::im2col_3x3_supported(op)) {
                 return common;
             }
             break;
-        }
         case GGML_OP_MUL_MAT:
 #if defined(RISCV64_SPACEMIT_IME2)
             if (ggml::cpu::riscv64_spacemit::dense_f16_pair_supported(op)) {
