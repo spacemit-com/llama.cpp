@@ -3753,12 +3753,13 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
         ctx.sync();
         for (size_t t = ctx.ith; t < tiles; t += ctx.nth) {
             const auto * w = panel_base(out->src[0]) + t * panel_stride(out->src[0]);
-            q6_expand_panel(w, b, blocks);
+            pack_q6k_to_i8x2_k256(w, b, blocks);
             for (size_t g = 0; g < rows / 16; ++g) {
                 for (size_t j = 0; j < 2 && t * 32 + j * 16 < n; ++j) {
                     const size_t col = t * 32 + j * 16;
-                    q6_dot_m16(a + g * blocks * q6_a16_bytes, b + j * q6_b16_bytes,
-                               static_cast<float *>(out->data) + g * 16 * n + col, blocks, n, std::min<size_t>(16, n - col));
+                    gemm_i8i6k_m16_k256(a + g * blocks * q6_a16_bytes, b + j * q6_b16_bytes,
+                                        static_cast<float *>(out->data) + g * 16 * n + col, blocks, n,
+                                        std::min<size_t>(16, n - col));
                 }
             }
         }
@@ -3884,29 +3885,29 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
                 const auto * b = weights + tile * panel_stride(w);
                 if (broadcast) {
                     float * first = dst(order[starts[e]]) + col;
-                    q6_compact_dot_tile(a, b, first, blocks, cols);
+                    gemm_i8i6k_m1_k256(a, b, first, blocks, cols);
                     for (size_t r = starts[e] + 1; r < starts[e + 1]; ++r) {
                         memcpy(dst(order[r]) + col, first, cols * sizeof(float));
                     }
                     continue;
                 }
                 if (width == 1) {
-                    q6_compact_dot_tile(activations, b, dst(order[starts[e]]) + col, blocks, cols);
+                    gemm_i8i6k_m1_k256(activations, b, dst(order[starts[e]]) + col, blocks, cols);
                     continue;
                 }
                 if (width == 16) {
-                    q6_expand_panel(b, scratch + pad, blocks);
+                    pack_q6k_to_i8x2_k256(b, scratch + pad, blocks);
                 }
                 for (size_t r = 0; r < rows; r += width) {
                     const auto * aq = activations + r * stride;
                     alignas(128) float tmp[16][32];
                     if (width == 16) {
                         for (size_t j = 0; j * 16 < cols; ++j) {
-                            q6_dot_m16(aq, scratch + pad + j * q6_b16_bytes, tmp[0] + j * 16, blocks, 32,
-                                       std::min<size_t>(16, cols - j * 16));
+                            gemm_i8i6k_m16_k256(aq, scratch + pad + j * q6_b16_bytes, tmp[0] + j * 16, blocks, 32,
+                                                std::min<size_t>(16, cols - j * 16));
                         }
                     } else {
-                        q6_compact_dot_tile_m4(aq, b, tmp[0], blocks, 32, cols);
+                        gemm_i8i6k_m4_k256(aq, b, tmp[0], blocks, 32, cols);
                     }
                     for (size_t lane = 0; lane < std::min(width, rows - r); ++lane) {
                         memcpy(dst(order[starts[e] + r + lane]) + col, tmp[lane], cols * sizeof(float));
@@ -3975,13 +3976,13 @@ class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
             for (size_t g = begin; g < limit; ++g) {
                 if (g < groups) {
                     float * dst = static_cast<float *>(out->data) + g * 4 * n + col;
-                    spacemit_kernels::ime2::q6_compact_dot_tile_m4(a + g * 4 * stride, b, dst, k / QK_K, n, cols);
+                    spacemit_kernels::ime2::gemm_i8i6k_m4_k256(a + g * 4 * stride, b, dst, k / QK_K, n, cols);
                 } else {
                     const size_t row = g - groups;
                     float * dst = reinterpret_cast<float *>(static_cast<uint8_t *>(out->data) +
                                                             row_offset(out, 4 * groups + row)) + col;
                     const auto * aq = a + (groups * 4 + row) * stride;
-                    spacemit_kernels::ime2::q6_compact_dot_tile(aq, b, dst, k / QK_K, cols);
+                    spacemit_kernels::ime2::gemm_i8i6k_m1_k256(aq, b, dst, k / QK_K, cols);
                 }
             }
         };

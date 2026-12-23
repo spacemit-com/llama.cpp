@@ -279,12 +279,30 @@ void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
 
 constexpr size_t q6_a16_bytes = 128 + 16 * 256;
 constexpr size_t q6_b16_bytes = 128 + 16 * 256 * 2;
-void q6_expand_panel(const uint8_t * packed, uint8_t * dst, size_t blocks);
-void q6_dot_m16(const uint8_t * a, const uint8_t * b, float * output, size_t blocks, size_t ldc, size_t cols);
 
-void q6_compact_dot_tile_m4(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks,
-                            size_t ldc, size_t cols);
-void q6_compact_dot_tile(const uint8_t * quant_a, const uint8_t * packed, float * output, size_t k256_blocks, size_t cols);
+void pack_q6k_to_i8x2_k256(const uint8_t * packed_b,
+                           uint8_t *       expanded_b,
+                           size_t          k_blks);
+
+void gemm_i8i6k_m16_k256(const uint8_t * quant_a,
+                         const uint8_t * expanded_b,
+                         float *         output,
+                         size_t          k_blks,
+                         size_t          ldc,
+                         size_t          cols);
+
+void gemm_i8i6k_m4_k256(const uint8_t * quant_a,
+                        const uint8_t * packed_b,
+                        float *         output,
+                        size_t          k_blks,
+                        size_t          ldc,
+                        size_t          cols);
+
+void gemm_i8i6k_m1_k256(const uint8_t * quant_a,
+                        const uint8_t * packed_b,
+                        float *         output,
+                        size_t          k_blks,
+                        size_t          cols);
 #endif
 
 size_t gemm_i8i8_k32(a_pack          ap,
