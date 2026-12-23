@@ -3486,11 +3486,11 @@ private:
         GGML_LOG_DEBUG("%s: repack tensor %s (type %s) with q4_0_q41block_f16\n", __func__, t->name, ggml_type_name(t->type));
         switch (t->type) {
             case GGML_TYPE_Q4_0:
-                return repack_q4_0_to_q41(t, data, data_size);
+                return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_1:
-                return repack_q4_1_to_q41(t, data, data_size);
+                return ggml::cpu::riscv64_spacemit::repack_q4_1_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_K:
-                return repack_q4_k_to_q41(t, data, data_size);
+                return ggml::cpu::riscv64_spacemit::repack_q4_k_to_q41(t, data, data_size);
             default:
                 GGML_ABORT("q41_f16: unsupported weight type %s", ggml_type_name(t->type));
         }
