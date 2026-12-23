@@ -2868,21 +2868,19 @@ private:
 #if defined(RISCV64_SPACEMIT_IME2)
         if (M >= 16 && M % 16 == 0 && use_int8_prefill(src0) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             a_src_stride % sizeof(float) == 0 && out_row_stride % sizeof(float) == 0) {
-            const gemm_input gemm_in{
-                gemm_activation_view::from_raw(src1->data), a_src_stride / sizeof(float),
-                gemm_weight_view::from_raw(src0->data), size_t(K / 32),
-                Mode == q41_zero_point_mode::fixed_8,
-            };
-            const gemm_output gemm_out{
-                gemm_output_view::from_raw(dst->data), out_row_stride / sizeof(float),
-            };
-            gemm_context gemm_exec{
+            namespace kernel = spacemit_kernels::kernel;
+            const auto activation = kernel::gemm_activation_view::from_raw(src1->data);
+            const auto weight     = kernel::gemm_weight_view::from_raw(src0->data);
+            const auto output     = kernel::gemm_output_view::from_raw(dst->data);
+            kernel::gemm_context gemm_exec{
                 *ctx.runtime, ctx.ith, ctx.nth,
-                { gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
-                { gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+                { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
                 ctx.int8_input == src1,
             };
-            if (gemm_int8_prefill(gemm_in, gemm_out, { size_t(M), size_t(N), size_t(K) }, gemm_exec)) {
+            if (kernel::gemm_kernel<kernel::isa::IME2>(
+                    activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
+                    output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
                 if (gemm_exec.retain_a) {
                     ctx.int8_retained = src1;
                 }

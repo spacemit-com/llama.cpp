@@ -3,7 +3,6 @@
 #include "kernel_dispatch.h"
 
 #include "ime_kernels.h"
-#include "repack.h"
 #include <riscv_vector.h>
 
 #include <algorithm>
@@ -11,7 +10,7 @@
 #include <cstring>
 #include <new>
 
-namespace ggml::cpu::riscv64_spacemit {
+namespace spacemit_kernels::kernel {
 
 namespace ime2 = spacemit_kernels::ime2;
 
@@ -37,10 +36,12 @@ static int8_t * aligned_workspace(gemm_context & ctx, size_t count, size_t strid
     return reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace.data.data()) + 127) & ~uintptr_t(127));
 }
 
-bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
-                       gemm_shape shape, gemm_context & ctx) {
+template <>
+bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_stride,
+                            gemm_weight_view weight, size_t weight_stride, bool fixed_zp_8,
+                            gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx) {
     const size_t k           = shape.k;
-    const bool   k32         = k > 0 && k % 64 == 0;
+    const bool   k64         = k > 0 && k % 64 == 0;
     const size_t ith         = ctx.ith;
     const size_t nth         = ctx.nth;
     void *       tcm         = ctx.tcm.data.data();
@@ -48,7 +49,7 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     const size_t mt          = shape.m / 16;
     const size_t nt          = shape.n / 32;
     const size_t tile_bytes  = 16 * (k + sizeof(float));
-    const size_t panel_bytes = k32 ? 32 * k + k * sizeof(_Float16) : 32 * (k + sizeof(float));
+    const size_t panel_bytes = k64 ? 32 * k + k * sizeof(_Float16) : 32 * (k + sizeof(float));
     if (shape.m % 16 || shape.n % 32 || shape.k % 32 || !nth || ith >= nth ||
         !tcm || tcm_size < panel_bytes + tile_bytes || __riscv_vlenb() != 128) {
         return false;
@@ -58,12 +59,12 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     // Share B only for multiple M rounds. PP128's single-round A exchange cannot overlap it.
     // The shared panels and their per-panel HP flags live until the graph's node barrier.
     const size_t local_tiles = (tcm_size - panel_bytes) / tile_bytes;
-    auto *       cache       = k32 && mt > local_tiles * size_t(nth) ?
+    auto *       cache       = k64 && mt > local_tiles * size_t(nth) ?
                                    aligned_workspace(ctx, nt, panel_bytes + 1) : nullptr;
     auto *       modes       = cache ? cache + nt * panel_bytes : nullptr;
     size_t       capacity    = cache ? tcm_size / tile_bytes : local_tiles;
     const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
-    const bool   split_by_m    = k32 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
+    const bool   split_by_m    = k64 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
     size_t       groups        = split_by_m ? target_groups : 1;
     if (!split_by_m) {
         while (groups < size_t(nth) && (groups * capacity < mt || size_t(nth) / groups > nt)) {
@@ -89,7 +90,7 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     const size_t lanes        = nth / groups;
     // TCM: [one or two N32 panels][A tiles][A scales][pair state].
     const size_t state_offset = (tcm_size - sizeof(panel_state)) & ~(alignof(panel_state) - 1);
-    const bool   can_pair     = k32 && nth == 8 && groups >= 2 && nt >= 2 * lanes &&
+    const bool   can_pair     = k64 && nth == 8 && groups >= 2 && nt >= 2 * lanes &&
                               state_offset >= panel_bytes + local_tiles * tile_bytes;
     bool         ping_pong    = false;
     int8_t **    bases        = nullptr;
@@ -117,8 +118,8 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     const bool   hit   = shared_pack && ctx.reuse_a;
     ctx.retain_a = shared_pack;
     auto pack_panel = [&](size_t n, int8_t * dst) {
-        const auto * blocks = input.weights.tile_ptr_strided(n, 0, input.weight_stride);
-        return ime2::pack_int8_prefill_b_n32(blocks, k, input.fixed_zp_8, dst);
+        const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
+        return ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst);
     };
     panel_state * self    = nullptr;
     panel_state * peer    = nullptr;
@@ -143,20 +144,20 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     for (size_t m = mt * group / groups; m < end; m += capacity) {
         const size_t count = std::min(capacity, end - m);
         if (!hit && shared_pack && lanes > 1) {
-            ime2::pack_q8_rows_m16(input.activation.tile_ptr_strided(ith * 16, 0, input.activation_stride),
-                                   input.activation_stride, int(k), a + lane * 16 * k, sa + lane * 16);
+            ime2::pack_q8_rows_m16(activation.tile_ptr_strided(ith * 16, 0, activation_stride),
+                                   activation_stride, int(k), a + lane * 16 * k, sa + lane * 16);
             share_a16(ctx, a, sa, k, m, count, lane);
         } else if (!hit) {
             for (size_t i = 0; i < count; ++i) {
-                ime2::pack_q8_rows_m16(input.activation.tile_ptr_strided((m + i) * 16, 0, input.activation_stride),
-                                       input.activation_stride, int(k), a + i * 16 * k, sa + i * 16);
+                ime2::pack_q8_rows_m16(activation.tile_ptr_strided((m + i) * 16, 0, activation_stride),
+                                       activation_stride, int(k), a + i * 16 * k, sa + i * 16);
             }
         }
         const auto compute = [&](size_t n, const int8_t * panel, bool direct) {
             for (size_t i = 0; i < count; ++i) {
-                auto * tile = output.data.tile_ptr_strided((m + i) * 16, n * 32, output.stride);
-                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, reinterpret_cast<uint8_t *>(tile), output.stride * sizeof(float), sa + i * 16,
-                                                direct);
+                auto * tile = output.tile_ptr_strided((m + i) * 16, n * 32, output_stride);
+                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, reinterpret_cast<uint8_t *>(tile),
+                                                       output_stride * sizeof(float), sa + i * 16, direct);
             }
         };
         const size_t first = nt * lane / lanes;
@@ -200,5 +201,5 @@ bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
     return true;
 }
 
-}  // namespace ggml::cpu::riscv64_spacemit
+}  // namespace spacemit_kernels::kernel
 #endif  // RISCV64_SPACEMIT_IME2
