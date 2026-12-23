@@ -2876,13 +2876,13 @@ private:
                 *ctx.runtime, ctx.ith, ctx.nth,
                 { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
                 { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
-                ctx.int8_input == src1,
+                ctx.a_reuse_src == src1,
             };
             if (kernel::gemm_kernel<kernel::isa::IME2>(
                     activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
                     output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
                 if (gemm_exec.retain_a) {
-                    ctx.int8_retained = src1;
+                    ctx.a_retained_src = src1;
                 }
                 return true;
             }
