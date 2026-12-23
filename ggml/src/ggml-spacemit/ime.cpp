@@ -10,7 +10,7 @@
 #include "ime_kernels.h"
 #include "repack.h"
 #if defined(RISCV64_SPACEMIT_IME2)
-#    include "int8-prefill.h"
+#    include "kernel_dispatch.h"
 #endif
 #include "rvv_kernels.h"
 #include "scalar_kernels.h"
@@ -2867,9 +2867,27 @@ private:
 
 #if defined(RISCV64_SPACEMIT_IME2)
         if (M >= 16 && M % 16 == 0 && use_int8_prefill(src0) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-            a_src_stride % sizeof(float) == 0 &&
-            int8_prefill_compute(src0, src1, dst, ctx)) {
-            return true;
+            a_src_stride % sizeof(float) == 0 && out_row_stride % sizeof(float) == 0) {
+            const gemm_input gemm_in{
+                gemm_activation_view::from_raw(src1->data), a_src_stride / sizeof(float),
+                gemm_weight_view::from_raw(src0->data), size_t(K / 32),
+                Mode == q41_zero_point_mode::fixed_8,
+            };
+            const gemm_output gemm_out{
+                gemm_output_view::from_raw(dst->data), out_row_stride / sizeof(float),
+            };
+            gemm_context gemm_exec{
+                *ctx.runtime, ctx.ith, ctx.nth,
+                { gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                { gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+                ctx.int8_input == src1,
+            };
+            if (gemm_int8_prefill(gemm_in, gemm_out, { size_t(M), size_t(N), size_t(K) }, gemm_exec)) {
+                if (gemm_exec.retain_a) {
+                    ctx.int8_retained = src1;
+                }
+                return true;
+            }
         }
 #endif
 

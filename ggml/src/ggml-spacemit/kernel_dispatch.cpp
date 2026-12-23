@@ -1,10 +1,9 @@
+#if defined(RISCV64_SPACEMIT_IME2)
 #define GGML_COMMON_DECL_CPP
-#include "int8-prefill.h"
+#include "kernel_dispatch.h"
 
 #include "ime_kernels.h"
 #include "repack.h"
-#include "spacemit-context.h"
-
 #include <riscv_vector.h>
 
 #include <algorithm>
@@ -16,13 +15,13 @@ namespace ggml::cpu::riscv64_spacemit {
 
 namespace ime2 = spacemit_kernels::ime2;
 
-static void share_a16(ggml::spacemit::context & ctx, int8_t * a, float * sa, size_t k,
+static void share_a16(gemm_context & ctx, int8_t * a, float * sa, size_t k,
                       size_t first, size_t count, size_t lane) {
-    auto *       base   = reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace) + 127) & ~uintptr_t(127));
+    auto *       base   = reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace.data.data()) + 127) & ~uintptr_t(127));
     auto *       scales = reinterpret_cast<float *>(base + ctx.nth * 16 * k);
     std::memcpy(base + ctx.ith * 16 * k, a + lane * 16 * k, 16 * k);
     std::memcpy(scales + ctx.ith * 16, sa + lane * 16, 16 * sizeof(float));
-    ctx.sync();
+    ctx.runtime.sync();
     for (size_t i = 0; i < count; ++i) {
         if (i != lane) {
             std::memcpy(a + i * 16 * k, base + (first + i) * 16 * k, 16 * k);
@@ -31,28 +30,27 @@ static void share_a16(ggml::spacemit::context & ctx, int8_t * a, float * sa, siz
     }
 }
 
-static int8_t * aligned_workspace(ggml::spacemit::context & ctx, size_t count, size_t stride) {
-    if (!ctx.workspace || ctx.workspace_size < 127 || count > (ctx.workspace_size - 127) / stride) {
+static int8_t * aligned_workspace(gemm_context & ctx, size_t count, size_t stride) {
+    if (!ctx.workspace.data.data() || ctx.workspace.size < 127 || count > (ctx.workspace.size - 127) / stride) {
         return nullptr;
     }
-    return reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace) + 127) & ~uintptr_t(127));
+    return reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace.data.data()) + 127) & ~uintptr_t(127));
 }
 
-bool int8_prefill_compute(const ggml_tensor *       weights,
-                          const ggml_tensor *       input,
-                          ggml_tensor *             output,
-                          ggml::spacemit::context & ctx) {
-    const size_t k           = weights->ne[0];
+bool gemm_int8_prefill(const gemm_input & input, const gemm_output & output,
+                       gemm_shape shape, gemm_context & ctx) {
+    const size_t k           = shape.k;
     const bool   k32         = k > 0 && k % 64 == 0;
-    const int    ith         = ctx.ith;
-    const int    nth         = ctx.nth;
-    void *       tcm         = ctx.shared.data;
-    const size_t tcm_size    = ctx.shared.size;
-    const size_t mt          = input->ne[1] / 16;
-    const size_t nt          = weights->ne[1] / 32;
+    const size_t ith         = ctx.ith;
+    const size_t nth         = ctx.nth;
+    void *       tcm         = ctx.tcm.data.data();
+    const size_t tcm_size    = ctx.tcm.size;
+    const size_t mt          = shape.m / 16;
+    const size_t nt          = shape.n / 32;
     const size_t tile_bytes  = 16 * (k + sizeof(float));
     const size_t panel_bytes = k32 ? 32 * k + k * sizeof(_Float16) : 32 * (k + sizeof(float));
-    if (!tcm || tcm_size < panel_bytes + tile_bytes || __riscv_vlenb() != 128) {
+    if (shape.m % 16 || shape.n % 32 || shape.k % 32 || !nth || ith >= nth ||
+        !tcm || tcm_size < panel_bytes + tile_bytes || __riscv_vlenb() != 128) {
         return false;
     }
     // A K32 panel can also hold the per-column FP32 fallback (K is a multiple of 64).
@@ -64,7 +62,7 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
                                    aligned_workspace(ctx, nt, panel_bytes + 1) : nullptr;
     auto *       modes       = cache ? cache + nt * panel_bytes : nullptr;
     size_t       capacity    = cache ? tcm_size / tile_bytes : local_tiles;
-    const size_t target_groups = input->ne[1] >= 2048 ? 8 : input->ne[1] >= 256 ? 4 : 2;
+    const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
     const bool   split_by_m    = k32 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
     size_t       groups        = split_by_m ? target_groups : 1;
     if (!split_by_m) {
@@ -99,7 +97,7 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
         bases = reinterpret_cast<int8_t **>(aligned_workspace(ctx, nth, sizeof(int8_t *)));
     } else if (can_pair && cache && local_tiles >= 5 && mt % groups == 0 && nt % (2 * lanes) == 0) {
         const size_t offset = (nt * (panel_bytes + 1) + 127) & ~size_t(127);
-        if (offset <= ctx.workspace_size && ctx.workspace_size - offset >= 127 + nth * sizeof(int8_t *)) {
+        if (offset <= ctx.workspace.size && ctx.workspace.size - offset >= 127 + nth * sizeof(int8_t *)) {
             const size_t tiles      = mt / groups;
             const size_t rounds     = (tiles + local_tiles - 1) / local_tiles;
             const size_t dual_tiles = (state_offset - 2 * panel_bytes) / tile_bytes;
@@ -113,18 +111,14 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
     const size_t group = bases ? (ith / 2 / lanes) * 2 + side : ith / lanes;
     const size_t lane  = bases ? ith / 2 % lanes : ith % lanes;
     const size_t end   = mt * (group + 1) / groups;
-    const auto * src   = static_cast<const uint8_t *>(input->data);
-    auto *       out   = static_cast<uint8_t *>(output->data);
     auto *       b     = static_cast<int8_t *>(tcm);
     auto *       a     = b + (cache && !bases ? 0 : panel_bytes * (ping_pong ? 2 : 1));
     auto *       sa    = reinterpret_cast<float *>(a + capacity * 16 * k);
-    const bool   hit   = shared_pack && ctx.int8_input == input;
-    if (shared_pack) {
-        ctx.int8_retained = input;
-    }
+    const bool   hit   = shared_pack && ctx.reuse_a;
+    ctx.retain_a = shared_pack;
     auto pack_panel = [&](size_t n, int8_t * dst) {
-        const auto * blocks = static_cast<const Q41Block<32, 32, 2> *>(weights->data) + n * (k / 32);
-        return ime2::pack_int8_prefill_b_n32(blocks, k, weights->type == GGML_TYPE_Q4_0, dst);
+        const auto * blocks = input.weights.tile_ptr_strided(n, 0, input.weight_stride);
+        return ime2::pack_int8_prefill_b_n32(blocks, k, input.fixed_zp_8, dst);
     };
     panel_state * self    = nullptr;
     panel_state * peer    = nullptr;
@@ -139,7 +133,7 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
         }
     }
     if (cache || bases) {
-        ctx.sync();
+        ctx.runtime.sync();
     }
     if (bases) {
         sibling = bases[ith ^ 1];
@@ -149,19 +143,19 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
     for (size_t m = mt * group / groups; m < end; m += capacity) {
         const size_t count = std::min(capacity, end - m);
         if (!hit && shared_pack && lanes > 1) {
-            ime2::pack_q8_rows_m16(reinterpret_cast<const float *>(src + ith * 16 * input->nb[1]),
-                                   input->nb[1] / sizeof(float), int(k), a + lane * 16 * k, sa + lane * 16);
+            ime2::pack_q8_rows_m16(input.activation.tile_ptr_strided(ith * 16, 0, input.activation_stride),
+                                   input.activation_stride, int(k), a + lane * 16 * k, sa + lane * 16);
             share_a16(ctx, a, sa, k, m, count, lane);
         } else if (!hit) {
             for (size_t i = 0; i < count; ++i) {
-                ime2::pack_q8_rows_m16(reinterpret_cast<const float *>(src + (m + i) * 16 * input->nb[1]),
-                                       input->nb[1] / sizeof(float), int(k), a + i * 16 * k, sa + i * 16);
+                ime2::pack_q8_rows_m16(input.activation.tile_ptr_strided((m + i) * 16, 0, input.activation_stride),
+                                       input.activation_stride, int(k), a + i * 16 * k, sa + i * 16);
             }
         }
         const auto compute = [&](size_t n, const int8_t * panel, bool direct) {
             for (size_t i = 0; i < count; ++i) {
-                auto * tile = out + (m + i) * 16 * output->nb[1] + n * 32 * sizeof(float);
-                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, tile, output->nb[1], sa + i * 16,
+                auto * tile = output.data.tile_ptr_strided((m + i) * 16, n * 32, output.stride);
+                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, reinterpret_cast<uint8_t *>(tile), output.stride * sizeof(float), sa + i * 16,
                                                 direct);
             }
         };
@@ -207,3 +201,4 @@ bool int8_prefill_compute(const ggml_tensor *       weights,
 }
 
 }  // namespace ggml::cpu::riscv64_spacemit
+#endif  // RISCV64_SPACEMIT_IME2
