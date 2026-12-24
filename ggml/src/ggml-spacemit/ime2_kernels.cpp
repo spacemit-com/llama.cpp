@@ -4967,70 +4967,70 @@ void gemm_i8i6k_m16_k256(const uint8_t * quant_a,
                          size_t          ldc,
                          size_t          cols) {
     // Each vpack produces two registers with two adjacent N16 rows each.
-#define Q6_STORE_PAIR(V) \
-    "vslidedown.vi v8, " V ", 16\n\t" \
-    "vse32.v " V ", (%[dst])\n\t" \
-    "add %[dst], %[dst], %[stride]\n\t" \
-    "vse32.v v8, (%[dst])\n\t" \
-    "add %[dst], %[dst], %[stride]\n\t"
+#define Q6_STORE_PAIR(V)                                    \
+    "vslidedown.vi  v8, " V ", 16                   \n\t"   \
+    "vse32.v        " V ", (%[dst])                 \n\t"   \
+    "add            %[dst], %[dst], %[stride]       \n\t"   \
+    "vse32.v        v8, (%[dst])                    \n\t"   \
+    "add            %[dst], %[dst], %[stride]       \n\t"
     asm volatile(
-        "vsetvli t0, zero, e32, m8, ta, ma\n\t"
-        "vmv.v.i v8, 0\n\t"
-        "1:\n\t"
-        "vmv.v.i v16, 0\n\t"
-        "vmv.v.i v24, 0\n\t"
-        "addi t1, %[a], 128\n\t"
-        "addi t2, %[b], 128\n\t"
-        "li t3, 16\n\t"
-        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
-        "2:\n\t"
-        "vl2r.v v0, (t1)\n\t"
-        "vl4r.v v4, (t2)\n\t"
-        "addi t1, t1, 256\n\t"
-        "addi t2, t2, 512\n\t"
-        "vmadot v16, v0, v4, i8\n\t"
-        "vmadot v24, v0, v5, i8\n\t"
-        "vmadot v18, v0, v6, i8\n\t"
-        "vmadot v26, v0, v7, i8\n\t"
-        "vmadot v20, v1, v4, i8\n\t"
-        "vmadot v28, v1, v5, i8\n\t"
-        "vmadot v22, v1, v6, i8\n\t"
-        "vmadot v30, v1, v7, i8\n\t"
-        "addi t3, t3, -1\n\t"
-        "bnez t3, 2b\n\t"
-        "vsetvli t0, zero, e32, m8, ta, ma\n\t"
-        "vsll.vi v24, v24, 7\n\t"
-        "vadd.vv v16, v16, v24\n\t"
-        "vfcvt.f.x.v v16, v16\n\t"
-        "vsetivli t0, 16, e32, m2, ta, ma\n\t"
-        "vle32.v v4, (%[a])\n\t"
-        "vle32.v v6, (%[b])\n\t"
-        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
-        "vid.v v0\n\t"
-        "vand.vi v2, v0, 7\n\t"
-        "vsrl.vi v0, v0, 3\n\t"
-        "vrgather.vv v24, v4, v0\n\t"
-        "vrgather.vv v26, v6, v2\n\t"
-        "vadd.vi v0, v0, 8\n\t"
-        "vadd.vi v2, v2, 8\n\t"
-        "vrgather.vv v28, v4, v0\n\t"
-        "vrgather.vv v30, v6, v2\n\t"
-        "vfmul.vv v0, v24, v26\n\t"
-        "vfmul.vv v2, v24, v30\n\t"
-        "vfmul.vv v4, v28, v26\n\t"
-        "vfmul.vv v6, v28, v30\n\t"
-        "vsetvli t0, zero, e32, m8, ta, ma\n\t"
-        "vfmacc.vv v8, v16, v0\n\t"
-        "mv %[a], t1\n\t"
-        "add %[b], t2, %[skip]\n\t"
-        "addi %[blocks], %[blocks], -1\n\t"
-        "bnez %[blocks], 1b\n\t"
-        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
-        "vpack.vv v0, v8, v10, 2\n\t"
-        "vpack.vv v2, v9, v11, 2\n\t"
-        "vpack.vv v4, v12, v14, 2\n\t"
-        "vpack.vv v6, v13, v15, 2\n\t"
-        "vsetvli t0, %[cols], e32, m1, ta, ma\n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma       \n\t"
+        "vmv.v.i        v8, 0                           \n\t"
+        "1:                                             \n\t"
+        "vmv.v.i        v16, 0                          \n\t"
+        "vmv.v.i        v24, 0                          \n\t"
+        "addi           t1, %[a], 128                   \n\t"
+        "addi           t2, %[b], 128                   \n\t"
+        "li             t3, 16                          \n\t"
+        "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"
+        "2:                                             \n\t"
+        "vl2r.v         v0, (t1)                        \n\t"
+        "vl4r.v         v4, (t2)                        \n\t"
+        "addi           t1, t1, 256                     \n\t"
+        "addi           t2, t2, 512                     \n\t"
+        "vmadot         v16, v0, v4, i8                 \n\t"
+        "vmadot         v24, v0, v5, i8                 \n\t"
+        "vmadot         v18, v0, v6, i8                 \n\t"
+        "vmadot         v26, v0, v7, i8                 \n\t"
+        "vmadot         v20, v1, v4, i8                 \n\t"
+        "vmadot         v28, v1, v5, i8                 \n\t"
+        "vmadot         v22, v1, v6, i8                 \n\t"
+        "vmadot         v30, v1, v7, i8                 \n\t"
+        "addi           t3, t3, -1                      \n\t"
+        "bnez           t3, 2b                          \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma       \n\t"
+        "vsll.vi        v24, v24, 7                     \n\t"
+        "vadd.vv        v16, v16, v24                   \n\t"
+        "vfcvt.f.x.v    v16, v16                        \n\t"
+        "vsetivli       t0, 16, e32, m2, ta, ma         \n\t"
+        "vle32.v        v4, (%[a])                      \n\t"
+        "vle32.v        v6, (%[b])                      \n\t"
+        "vsetvli        t0, zero, e32, m2, ta, ma       \n\t"
+        "vid.v          v0                              \n\t"
+        "vand.vi        v2, v0, 7                       \n\t"
+        "vsrl.vi        v0, v0, 3                       \n\t"
+        "vrgather.vv    v24, v4, v0                     \n\t"
+        "vrgather.vv    v26, v6, v2                     \n\t"
+        "vadd.vi        v0, v0, 8                       \n\t"
+        "vadd.vi        v2, v2, 8                       \n\t"
+        "vrgather.vv    v28, v4, v0                     \n\t"
+        "vrgather.vv    v30, v6, v2                     \n\t"
+        "vfmul.vv       v0, v24, v26                    \n\t"
+        "vfmul.vv       v2, v24, v30                    \n\t"
+        "vfmul.vv       v4, v28, v26                    \n\t"
+        "vfmul.vv       v6, v28, v30                    \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma       \n\t"
+        "vfmacc.vv      v8, v16, v0                     \n\t"
+        "mv             %[a], t1                        \n\t"
+        "add            %[b], t2, %[skip]               \n\t"
+        "addi           %[blocks], %[blocks], -1        \n\t"
+        "bnez           %[blocks], 1b                   \n\t"
+        "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"
+        "vpack.vv       v0, v8, v10, 2                  \n\t"
+        "vpack.vv       v2, v9, v11, 2                  \n\t"
+        "vpack.vv       v4, v12, v14, 2                 \n\t"
+        "vpack.vv       v6, v13, v15, 2                 \n\t"
+        "vsetvli        t0, %[cols], e32, m1, ta, ma    \n\t"
         Q6_STORE_PAIR("v0")
         Q6_STORE_PAIR("v1")
         Q6_STORE_PAIR("v2")
@@ -5047,46 +5047,46 @@ void gemm_i8i6k_m16_k256(const uint8_t * quant_a,
 #undef Q6_STORE_PAIR
 }
 
-#define Q6_LOAD_PLANE(V) \
-    "vl1r.v " V ", (t3)\n\t" \
-    "addi t3, t3, 128\n\t"
+#define Q6_LOAD_PLANE(V)                                    \
+    "vl1r.v         " V ", (t3)                     \n\t"   \
+    "addi           t3, t3, 128                     \n\t"
 
-#define Q6_UNPACK \
-    "vsetvli t0, zero, e8, m1, ta, ma\n\t" \
-    "vsra.vi v10, v14, 2\n\t" \
-    "vmadd.vx v14, t4, v13\n\t" \
-    "vsra.vi v9, v13, 2\n\t" \
-    "vmadd.vx v14, t4, v12\n\t" \
-    "vsra.vi v8, v12, 2\n\t" \
-    "vsll.vi v11, v14, 2\n\t" \
-    "vsra.vi v11, v11, 2\n\t" \
-    "vsetvli t0, zero, e32, m1, ta, ma\n\t" \
-    "vle8.v v5, (%[b])\n\t" \
-    "addi %[b], %[b], 32\n\t" \
-    "vxor.vv v16, v16, v16\n\t" \
-    "vxor.vv v18, v16, v16\n\t" \
-    "vxor.vv v20, v16, v16\n\t" \
-    "vxor.vv v22, v16, v16\n\t"
+#define Q6_UNPACK                                           \
+    "vsetvli        t0, zero, e8, m1, ta, ma        \n\t"   \
+    "vsra.vi        v10, v14, 2                     \n\t"   \
+    "vmadd.vx       v14, t4, v13                    \n\t"   \
+    "vsra.vi        v9, v13, 2                      \n\t"   \
+    "vmadd.vx       v14, t4, v12                    \n\t"   \
+    "vsra.vi        v8, v12, 2                      \n\t"   \
+    "vsll.vi        v11, v14, 2                     \n\t"   \
+    "vsra.vi        v11, v11, 2                     \n\t"   \
+    "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"   \
+    "vle8.v         v5, (%[b])                      \n\t"   \
+    "addi           %[b], %[b], 32                  \n\t"   \
+    "vxor.vv        v16, v16, v16                   \n\t"   \
+    "vxor.vv        v18, v16, v16                   \n\t"   \
+    "vxor.vv        v20, v16, v16                   \n\t"   \
+    "vxor.vv        v22, v16, v16                   \n\t"
 
-#define Q6_DOT(NEXT0, NEXT1, NEXT2) \
-    "vmadot v16, v3, v8, i8\n\t" \
-    NEXT0 \
-    "vmadot v18, v3, v9, i8\n\t" \
-    NEXT1 \
-    "vmadot v20, v3, v10, i8\n\t" \
-    NEXT2 \
-    "vmadot v22, v3, v11, i8\n\t"
+#define Q6_DOT(NEXT0, NEXT1, NEXT2)                         \
+    "vmadot         v16, v3, v8, i8                 \n\t"   \
+    NEXT0                                                   \
+    "vmadot         v18, v3, v9, i8                 \n\t"   \
+    NEXT1                                                   \
+    "vmadot         v20, v3, v10, i8                \n\t"   \
+    NEXT2                                                   \
+    "vmadot         v22, v3, v11, i8                \n\t"
 
-#define Q6_ACCUMULATE_M4 \
-    "vsext.vf4 v6, v5\n\t" \
-    "vpack.vv v0, v16, v18, 2\n\t" \
-    "vpack.vv v8, v20, v22, 2\n\t" \
-    "vpack.vv v16, v0, v8, 3\n\t" \
-    "vpack.vv v18, v1, v9, 3\n\t" \
-    "vmacc.vv v24, v16, v6\n\t" \
-    "vmacc.vv v25, v17, v6\n\t" \
-    "vmacc.vv v26, v18, v6\n\t" \
-    "vmacc.vv v27, v19, v6\n\t"
+#define Q6_ACCUMULATE_M4                                    \
+    "vsext.vf4      v6, v5                          \n\t"   \
+    "vpack.vv       v0, v16, v18, 2                 \n\t"   \
+    "vpack.vv       v8, v20, v22, 2                 \n\t"   \
+    "vpack.vv       v16, v0, v8, 3                  \n\t"   \
+    "vpack.vv       v18, v1, v9, 3                  \n\t"   \
+    "vmacc.vv       v24, v16, v6                    \n\t"   \
+    "vmacc.vv       v25, v17, v6                    \n\t"   \
+    "vmacc.vv       v26, v18, v6                    \n\t"   \
+    "vmacc.vv       v27, v19, v6                    \n\t"
 
 void gemm_i8i6k_m1_k256(const uint8_t * quant_a,
                         const uint8_t * packed_b,
@@ -5095,44 +5095,44 @@ void gemm_i8i6k_m1_k256(const uint8_t * quant_a,
                         size_t          cols) {
     assert(k_blks > 0);
     asm volatile(
-        "li t4, 4\n\t"
-        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
-        "vmv.v.i v2, 0\n\t"
-        "1:\n\t"
-        "vsetvli t0, zero, e16, mf2, ta, ma\n\t"
-        "vle16.v v28, (%[b])\n\t"
-        "vfwcvt.f.f.v v30, v28\n\t"
-        "addi %[b], %[b], 64\n\t"
-        "addi t3, %[b], 576\n\t"
-        "flw ft0, (%[a])\n\t"
-        "addi %[a], %[a], 4\n\t"
-        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
-        "vmv.v.i v7, 0\n\t"
-        "li t2, 16\n\t"
-        "2:\n\t"
-        "vsetivli t0, 16, e8, m1, ta, ma\n\t"
-        "vle8.v v3, (%[a])\n\t"
-        "addi %[a], %[a], 16\n\t"
+        "li             t4, 4                           \n\t"
+        "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"
+        "vmv.v.i        v2, 0                           \n\t"
+        "1:                                             \n\t"
+        "vsetvli        t0, zero, e16, mf2, ta, ma      \n\t"
+        "vle16.v        v28, (%[b])                     \n\t"
+        "vfwcvt.f.f.v   v30, v28                        \n\t"
+        "addi           %[b], %[b], 64                  \n\t"
+        "addi           t3, %[b], 576                   \n\t"
+        "flw            ft0, (%[a])                     \n\t"
+        "addi           %[a], %[a], 4                   \n\t"
+        "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"
+        "vmv.v.i        v7, 0                           \n\t"
+        "li             t2, 16                          \n\t"
+        "2:                                             \n\t"
+        "vsetivli       t0, 16, e8, m1, ta, ma          \n\t"
+        "vle8.v         v3, (%[a])                      \n\t"
+        "addi           %[a], %[a], 16                  \n\t"
         Q6_LOAD_PLANE("v12")
         Q6_LOAD_PLANE("v13")
         Q6_LOAD_PLANE("v14")
         Q6_UNPACK
         Q6_DOT("", "", "")
-        "vpack.vv v12, v16, v18, 2\n\t"
-        "vpack.vv v14, v20, v22, 2\n\t"
-        "vpack.vv v16, v12, v14, 3\n\t"
-        "vsext.vf4 v6, v5\n\t"
-        "vmacc.vv v7, v16, v6\n\t"
-        "addi t2, t2, -1\n\t"
-        "bnez t2, 2b\n\t"
-        "vfcvt.f.x.v v7, v7\n\t"
-        "vfmul.vf v1, v30, ft0\n\t"
-        "vfmacc.vv v2, v1, v7\n\t"
-        "mv %[b], t3\n\t"
-        "addi %[n], %[n], -1\n\t"
-        "bnez %[n], 1b\n\t"
-        "vsetvli t0, %[cols], e32, m1, ta, ma\n\t"
-        "vse32.v v2, (%[out])\n\t"
+        "vpack.vv       v12, v16, v18, 2                \n\t"
+        "vpack.vv       v14, v20, v22, 2                \n\t"
+        "vpack.vv       v16, v12, v14, 3                \n\t"
+        "vsext.vf4      v6, v5                          \n\t"
+        "vmacc.vv       v7, v16, v6                     \n\t"
+        "addi           t2, t2, -1                      \n\t"
+        "bnez           t2, 2b                          \n\t"
+        "vfcvt.f.x.v    v7, v7                          \n\t"
+        "vfmul.vf       v1, v30, ft0                    \n\t"
+        "vfmacc.vv      v2, v1, v7                      \n\t"
+        "mv             %[b], t3                        \n\t"
+        "addi           %[n], %[n], -1                  \n\t"
+        "bnez           %[n], 1b                        \n\t"
+        "vsetvli        t0, %[cols], e32, m1, ta, ma    \n\t"
+        "vse32.v        v2, (%[out])                    \n\t"
         : [a] "+&r"(quant_a), [b] "+&r"(packed_b), [n] "+&r"(k_blks)
         : [out] "r"(output), [cols] "r"(cols)
         : "memory", "t0", "t1", "t2", "t3", "t4", "ft0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
@@ -5148,67 +5148,67 @@ void gemm_i8i6k_m4_k256(const uint8_t * quant_a,
                         size_t          cols) {
     assert(k_blks > 0 && cols > 0 && cols <= 32);
     asm volatile(
-        "li t4, 4\n\t"
-        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
-        "vmv.v.i v28, 0\n\t"
-        "vmv.v.i v29, 0\n\t"
-        "vmv.v.i v30, 0\n\t"
-        "vmv.v.i v31, 0\n\t"
-        "1:\n\t"
-        "vsetvli t0, zero, e16, mf2, ta, ma\n\t"
-        "vle16.v v5, (%[b])\n\t"
-        "vfwcvt.f.f.v v4, v5\n\t"
-        "addi %[b], %[b], 64\n\t"
-        "addi t3, %[b], 576\n\t"
-        "flw ft0, 0(%[a])\n\t"
-        "flw ft1, 4(%[a])\n\t"
-        "flw ft2, 8(%[a])\n\t"
-        "flw ft3, 12(%[a])\n\t"
-        "addi %[a], %[a], 16\n\t"
-        "vsetvli t0, zero, e32, m4, ta, ma\n\t"
-        "vmv.v.i v24, 0\n\t"
-        "li t2, 15\n\t"
-        "vsetvli t0, zero, e8, mf2, ta, ma\n\t"
-        "vle8.v v3, (%[a])\n\t"
-        "addi %[a], %[a], 64\n\t"
+        "li             t4, 4                           \n\t"
+        "vsetvli        t0, zero, e32, m1, ta, ma       \n\t"
+        "vmv.v.i        v28, 0                          \n\t"
+        "vmv.v.i        v29, 0                          \n\t"
+        "vmv.v.i        v30, 0                          \n\t"
+        "vmv.v.i        v31, 0                          \n\t"
+        "1:                                             \n\t"
+        "vsetvli        t0, zero, e16, mf2, ta, ma      \n\t"
+        "vle16.v        v5, (%[b])                      \n\t"
+        "vfwcvt.f.f.v   v4, v5                          \n\t"
+        "addi           %[b], %[b], 64                  \n\t"
+        "addi           t3, %[b], 576                   \n\t"
+        "flw            ft0, 0(%[a])                    \n\t"
+        "flw            ft1, 4(%[a])                    \n\t"
+        "flw            ft2, 8(%[a])                    \n\t"
+        "flw            ft3, 12(%[a])                   \n\t"
+        "addi           %[a], %[a], 16                  \n\t"
+        "vsetvli        t0, zero, e32, m4, ta, ma       \n\t"
+        "vmv.v.i        v24, 0                          \n\t"
+        "li             t2, 15                          \n\t"
+        "vsetvli        t0, zero, e8, mf2, ta, ma       \n\t"
+        "vle8.v         v3, (%[a])                      \n\t"
+        "addi           %[a], %[a], 64                  \n\t"
         Q6_LOAD_PLANE("v12")
         Q6_LOAD_PLANE("v13")
         Q6_LOAD_PLANE("v14")
-        "2:\n\t"
+        "2:                                             \n\t"
         Q6_UNPACK
         Q6_DOT(Q6_LOAD_PLANE("v12"), Q6_LOAD_PLANE("v13"), Q6_LOAD_PLANE("v14"))
         Q6_ACCUMULATE_M4
-        "vsetvli t0, zero, e8, mf2, ta, ma\n\t"
-        "vle8.v v3, (%[a])\n\t"
-        "addi %[a], %[a], 64\n\t"
-        "addi t2, t2, -1\n\t"
-        "bnez t2, 2b\n\t"
+        "vsetvli        t0, zero, e8, mf2, ta, ma       \n\t"
+        "vle8.v         v3, (%[a])                      \n\t"
+        "addi           %[a], %[a], 64                  \n\t"
+        "addi           t2, t2, -1                      \n\t"
+        "bnez           t2, 2b                          \n\t"
         Q6_UNPACK
         Q6_DOT("", "", "")
         Q6_ACCUMULATE_M4
-        "vfcvt.f.x.v v24, v24\n\t"
-        "vfcvt.f.x.v v25, v25\n\t"
-        "vfcvt.f.x.v v26, v26\n\t"
-        "vfcvt.f.x.v v27, v27\n\t"
-        "vfmul.vf v0, v4, ft0\n\t"
-        "vfmul.vf v1, v4, ft1\n\t"
-        "vfmul.vf v2, v4, ft2\n\t"
-        "vfmul.vf v3, v4, ft3\n\t"
-        "vfmacc.vv v28, v0, v24\n\t"
-        "vfmacc.vv v29, v1, v25\n\t"
-        "vfmacc.vv v30, v2, v26\n\t"
-        "vfmacc.vv v31, v3, v27\n\t"
-        "mv %[b], t3\n\t"
-        "addi %[n], %[n], -1\n\t"
-        "bnez %[n], 1b\n\t"
-        "vsetvli t0, %[cols], e32, m1, ta, ma\n\t"
-        "vse32.v v28, (%[out])\n\t"
-        "add t1, %[out], %[stride]\n\t"
-        "vse32.v v29, (t1)\n\t"
-        "add t1, t1, %[stride]\n\t"
-        "vse32.v v30, (t1)\n\t"
-        "add t1, t1, %[stride]\n\t"
-        "vse32.v v31, (t1)\n\t"
+        "vfcvt.f.x.v    v24, v24                        \n\t"
+        "vfcvt.f.x.v    v25, v25                        \n\t"
+        "vfcvt.f.x.v    v26, v26                        \n\t"
+        "vfcvt.f.x.v    v27, v27                        \n\t"
+        "vfmul.vf       v0, v4, ft0                     \n\t"
+        "vfmul.vf       v1, v4, ft1                     \n\t"
+        "vfmul.vf       v2, v4, ft2                     \n\t"
+        "vfmul.vf       v3, v4, ft3                     \n\t"
+        "vfmacc.vv      v28, v0, v24                    \n\t"
+        "vfmacc.vv      v29, v1, v25                    \n\t"
+        "vfmacc.vv      v30, v2, v26                    \n\t"
+        "vfmacc.vv      v31, v3, v27                    \n\t"
+        "mv             %[b], t3                        \n\t"
+        "addi           %[n], %[n], -1                  \n\t"
+        "bnez           %[n], 1b                        \n\t"
+        "vsetvli        t0, %[cols], e32, m1, ta, ma    \n\t"
+        "vse32.v        v28, (%[out])                   \n\t"
+        "add            t1, %[out], %[stride]           \n\t"
+        "vse32.v        v29, (t1)                       \n\t"
+        "add            t1, t1, %[stride]               \n\t"
+        "vse32.v        v30, (t1)                       \n\t"
+        "add            t1, t1, %[stride]               \n\t"
+        "vse32.v        v31, (t1)                       \n\t"
         : [a] "+&r"(quant_a), [b] "+&r"(packed_b), [n] "+&r"(k_blks)
         : [out] "r"(output), [stride] "r"(ldc * sizeof(float)), [cols] "r"(cols)
         : "memory", "t0", "t1", "t2", "t3", "t4", "ft0", "ft1", "ft2", "ft3",
