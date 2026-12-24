@@ -60,8 +60,9 @@ struct q6_compact_layout {
     static constexpr size_t payload_stride = 384;
 };
 
-int repack_q6_head_compact(ggml_tensor * t, const void * data, size_t size);
-void unpack_q6_head_compact(const ggml_tensor * t, void * data, size_t size);
+void q6_compact_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value);
+int repack_q6_compact(ggml_tensor * t, const void * data, size_t size);
+void unpack_q6_compact(const ggml_tensor * t, void * data, size_t size);
 #endif
 
 }  // namespace ggml::cpu::riscv64_spacemit
