@@ -6892,9 +6892,6 @@ static void ggml_compute_forward_im2col_f32(
 
     GGML_ASSERT(nb10 == sizeof(float));
 
-    // A view can retain padding after each image row.
-    const int64_t row_stride = nb11 / nb10;
-
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
         float * const wdata = (float *) dst->data;
@@ -6906,7 +6903,7 @@ static void ggml_compute_forward_im2col_f32(
 
                         // micro kernel
                         float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+                        const char * const src_data = (const char *) src1->data + in*ofs0 + iic*ofs1; // [IH, IW]
 
                         for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -6916,7 +6913,9 @@ static void ggml_compute_forward_im2col_f32(
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
                                 } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*row_stride + iiw]);
+                                    float val;
+                                    memcpy(&val, src_data + iih*nb11 + iiw*nb10, sizeof(val));
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = val;
                                 }
                             }
                         }
@@ -6971,9 +6970,6 @@ static void ggml_compute_forward_im2col_f16(
 
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
-    // A view can retain padding after each image row.
-    const int64_t row_stride = nb11 / nb10;
-
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
@@ -6985,12 +6981,7 @@ static void ggml_compute_forward_im2col_f16(
 
                         // micro kernel
                         ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data_f32 = src1->type == GGML_TYPE_F32
-                            ? (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
-                        const ggml_fp16_t * const src_data_f16 = src1->type == GGML_TYPE_F16
-                            ? (const ggml_fp16_t *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
+                        const char * const src_data = (const char *) src1->data + in*ofs0 + iic*ofs1; // [IH, IW]
 
                         for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -7000,10 +6991,14 @@ static void ggml_compute_forward_im2col_f16(
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
                                 } else {
-                                    if (src_data_f32 != nullptr) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*row_stride + iiw]);
+                                    if (src1->type == GGML_TYPE_F32) {
+                                        float val;
+                                        memcpy(&val, src_data + iih*nb11 + iiw*nb10, sizeof(val));
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(val);
                                     } else {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*row_stride + iiw];
+                                        ggml_fp16_t val;
+                                        memcpy(&val, src_data + iih*nb11 + iiw*nb10, sizeof(val));
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = val;
                                     }
                                 }
                             }
