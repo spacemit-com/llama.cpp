@@ -5167,8 +5167,6 @@ void gemm_i8i6k_m4_k256(const uint8_t * quant_a,
         "addi %[a], %[a], 16\n\t"
         "vsetvli t0, zero, e32, m4, ta, ma\n\t"
         "vmv.v.i v24, 0\n\t"
-        // After unpacking, v12-v14 can fetch the next K16 while v8-v11 feed IME2.
-        // Peel the last group so no load crosses the end of the K256 block.
         "li t2, 15\n\t"
         "vsetvli t0, zero, e8, mf2, ta, ma\n\t"
         "vle8.v v3, (%[a])\n\t"
