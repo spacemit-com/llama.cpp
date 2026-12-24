@@ -383,16 +383,14 @@ static void vec_dot_bf16_rvv_ordered(int n, float * GGML_RESTRICT s, size_t bs,
     GGML_UNUSED(bx);
     GGML_UNUSED(by);
     const uint16_t * x = static_cast<const uint16_t *>(vx);
-    const uint16_t * y = static_cast<const uint16_t *>(vy);
+    const float * y = static_cast<const float *>(vy);
     vfloat64m1_t sum = __riscv_vfmv_v_f_f64m1(0.0, 1);
     for (int i = 0; i < n;) {
         const size_t vl = __riscv_vsetvl_e32m4(n - i);
         const vuint32m4_t xb = __riscv_vsll_vx_u32m4(
             __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(x + i, vl), vl), 16, vl);
-        const vuint32m4_t yb = __riscv_vsll_vx_u32m4(
-            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(y + i, vl), vl), 16, vl);
         const vfloat32m4_t product = __riscv_vfmul_vv_f32m4(
-            __riscv_vreinterpret_v_u32m4_f32m4(xb), __riscv_vreinterpret_v_u32m4_f32m4(yb), vl);
+            __riscv_vreinterpret_v_u32m4_f32m4(xb), __riscv_vle32_v_f32m4(y + i, vl), vl);
         sum = __riscv_vfwredosum_vs_f32m4_f64m1(product, sum, vl);
         i += vl;
     }
@@ -409,14 +407,12 @@ static void vec_dot_bf16_rvv_ordered_x2(int n, float * GGML_RESTRICT s,
                                       const void * GGML_RESTRICT vy) {
     const uint16_t * x0 = static_cast<const uint16_t *>(vx0);
     const uint16_t * x1 = static_cast<const uint16_t *>(vx1);
-    const uint16_t * y  = static_cast<const uint16_t *>(vy);
+    const float *    y  = static_cast<const float *>(vy);
     vfloat64m1_t sum0 = __riscv_vfmv_v_f_f64m1(0.0, 1);
     vfloat64m1_t sum1 = __riscv_vfmv_v_f_f64m1(0.0, 1);
     for (int i = 0; i < n;) {
         const size_t vl = __riscv_vsetvl_e32m4(n - i);
-        const vuint32m4_t yb = __riscv_vsll_vx_u32m4(
-            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(y + i, vl), vl), 16, vl);
-        const vfloat32m4_t yf = __riscv_vreinterpret_v_u32m4_f32m4(yb);
+        const vfloat32m4_t yf = __riscv_vle32_v_f32m4(y + i, vl);
         const vuint32m4_t xb0 = __riscv_vsll_vx_u32m4(
             __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(x0 + i, vl), vl), 16, vl);
         const vfloat32m4_t product0 = __riscv_vfmul_vv_f32m4(
@@ -433,24 +429,17 @@ static void vec_dot_bf16_rvv_ordered_x2(int n, float * GGML_RESTRICT s,
     s[1] = (float) __riscv_vfmv_f_s_f64m1_f64(sum1);
 }
 
-static inline float bf16_to_f32_exact(uint16_t value) {
-    const uint32_t bits = (uint32_t) value << 16;
-    float result;
-    memcpy(&result, &bits, sizeof(result));
-    return result;
-}
-
-// A BF16 product has at most 16 significant bits. If each nonzero operand
-// has an unbiased exponent in [-63,62], the exact product is normal in F32.
-// Otherwise retain the explicit F32 rounding before the ordered F64 add.
-static bool bf16_widen_safe(const uint16_t * data, size_t count) {
+// Check the exponent range on the original F32 activations.
+// Keep the explicit F32 multiply for extreme exponents.
+static bool bf16_widen_safe(const float * data, size_t count) {
     for (size_t i = 0; i < count;) {
-        const size_t vl = __riscv_vsetvl_e16m4(count - i);
-        const auto mag = __riscv_vand_vx_u16m4(__riscv_vle16_v_u16m4(data + i, vl), 0x7fff, vl);
-        const auto range = __riscv_vsub_vx_u16m4(mag, 64u << 7, vl);
-        const auto invalid = __riscv_vmand_mm_b4(__riscv_vmsne_vx_u16m4_b4(mag, 0, vl),
-                __riscv_vmsgeu_vx_u16m4_b4(range, (190u - 64u) << 7, vl), vl);
-        if (__riscv_vfirst_m_b4(invalid, vl) >= 0) {
+        const size_t vl = __riscv_vsetvl_e32m4(count - i);
+        const auto bits = __riscv_vreinterpret_v_f32m4_u32m4(__riscv_vle32_v_f32m4(data + i, vl));
+        const auto mag = __riscv_vand_vx_u32m4(bits, 0x7fffffff, vl);
+        const auto range = __riscv_vsub_vx_u32m4(mag, 64u << 23, vl);
+        const auto invalid = __riscv_vmand_mm_b8(__riscv_vmsne_vx_u32m4_b8(mag, 0, vl),
+                __riscv_vmsgeu_vx_u32m4_b8(range, (190u - 64u) << 23, vl), vl);
+        if (__riscv_vfirst_m_b8(invalid, vl) >= 0) {
             return false;
         }
         i += vl;
@@ -469,7 +458,7 @@ static inline vfloat64m2_t bf16_accumulate(vfloat64m2_t sum, vfloat32m1_t weight
 template <int NR, bool Widen = false>
 __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
         int64_t k, size_t vl, const float * GGML_RESTRICT packed,
-        const uint16_t * const rhs[4], float * const out[4]) {
+        const float * const rhs[4], float * const out[4]) {
     vfloat64m2_t sum0 = __riscv_vfmv_v_f_f64m2(0.0, vl);
     vfloat64m2_t sum1 = sum0;
     vfloat64m2_t sum2 = sum0;
@@ -477,15 +466,15 @@ __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
     // Each lane is one output, with additions in the original K order.
     for (int64_t i = 0; i < k; ++i) {
         const vfloat32m1_t weight = __riscv_vle32_v_f32m1(packed + i * 32, vl);
-        sum0 = bf16_accumulate<Widen>(sum0, weight, bf16_to_f32_exact(rhs[0][i]), vl);
+        sum0 = bf16_accumulate<Widen>(sum0, weight, rhs[0][i], vl);
         if constexpr (NR > 1) {
-            sum1 = bf16_accumulate<Widen>(sum1, weight, bf16_to_f32_exact(rhs[1][i]), vl);
+            sum1 = bf16_accumulate<Widen>(sum1, weight, rhs[1][i], vl);
         }
         if constexpr (NR > 2) {
-            sum2 = bf16_accumulate<Widen>(sum2, weight, bf16_to_f32_exact(rhs[2][i]), vl);
+            sum2 = bf16_accumulate<Widen>(sum2, weight, rhs[2][i], vl);
         }
         if constexpr (NR > 3) {
-            sum3 = bf16_accumulate<Widen>(sum3, weight, bf16_to_f32_exact(rhs[3][i]), vl);
+            sum3 = bf16_accumulate<Widen>(sum3, weight, rhs[3][i], vl);
         }
     }
     __riscv_vse32_v_f32m1(out[0], __riscv_vfncvt_f_f_w_f32m1(sum0, vl), vl);
@@ -501,7 +490,6 @@ __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
 }
 
 static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_tensor * dst,
-                                         const char * rhs, size_t rhs_row_size, size_t converted_bytes,
                                          const uint16_t * repacked, size_t pitch) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -511,9 +499,8 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
     const int64_t r2 = src1->ne[2] / src0->ne[2];
     const int64_t r3 = src1->ne[3] / src0->ne[3];
     const size_t scratch_stride = GGML_PAD(k * channels * sizeof(float), 64);
-    const size_t scratch_offset = GGML_PAD(converted_bytes, 64);
-    GGML_ASSERT(ctx.workspace_size >= scratch_offset + 63 + ctx.nth * scratch_stride);
-    const uintptr_t scratch_base = GGML_PAD((uintptr_t) ctx.workspace + scratch_offset, 64);
+    GGML_ASSERT(ctx.workspace_size >= 63 + ctx.nth * scratch_stride);
+    const uintptr_t scratch_base = GGML_PAD((uintptr_t) ctx.workspace, 64);
     float * packed = (float *) (scratch_base + ctx.ith * scratch_stride);
 
     if (ctx.shared.data && ctx.shared.size >= scratch_stride) {
@@ -549,16 +536,18 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
             const vuint32m1_t bits = __riscv_vsll_vx_u32m1(__riscv_vzext_vf2_u32m1(bf16, vl), 16, vl);
             __riscv_vse32_v_f32m1(packed + i * channels, __riscv_vreinterpret_v_u32m1_f32m1(bits), vl);
         }
-        const char * rhs_batch = rhs + batch * src1->ne[1] * rhs_row_size;
+        const char * rhs_batch = (const char *) src1->data + i12 * src1->nb[2] + i13 * src1->nb[3];
         char * out_batch = (char *) dst->data + i12 * dst->nb[2] + i13 * dst->nb[3] + col * dst->nb[0];
-        const bool widen = __riscv_vfirst_m_b32(bad, vl) < 0 &&
-            bf16_widen_safe(reinterpret_cast<const uint16_t *>(rhs_batch + first * rhs_row_size), (end - first) * k);
+        bool widen = __riscv_vfirst_m_b32(bad, vl) < 0;
+        for (int64_t r = first; widen && r < end; ++r) {
+            widen = bf16_widen_safe(reinterpret_cast<const float *>(rhs_batch + r * src1->nb[1]), k);
+        }
         for (int64_t token = first; token < end; token += 4) {
             const int nr = std::min<int64_t>(4, src1->ne[1] - token);
-            const uint16_t * rows[4] = {};
+            const float * rows[4] = {};
             float * out[4] = {};
             for (int i = 0; i < nr; ++i) {
-                rows[i] = (const uint16_t *) (rhs_batch + (token + i) * rhs_row_size);
+                rows[i] = (const float *) (rhs_batch + (token + i) * src1->nb[1]);
                 out[i] = (float *) (out_batch + (token + i) * dst->nb[1]);
             }
             switch (nr) {
@@ -652,34 +641,43 @@ int repack_bf16(ggml_tensor * weight, const void * data, size_t size) {
     return 0;
 }
 
-// Generic CPU MUL_MAT fallback. This follows ggml_compute_forward_mul_mat:
-// source-1 is quantized to the source-0 dot type in the shared spert
-// workspace, then the CPU type-trait dot kernel computes tiled output chunks.
+// RVV BF16 consumes F32 activations directly. Other dot types use the CPU conversion traits.
 void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repacked_weights) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    const auto * traits = ggml_get_type_traits_cpu(src0->type);
-    GGML_ASSERT(traits && traits->vec_dot);
-    const ggml_type vec_dot_type = traits->vec_dot_type;
-    // The RHS must be converted to the type expected by vec_dot.  For
-    // quantized weights this is normally Q8_0 (not src0's quant format).
-    const auto * dot_traits = ggml_get_type_traits_cpu(vec_dot_type);
-    GGML_ASSERT(dot_traits && dot_traits->from_float);
-    const ggml_from_float_t from_float = dot_traits->from_float;
-    const int64_t vec_dot_num_rows = traits->nrows;
-    ggml_vec_dot_t vec_dot = traits->vec_dot;
-#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 &&
-        vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1) {
-        vec_dot = vec_dot_bf16_rvv_ordered;
-    }
-#endif
-
     GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13);
     GGML_ASSERT(nb00 == ggml_type_size(src0->type) && nb10 == ggml_type_size(src1->type));
     GGML_ASSERT(nb0 == sizeof(float) && nb0 <= nb1 && nb1 <= nb2 && nb2 <= nb3);
+
+    const auto * traits = ggml_get_type_traits_cpu(src0->type);
+    GGML_ASSERT(traits && traits->vec_dot);
+    const bool bf16_f32 =
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+        __riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+        traits->vec_dot_type == GGML_TYPE_BF16 && traits->nrows == 1;
+#else
+        false;
+#endif
+    const ggml_type vec_dot_type = bf16_f32 ? GGML_TYPE_F32 : traits->vec_dot_type;
+    const int64_t vec_dot_num_rows = traits->nrows;
+    ggml_vec_dot_t vec_dot = traits->vec_dot;
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    // These RVV paths read the original F32 rows, including strided batches.
+    if (bf16_f32) {
+        if (repacked_weights && ne11 == 1) {
+            rvv::forward_mul_mat_bf16_rvv(ctx, dst, bf16_repacked_data(src0), bf16_block_cols);
+            return;
+        }
+        if (ne11 >= 8) {
+            forward_mul_mat_bf16_blocked(ctx, dst, repacked_weights ? bf16_repacked_data(src0) : nullptr,
+                                         bf16_block_cols);
+            return;
+        }
+        vec_dot = vec_dot_bf16_rvv_ordered;
+    }
+#endif
 
     const int ith = (int) ctx.ith;
     const int nth = (int) ctx.nth;
@@ -695,6 +693,9 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
     char * wdata = (char *) ctx.workspace;
     if (src1->type != vec_dot_type) {
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        const auto * dot_traits = ggml_get_type_traits_cpu(vec_dot_type);
+        GGML_ASSERT(dot_traits && dot_traits->from_float);
+        const ggml_from_float_t from_float = dot_traits->from_float;
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
@@ -709,7 +710,9 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
             }
         }
     }
-    ctx.sync();
+    if (!bf16_f32) {
+        ctx.sync();
+    }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
     if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 &&
@@ -718,18 +721,6 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
             rvv::forward_mul_mat_f32_rvv(ctx, dst, packed);
             return;
         }
-    }
-    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_BF16 &&
-        src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_BF16 && ne11 == 1) {
-        rvv::forward_mul_mat_bf16_rvv(ctx, dst, bf16_repacked_data(src0), bf16_block_cols, wdata, row_size);
-        return;
-    }
-    if (__riscv_vlenb() == 128 &&
-        src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
-        vec_dot_type == GGML_TYPE_BF16 && vec_dot_num_rows == 1 && ne11 >= 8) {
-        forward_mul_mat_bf16_blocked(ctx, dst, wdata, row_size, needed,
-                                     repacked_weights ? bf16_repacked_data(src0) : nullptr, bf16_block_cols);
-        return;
     }
 #endif
 
