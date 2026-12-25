@@ -36,6 +36,847 @@
 namespace spacemit_kernels {
 namespace ime2 {
 
+#if defined(__clang__) && __clang_major__ >= 21
+// SpacemiT LLVM 21 uses the smt. prefix for IME2 mnemonics in this translation unit.
+asm(R"(
+.irp name,vmadot,vmadotsu,vmadotu,vfwmadot,vmadot.hp,vmadotsu.hp,vmadotu.hp,vmadotus.hp,vnpack4.vv,vpack.vv,vupack.vv
+.macro \name args:vararg
+    smt.\name \args
+.endm
+.endr
+)");
+#endif
+
+using q41_block = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
+using q41_byte  = ggml::cpu::riscv64_spacemit::uint4x2_t;
+static_assert(std::is_standard_layout_v<q41_block> && sizeof(q41_block) == 608);
+static_assert(offsetof(q41_block, data) == 0 && offsetof(q41_block, zp) == 512 && offsetof(q41_block, scale) == 544);
+static_assert(sizeof(q41_byte) == 1 && std::is_same_v<decltype(q41_byte::val), uint8_t>);
+static_assert(std::is_same_v<decltype(q41_block::data), q41_byte[512]>);
+static_assert(std::is_same_v<decltype(q41_block::zp), uint8_t[32]> &&
+              std::is_same_v<decltype(q41_block::scale), _Float16[32]>);
+static_assert(sizeof(_Float16) == 2 && sizeof(float) == 4 && sizeof(size_t) == 8);
+
+// Standalone LP64D leaves: a0-a7, t0-t6, ft0-ft11, fa0-fa7, v0-v31, vl, vtype and fflags are caller-clobbered.
+// vstart returns zero; frm and vxrm are unchanged. No callee-saved registers or stack space are used.
+asm(R"(
+# A[K/16][16][16], B[K/16][32][16], signed bytes; positive K multiple of 32.
+# a0=A, a1=B, a2=K/32, a3=FP32 output, a4=row bytes, a5=sa[16], a6=sb[32] (FP32).
+# Each of the eight accumulator pairs holds four rows per register.
+.text
+.macro load_tcm_b reg
+    .ifnb \reg
+        vl1r.v \reg,(a1)
+        addi a1,a1,128
+    .endif
+.endm
+.macro i8_column low,high,lo,hi,b,next
+    vmadot \low,\lo,\b,i8
+    load_tcm_b \next
+    vmadot \high,\hi,\b,i8
+.endm
+.macro step lo,hi,b0,b1,b2,b3,nexta,nextb0,nextb1,nextb2,nextb3
+    .ifnb \nexta
+        vl2r.v \nexta,(a0)
+        addi a0,a0,256
+    .endif
+    i8_column v16,v24,\lo,\hi,\b0,\nextb0
+    i8_column v18,v26,\lo,\hi,\b1,\nextb1
+    i8_column v20,v28,\lo,\hi,\b2,\nextb2
+    i8_column v22,v30,\lo,\hi,\b3,\nextb3
+.endm
+.p2align 5
+.globl gemm_kernel_i8i8_m16n32
+.hidden gemm_kernel_i8i8_m16n32
+.type gemm_kernel_i8i8_m16n32,@function
+gemm_kernel_i8i8_m16n32:
+    vsetvli t0,zero,e32,m4,tu,mu
+    vmv.v.i v16,0
+    vmv.v.i v20,0
+    vmv.v.i v24,0
+    vmv.v.i v28,0
+    vsetvli t0,zero,e32,m1,tu,mu
+    # A: two pairs v0-v3. B: three quads v4-v15. C: v16-v31.
+    # Seed two B blocks even for K=32.
+    vl2r.v v0,(a0)
+    addi a0,a0,256
+    vl4r.v v4,(a1)
+    addi a1,a1,512
+    vl4r.v v8,(a1)
+    addi a1,a1,512
+    # The bank assignment repeats after six K16 steps (three K32 pairs).
+    .p2align 4
+1:  addi a2,a2,-1
+    beqz a2,2f
+    step v0,v1,v4,v5,v6,v7,v2,v12,v13,v14,v15
+    step v2,v3,v8,v9,v10,v11,v0,v4,v5,v6,v7
+    addi a2,a2,-1
+    beqz a2,3f
+    step v0,v1,v12,v13,v14,v15,v2,v8,v9,v10,v11
+    step v2,v3,v4,v5,v6,v7,v0,v12,v13,v14,v15
+    addi a2,a2,-1
+    beqz a2,4f
+    step v0,v1,v8,v9,v10,v11,v2,v4,v5,v6,v7
+    step v2,v3,v12,v13,v14,v15,v0,v8,v9,v10,v11
+    j 1b
+2:  step v0,v1,v4,v5,v6,v7,v2
+    step v2,v3,v8,v9,v10,v11
+    j 5f
+3:  step v0,v1,v12,v13,v14,v15,v2
+    step v2,v3,v4,v5,v6,v7
+    j 5f
+4:  step v0,v1,v8,v9,v10,v11,v2
+    step v2,v3,v12,v13,v14,v15
+5:
+    vpack.vv v0,v16,v18,2
+    vpack.vv v2,v20,v22,2
+    vpack.vv v4,v17,v19,2
+    vpack.vv v6,v21,v23,2
+    vpack.vv v8,v24,v26,2
+    vpack.vv v10,v28,v30,2
+    vpack.vv v12,v25,v27,2
+    vpack.vv v14,v29,v31,2
+    vpack.vv v16,v0,v2,3
+    vpack.vv v18,v1,v3,3
+    vpack.vv v20,v4,v6,3
+    vpack.vv v22,v5,v7,3
+    vpack.vv v24,v8,v10,3
+    vpack.vv v26,v9,v11,3
+    vpack.vv v28,v12,v14,3
+    vpack.vv v30,v13,v15,3
+    vle32.v v0,(a6)
+    .irp r,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        vfcvt.f.x.v v\r,v\r
+    .endr
+    # Rescale the integer accumulator once per output: float(acc) * (sa * sb).
+    .irp r,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        flw ft0,(\r-16)*4(a5)
+        vfmul.vf v1,v0,ft0
+        vfmul.vv v\r,v\r,v1
+        vse32.v v\r,(a3)
+        add a3,a3,a4
+    .endr
+    ret
+.size gemm_kernel_i8i8_m16n32,.-gemm_kernel_i8i8_m16n32
+.purgem load_tcm_b
+.purgem step
+.purgem i8_column
+)");
+
+// A[K/16][16][16], sa[16] (FP32). K is a multiple of 64; each K16 pair shares a B scale.
+extern "C" size_t gemm_kernel_i8i8_hp_m16n32_impl(const int8_t *   a,
+                                                  const int8_t *   b,
+                                                  size_t           blocks,
+                                                  void *           out,
+                                                  size_t           stride,
+                                                  const float *    sa,
+                                                  const _Float16 * sb);
+asm(R"(
+.text
+.hidden gemm_kernel_i8i8_hp_m16n32_impl
+.globl gemm_kernel_i8i8_hp_m16n32_impl
+.type gemm_kernel_i8i8_hp_m16n32_impl,@function
+.macro k32_load reg,ptr,step
+    vle16.v \reg,(\ptr)
+    addi \ptr,\ptr,\step
+.endm
+
+# A and B use six 128-byte streams. Swap the A loads when address bit 7 differs.
+.macro k32_load_a swap,lo,hi,second
+    .if \swap == \second
+        k32_load \lo,a0,256
+    .else
+        k32_load \hi,t0,256
+    .endif
+.endm
+
+# v2..7, v10..15 and v26..31 rotate two K16 tiles ahead. Omit loads on the final two tiles.
+.macro k32_step swap,scale,base,lo,hi,b0,b1,b2,b3,nlo=,nhi=,n0=,n1=,n2=,n3=,next=,dec=0
+    .ifnb \nlo
+        k32_load_a \swap,\nlo,\nhi,0
+    .endif
+    vmadot.hp v16,\lo,\b0,\scale,\base,i8
+    vmadot.hp v20,\hi,\b0,\scale,\base,i8
+    .ifnb \nlo
+        k32_load_a \swap,\nlo,\nhi,1
+    .endif
+    .ifnb \next
+        k32_load \next,a6,128
+    .endif
+    vmadot.hp v17,\lo,\b1,\scale,\base+1,i8
+    .ifnb \nlo
+        k32_load \n0,a1,512
+    .endif
+    vmadot.hp v21,\hi,\b1,\scale,\base+1,i8
+    .if \dec
+        addi a2,a2,-12
+    .endif
+    vmadot.hp v18,\lo,\b2,\scale,\base+2,i8
+    .ifnb \nlo
+        k32_load \n1,t1,512
+    .endif
+    vmadot.hp v22,\hi,\b2,\scale,\base+2,i8
+    .ifnb \nlo
+        k32_load \n2,t2,512
+    .endif
+    vmadot.hp v19,\lo,\b3,\scale,\base+3,i8
+    vmadot.hp v23,\hi,\b3,\scale,\base+3,i8
+    .ifnb \nlo
+        k32_load \n3,t3,512
+    .endif
+.endm
+
+.macro k32_chunk swap,phase,scale,next,dec=0
+    .if \phase == 0
+        k32_step \swap,\scale,4,v26,v27,v28,v29,v30,v31,v10,v11,v12,v13,v14,v15,\next,\dec
+        k32_step \swap,\scale,4,v2,v3,v4,v5,v6,v7,v26,v27,v28,v29,v30,v31
+        k32_step \swap,\next,0,v10,v11,v12,v13,v14,v15,v2,v3,v4,v5,v6,v7
+        k32_step \swap,\next,0,v26,v27,v28,v29,v30,v31,v10,v11,v12,v13,v14,v15
+    .elseif \phase == 1
+        k32_step \swap,\scale,4,v2,v3,v4,v5,v6,v7,v26,v27,v28,v29,v30,v31,\next,\dec
+        k32_step \swap,\scale,4,v10,v11,v12,v13,v14,v15,v2,v3,v4,v5,v6,v7
+        k32_step \swap,\next,0,v26,v27,v28,v29,v30,v31,v10,v11,v12,v13,v14,v15
+        k32_step \swap,\next,0,v2,v3,v4,v5,v6,v7,v26,v27,v28,v29,v30,v31
+    .elseif \phase == 2
+        k32_step \swap,\scale,4,v10,v11,v12,v13,v14,v15,v2,v3,v4,v5,v6,v7,\next,\dec
+        k32_step \swap,\scale,4,v26,v27,v28,v29,v30,v31,v10,v11,v12,v13,v14,v15
+        k32_step \swap,\next,0,v2,v3,v4,v5,v6,v7,v26,v27,v28,v29,v30,v31
+        k32_step \swap,\next,0,v10,v11,v12,v13,v14,v15,v2,v3,v4,v5,v6,v7
+    .endif
+.endm
+
+.macro k32_path swap
+    addi t0,a0,128
+    addi t1,a1,128
+    addi t2,a1,256
+    addi t3,a1,384
+    k32_load_a \swap,v2,v3,0
+    k32_load_a \swap,v2,v3,1
+    k32_load v4,a1,512
+    k32_load v5,t1,512
+    k32_load v6,t2,512
+    k32_load v7,t3,512
+    k32_load v0,a6,128
+    k32_load_a \swap,v10,v11,0
+    k32_load_a \swap,v10,v11,1
+    k32_load v12,a1,512
+    k32_load v13,t1,512
+    k32_load v14,t2,512
+    k32_load v15,t3,512
+    addi a2,a2,-2
+    k32_step \swap,v0,0,v2,v3,v4,v5,v6,v7,v26,v27,v28,v29,v30,v31
+    k32_step \swap,v0,0,v10,v11,v12,v13,v14,v15,v2,v3,v4,v5,v6,v7
+    li a7,12
+    bltu a2,a7,2f
+1:
+    k32_chunk \swap,0,v0,v1,1
+    k32_chunk \swap,1,v1,v0
+    k32_chunk \swap,2,v0,v1
+    k32_chunk \swap,0,v1,v0
+    k32_chunk \swap,1,v0,v1
+    k32_chunk \swap,2,v1,v0
+    bgeu a2,a7,1b
+2:
+    beqz a2,3f
+    addi a2,a2,-2
+    k32_chunk \swap,0,v0,v1
+    beqz a2,4f
+    addi a2,a2,-2
+    k32_chunk \swap,1,v1,v0
+    beqz a2,5f
+    addi a2,a2,-2
+    k32_chunk \swap,2,v0,v1
+    beqz a2,6f
+    addi a2,a2,-2
+    k32_chunk \swap,0,v1,v0
+    beqz a2,7f
+    addi a2,a2,-2
+    k32_chunk \swap,1,v0,v1
+    j 8f
+3:
+    k32_step \swap,v0,4,v26,v27,v28,v29,v30,v31
+    k32_step \swap,v0,4,v2,v3,v4,v5,v6,v7
+    j 9f
+4:
+    k32_step \swap,v1,4,v2,v3,v4,v5,v6,v7
+    k32_step \swap,v1,4,v10,v11,v12,v13,v14,v15
+    j 9f
+5:
+    k32_step \swap,v0,4,v10,v11,v12,v13,v14,v15
+    k32_step \swap,v0,4,v26,v27,v28,v29,v30,v31
+    j 9f
+6:
+    k32_step \swap,v1,4,v26,v27,v28,v29,v30,v31
+    k32_step \swap,v1,4,v2,v3,v4,v5,v6,v7
+    j 9f
+7:
+    k32_step \swap,v0,4,v2,v3,v4,v5,v6,v7
+    k32_step \swap,v0,4,v10,v11,v12,v13,v14,v15
+    j 9f
+8:
+    k32_step \swap,v1,4,v10,v11,v12,v13,v14,v15
+    k32_step \swap,v1,4,v26,v27,v28,v29,v30,v31
+9:
+.endm
+
+.macro k32_store row,tmp,prev=,mul=,scale=
+    .ifnb \mul
+        vfmul.vf \mul,\mul,\scale
+    .endif
+    vse32.v \row,(a3)
+    add a3,a3,a4
+    vsll.vi \tmp,\row,1
+    .ifnb \prev
+        vmaxu.vv v24,v24,\prev
+    .endif
+.endm
+
+.p2align 6
+gemm_kernel_i8i8_hp_m16n32_impl:
+    vsetvli t0,zero,e16,m8,ta,ma
+    vmv.v.i v16,0
+    vsetvli t0,zero,e16,m1,ta,ma
+    xor t4,a0,a1
+    andi t4,t4,128
+    beqz t4,.Lk32_even
+    j .Lk32_odd
+.Lk32_even:
+    k32_path 0
+    j .Lk32_exit
+.Lk32_odd:
+    k32_path 1
+.Lk32_exit:
+    flw ft0,0(a5)
+    flw ft1,4(a5)
+    vpack.vv v8,v16,v17,1
+    flw ft2,8(a5)
+    flw ft3,12(a5)
+    vpack.vv v10,v18,v19,1
+    flw ft4,16(a5)
+    flw ft5,20(a5)
+    vpack.vv v12,v20,v21,1
+    flw ft6,24(a5)
+    flw ft7,28(a5)
+    vpack.vv v14,v22,v23,1
+    vsetvli t0,zero,e32,m1,ta,ma
+    flw fa0,32(a5)
+    flw fa1,36(a5)
+    vpack.vv v16,v8,v10,2
+    flw fa2,40(a5)
+    flw fa3,44(a5)
+    vpack.vv v18,v9,v11,2
+    flw fa4,48(a5)
+    flw fa5,52(a5)
+    vpack.vv v20,v12,v14,2
+    flw fa6,56(a5)
+    flw fa7,60(a5)
+    vpack.vv v22,v13,v15,2
+    vsetvli t0,zero,e16,m4,ta,ma
+    vfwcvt.f.f.v v0,v16
+    vfwcvt.f.f.v v8,v20
+    vsetvli t0,zero,e32,m1,ta,ma
+    vmv.v.i v24,0
+    vfmul.vf v0,v0,ft0
+    vfmul.vf v1,v1,ft1
+    k32_store v0,v16,,v2,ft2
+    k32_store v1,v17,v16,v3,ft3
+    k32_store v2,v18,v17,v4,ft4
+    k32_store v3,v19,v18,v5,ft5
+    k32_store v4,v20,v19,v6,ft6
+    k32_store v5,v21,v20,v7,ft7
+    k32_store v6,v22,v21,v8,fa0
+    k32_store v7,v23,v22,v9,fa1
+    k32_store v8,v16,v23,v10,fa2
+    k32_store v9,v17,v16,v11,fa3
+    k32_store v10,v18,v17,v12,fa4
+    k32_store v11,v19,v18,v13,fa5
+    k32_store v12,v20,v19,v14,fa6
+    k32_store v13,v21,v20,v15,fa7
+    k32_store v14,v22,v21
+    k32_store v15,v23,v22
+    vmaxu.vv v24,v24,v23
+    addiw t1,zero,255
+    slli t1,t1,24
+    vmsgeu.vx v0,v24,t1
+    vcpop.m a0,v0
+    ret
+.purgem k32_store
+.purgem k32_path
+.purgem k32_chunk
+.purgem k32_step
+.purgem k32_load_a
+.purgem k32_load
+.size gemm_kernel_i8i8_hp_m16n32_impl,.-gemm_kernel_i8i8_hp_m16n32_impl
+)");
+
+void gemm_kernel_i8i8_hp_m16n32(const int8_t * a,
+                                const int8_t * b,
+                                size_t         k,
+                                uint8_t *      out,
+                                size_t         stride,
+                                const float *  sa) {
+    const auto * sb = reinterpret_cast<const _Float16 *>(b + 32 * k);
+    if (!gemm_kernel_i8i8_hp_m16n32_impl(a, b, k / 32, out, stride, sa, sb)) {
+        return;
+    }
+    for (size_t r = 0; r < 16; ++r) {
+        auto * row = reinterpret_cast<float *>(out + r * stride);
+        for (size_t c = 0; c < 32; ++c) {
+            if (!std::isfinite(row[c])) {
+                double sum = 0;
+                for (size_t t = 0; t < k / 16; ++t) {
+                    int dot = 0;
+                    for (size_t j = 0; j < 16; ++j) {
+                        dot += a[(t * 16 + r) * 16 + j] * b[(t * 32 + c) * 16 + j];
+                    }
+                    sum += dot * double(sb[t / 2 * 32 + c]);
+                }
+                row[c] = float(sum * sa[r]);
+            }
+        }
+    }
+}
+
+// Finite FP32, K multiple of 32, K3 VLEN=1024, FRM=RNE. Row stride in floats.
+static void pack_q8_rows_m16_impl(const float * src, size_t stride, int k, int8_t * dst, float * sa) {
+    for (int r = 0; r < 16; ++r) {
+        const float * row = src + r * stride;
+        auto mx = __riscv_vfmv_v_f_f32m4(0, 128);
+        for (int q = 0; q < k; q += 128) {
+            size_t vl = std::min(128, k - q);
+            auto   v  = __riscv_vle32_v_f32m4(row + q, vl);
+            mx = __riscv_vfmax_vv_f32m4_tu(mx, mx, __riscv_vfabs_v_f32m4(v, vl), vl);
+        }
+        auto  peak      = __riscv_vfredmax_vs_f32m4_f32m1(mx, __riscv_vfmv_v_f_f32m1(0, 1), 128);
+        float scale     = __riscv_vfmv_f_s_f32m1_f32(peak) / 127.f;
+        sa[r]           = scale;
+        // For normal scales the reciprocal is normal too (peak <= FLT_MAX).
+        const bool fast = scale >= 0x1p-126f;
+        float      inv  = fast ? 1.f / scale : 0.f;
+        for (int q = 0; q < k; q += 128) {
+            size_t vl    = std::min(128, k - q);
+            auto   v     = __riscv_vle32_v_f32m4(row + q, vl);
+            auto   f     = __riscv_vfmul_vf_f32m4(v, inv, vl);
+            auto   h     = __riscv_vfncvt_x_f_w_i16m2(f, vl);
+            // |x/scale| <= 128 in the fast path. Three FP32 roundings
+            // differ by < 2^-15. Redo ambiguous vectors with real division.
+            auto   delta = __riscv_vfsub_vv_f32m4(f, __riscv_vfwcvt_f_x_v_f32m4(h, vl), vl);
+            auto   near  = __riscv_vmfge_vf_f32m4_b8(__riscv_vfabs_v_f32m4(delta, vl), 0.5f - 0x1p-15f, vl);
+            if ((!fast && scale != 0.f) || __riscv_vfirst_m_b8(near, vl) >= 0) {
+                h = __riscv_vfncvt_x_f_w_i16m2(__riscv_vfdiv_vf_f32m4(v, scale, vl), vl);
+            }
+            h          = __riscv_vmax_vx_i16m2(__riscv_vmin_vx_i16m2(h, 127, vl), -127, vl);
+            auto bytes = __riscv_vncvt_x_x_w_i8m1(h, vl);
+            // Interleave the two 64-bit halves of each K16 at 256-byte intervals.
+            asm volatile(
+                "vsetvli t0,zero,e64,m1,tu,mu\n\t"
+                "vupack.vv v2,%0,%0,0\n\t"
+                "vsetvli t0,%2,e64,m1,tu,mu\n\t"
+                "vssseg2e64.v v2,(%1),%3\n\t"
+                // GCC can reuse the preceding narrow's vector state across iterations.
+                "vsetvli t0,%4,e8,m1,ta,ma" ::"vr"(bytes),
+                "r"(dst + q * 16 + r * 16), "r"(vl / 16), "r"(256L), "r"(vl)
+                : "t0", "v2", "v3", "vl", "vtype", "memory");
+        }
+    }
+}
+
+// Eight rows, K a multiple of 128. Store one 128-byte half of each A[K/16][16][16] block.
+extern "C" int pack_q8_rows_m8_ddr(const float * src, size_t stride_bytes, int k, int8_t * dst, float * sa);
+asm(R"(
+.text
+.macro apack_scan_pair s0,s1,i0,i1,off
+    mv a6,a2
+    vsetvli a7,zero,e32,m4,ta,ma
+    vmv.v.i v0,0
+    vmv.v.i v4,0
+6:
+    vle32.v v16,(t0)
+    addi t0,t0,512
+    vle32.v v20,(t1)
+    addi t1,t1,512
+    vfabs.v v16,v16
+    vfabs.v v20,v20
+    vmaxu.vv v0,v0,v16
+    vmaxu.vv v4,v4,v20
+    addi a6,a6,-128
+    bnez a6,6b
+    vmv.s.x v20,zero
+    vredmaxu.vs v16,v0,v20
+    vredmaxu.vs v17,v4,v20
+    vfmv.f.s \s0,v16
+    fdiv.s \s0,\s0,ft0
+    vfmv.f.s \s1,v17
+    fdiv.s \s1,\s1,ft0
+    fmv.x.w t4,\s0
+    bltu t4,a5,.Lapack_fallback
+    fmv.x.w t4,\s1
+    bltu t4,a5,.Lapack_fallback
+    fsw \s0,\off(a4)
+    fsw \s1,\off+4(a4)
+    fdiv.s \i0,ft1,\s0
+    fdiv.s \i1,ft1,\s1
+.endm
+.p2align 4
+.hidden pack_q8_rows_m8_ddr
+.globl pack_q8_rows_m8_ddr
+.type pack_q8_rows_m8_ddr,@function
+pack_q8_rows_m8_ddr:
+    li a5,0x42fe0000
+    fmv.w.x ft0,a5
+    li a5,0x3f800000
+    fmv.w.x ft1,a5
+    li a5,0x800000
+    mv t0,a0
+    add t1,t0,a1
+    apack_scan_pair ft3,ft4,fa0,fa1,0
+    sh1add t0,a1,a0
+    add t1,t0,a1
+    apack_scan_pair ft5,ft6,fa2,fa3,8
+    sh2add t0,a1,a0
+    add t1,t0,a1
+    apack_scan_pair ft7,ft8,fa4,fa5,16
+    sh2add t0,a1,a0
+    sh1add t0,a1,t0
+    add t1,t0,a1
+    apack_scan_pair ft9,ft10,fa6,fa7,24
+.purgem apack_scan_pair
+    add a6,a0,a1
+    add a7,a6,a1
+    add t0,a7,a1
+    add t1,t0,a1
+    add t2,t1,a1
+    add t3,t2,a1
+    add t4,t3,a1
+    # Fused RN(768.5 + x * inv); bits 21:14 give a tentative byte.
+    # Low 14 bits zero => ambiguous; use RN(x / scale) instead.
+    li a4,0x44402000
+    fmv.w.x ft0,a4
+    vsetvli t6,zero,e32,m4,ta,ma
+    vfmv.v.f v28,ft0
+1:  # Eight rows x 128 columns. v0..v7 bytes; v28..v31 bias.
+    vle32.v v8,(a0)
+    vle32.v v12,(a6)
+    vle32.v v16,(a7)
+    vle32.v v20,(t0)
+    vfmadd.vf v8,fa0,v28
+    vfmadd.vf v12,fa1,v28
+    vfmadd.vf v16,fa2,v28
+    vfmadd.vf v20,fa3,v28
+    vsetvli t6,zero,e16,m2,ta,ma
+    vnsrl.wi v24,v8,14
+    vnsrl.wi v26,v12,14
+    vsetvli t6,zero,e8,m1,ta,ma
+    vnsrl.wi v0,v24,0
+    vnsrl.wi v1,v26,0
+    vsetvli t6,zero,e16,m2,ta,ma
+    vnsrl.wi v24,v16,14
+    vnsrl.wi v26,v20,14
+    vsetvli t6,zero,e8,m1,ta,ma
+    vnsrl.wi v2,v24,0
+    vnsrl.wi v3,v26,0
+    vsetvli t6,zero,e32,m4,ta,ma
+    vsll.vi v8,v8,18
+    vsll.vi v12,v12,18
+    vsll.vi v16,v16,18
+    vsll.vi v20,v20,18
+    vmseq.vi v24,v8,0
+    vmseq.vi v25,v12,0
+    vmseq.vi v26,v16,0
+    vmseq.vi v27,v20,0
+    vsetvli t6,zero,e32,m4,ta,ma
+    vle32.v v8,(t1)
+    vle32.v v12,(t2)
+    vle32.v v16,(t3)
+    vle32.v v20,(t4)
+    vfmadd.vf v8,fa4,v28
+    vfmadd.vf v12,fa5,v28
+    vfmadd.vf v16,fa6,v28
+    vfmadd.vf v20,fa7,v28
+    vsetvli t6,zero,e16,m2,ta,ma
+    vnsrl.wi v28,v8,14
+    vnsrl.wi v30,v12,14
+    vsetvli t6,zero,e8,m1,ta,ma
+    vnsrl.wi v4,v28,0
+    vnsrl.wi v5,v30,0
+    vsetvli t6,zero,e16,m2,ta,ma
+    vnsrl.wi v28,v16,14
+    vnsrl.wi v30,v20,14
+    vsetvli t6,zero,e8,m1,ta,ma
+    vnsrl.wi v6,v28,0
+    vnsrl.wi v7,v30,0
+    vsetvli t6,zero,e32,m4,ta,ma
+    vsll.vi v8,v8,18
+    vsll.vi v12,v12,18
+    vsll.vi v16,v16,18
+    vsll.vi v20,v20,18
+    vmseq.vi v8,v8,0
+    vmseq.vi v12,v12,0
+    vmseq.vi v16,v16,0
+    vmseq.vi v20,v20,0
+    # Preserve row masks in v24..27, v8, v12, v16, v20 for cold repair.
+    vmor.mm v28,v24,v8
+    vmor.mm v29,v25,v12
+    vmor.mm v30,v26,v16
+    vmor.mm v31,v27,v20
+    vmor.mm v28,v28,v29
+    vmor.mm v30,v30,v31
+    vmor.mm v28,v28,v30
+    vfirst.m a4,v28
+    bgez a4,3f
+2:  # Transpose 8x8 K16 chunks. One 128B store per M8/K16.
+    vsetivli zero,16,e64,m1,ta,ma
+    vpack.vv v8,v0,v1,1
+    vpack.vv v10,v2,v3,1
+    vpack.vv v12,v4,v5,1
+    vpack.vv v14,v6,v7,1
+    vpack.vv v16,v8,v10,2
+    vpack.vv v20,v12,v14,2
+    vpack.vv v18,v9,v11,2
+    vpack.vv v22,v13,v15,2
+    vpack.vv v8,v16,v20,3
+    vpack.vv v10,v17,v21,3
+    vpack.vv v12,v18,v22,3
+    vpack.vv v14,v19,v23,3
+    vse64.v v8,(a3)
+    addi a3,a3,256
+    addi a0,a0,512
+    vse64.v v9,(a3)
+    addi a3,a3,256
+    addi a6,a6,512
+    vse64.v v10,(a3)
+    addi a3,a3,256
+    addi a7,a7,512
+    vse64.v v11,(a3)
+    addi a3,a3,256
+    addi t0,t0,512
+    vse64.v v12,(a3)
+    addi a3,a3,256
+    addi t1,t1,512
+    vse64.v v13,(a3)
+    addi a3,a3,256
+    addi t2,t2,512
+    vse64.v v14,(a3)
+    addi a3,a3,256
+    addi t3,t3,512
+    vse64.v v15,(a3)
+    addi a3,a3,256
+    addi t4,t4,512
+    vsetvli t6,zero,e32,m4,ta,ma
+    vfmv.v.f v28,ft0
+    addi a2,a2,-128
+    bnez a2,1b
+    li a0,0
+    ret
+3:
+.macro apack_repair mask,scale,row,dst
+    vsetvli t6,zero,e32,m4,ta,ma
+    vfirst.m a4,\mask
+    bltz a4,4f
+    fmv.s ft1,\scale
+    vcpop.m t5,\mask
+    addi t5,t5,-1
+    bnez t5,9f
+    sh2add t5,a4,\row
+    flw ft2,0(t5)
+    fdiv.s ft2,ft2,ft1
+    fcvt.w.s t5,ft2,rne
+    vsetvli t6,zero,e8,m1,ta,ma
+    vmv.v.x v28,t5
+    addi t5,a4,1
+    vsetvli t6,t5,e8,m1,tu,ma
+    vslideup.vx \dst,v28,a4
+    j 4f
+9:
+    vle32.v v28,(\row)
+    vfdiv.vf v28,v28,ft1
+    vsetvli t6,zero,e16,m2,ta,ma
+    vfncvt.x.f.w v10,v28
+    vsetvli t6,zero,e8,m1,ta,ma
+    vnsrl.wi \dst,v10,0
+4:
+.endm
+    apack_repair v24,ft3,a0,v0
+    apack_repair v25,ft4,a6,v1
+    apack_repair v26,ft5,a7,v2
+    apack_repair v27,ft6,t0,v3
+    apack_repair v8,ft7,t1,v4
+    apack_repair v12,ft8,t2,v5
+    apack_repair v16,ft9,t3,v6
+    apack_repair v20,ft10,t4,v7
+.purgem apack_repair
+    j 2b
+.Lapack_fallback:
+    li a0,1
+    ret
+.size pack_q8_rows_m8_ddr,.-pack_q8_rows_m8_ddr
+)");
+
+void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, float * sa) {
+    if (k > 0 && k % 128 == 0) {
+        const size_t stride_bytes = stride * sizeof(float);
+        if (pack_q8_rows_m8_ddr(src, stride_bytes, k, dst, sa) == 0 &&
+            pack_q8_rows_m8_ddr(src + 8 * stride, stride_bytes, k, dst + 128, sa + 8) == 0) {
+            return;
+        }
+    }
+    pack_q8_rows_m16_impl(src, stride, k, dst, sa);
+}
+
+// Q41Block[32,K32] -> B[K/16][32][16] followed by the original FP16 sb[K/32][32].
+asm(R"(
+.text
+.macro pack_i8_n32 name,fixed8
+.hidden \name
+.globl \name
+.type \name,@function
+.p2align 5
+\name:
+    slli t1,a2,10
+    add t1,a1,t1
+    li t2,32
+    .if \fixed8 == 0
+        vsetvli zero,t2,e8,m1,ta,ma
+        vmv.v.i v3,0
+    .endif
+1:  vl4re8.v v4,(a0)
+    addi t4,a0,544
+    vsetvli zero,t2,e16,m1,ta,ma
+    vle16.v v1,(t4)
+    vse16.v v1,(t1)
+    addi t1,t1,64
+    vsetvli t0,zero,e16,m8,tu,mu
+    vzext.vf2 v8,v4
+    vsrl.vi v16,v8,4
+    vand.vi v8,v8,15
+    vsll.vi v16,v16,8
+    vor.vv v24,v8,v16
+    .if \fixed8 == 1
+        vsetvli t0,zero,e8,m8,ta,ma
+        vadd.vi v24,v24,-8
+    .elseif \fixed8 == 0
+        addi t4,a0,512
+        vsetvli zero,t2,e8,m1,ta,ma
+        vle8.v v2,(t4)
+        vmaxu.vv v3,v3,v2
+        vsetvli t0,zero,e8,m1,ta,ma
+        vpack.vv v4,v2,v2,0
+        vsetvli t0,zero,e16,m1,ta,ma
+        vpack.vv v6,v4,v4,0
+        vsetvli t0,zero,e32,m1,ta,ma
+        vpack.vv v4,v6,v6,0
+        vsetvli t0,zero,e64,m1,ta,ma
+        vpack.vv v16,v4,v4,0
+        vpack.vv v18,v5,v5,0
+        vpack.vv v8,v16,v16,1
+        vpack.vv v10,v17,v17,1
+        vpack.vv v12,v18,v18,1
+        vpack.vv v14,v19,v19,1
+        vsetvli t0,zero,e8,m8,ta,ma
+        vsub.vv v24,v24,v8
+    .else
+        .error "Q41 zero point mode must be dynamic or fixed at 8"
+    .endif
+    vsetvli t0,zero,e64,m1,ta,ma
+    vupack.vv v8,v24,v25,1
+    vupack.vv v10,v26,v27,1
+    vupack.vv v12,v28,v29,1
+    vupack.vv v14,v30,v31,1
+    .irp r,8,10,12,14,9,11,13,15
+        vs1r.v v\r,(a1)
+        addi a1,a1,128
+    .endr
+    addi a0,a0,608
+    addi a2,a2,-1
+    bnez a2,1b
+    .if \fixed8
+        li a0,1
+    .else
+        vsetvli zero,t2,e8,m1,ta,ma
+        vmv.v.i v1,0
+        vredmaxu.vs v1,v3,v1
+        vmv.x.s a0,v1
+        andi a0,a0,255
+        sltiu a0,a0,129
+    .endif
+    ret
+.size \name,.-\name
+.endm
+pack_i8_n32 pack_q40_i8_hp_n32,1
+pack_i8_n32 pack_q41_i8_hp_n32,0
+.purgem pack_i8_n32
+)");
+
+// Build the 16-entry scalar-equivalent LUT in RVV, then write the two K16
+// halves directly. e8,m1 must hold all 32 expanded indices.
+static inline void pack_q41_i8_block(const uint8_t * packed, int zp, float ratio, int8_t * low, int8_t * high) {
+    const auto codes    = __riscv_vreinterpret_v_u16m1_i16m1(__riscv_vid_v_u16m1(16));
+    const auto centered = __riscv_vsub_vx_i16m1(codes, zp, 16);
+    const auto values   = __riscv_vfwcvt_f_x_v_f32m2(centered, 16);
+    const auto rounded  = __riscv_vfncvt_x_f_w_i16m1(__riscv_vfmul_vf_f32m2(values, ratio, 16), 16);
+    const auto clamped  = __riscv_vmin_vx_i16m1(__riscv_vmax_vx_i16m1(rounded, -127, 16), 127, 16);
+    const auto lut      = __riscv_vlmul_ext_v_i8mf2_i8m1(__riscv_vncvt_x_x_w_i8mf2(clamped, 16));
+
+    // Reinterpret little-endian e16 lanes as [low nibble, high nibble] byte pairs.
+    const auto bytes   = __riscv_vzext_vf2_u16m1(__riscv_vle8_v_u8mf2(packed, 16), 16);
+    const auto lo      = __riscv_vand_vx_u16m1(bytes, 15, 16);
+    const auto hi      = __riscv_vsll_vx_u16m1(__riscv_vand_vx_u16m1(bytes, 0xf0, 16), 4, 16);
+    const auto indices = __riscv_vreinterpret_v_u16m1_u8m1(__riscv_vor_vv_u16m1(lo, hi, 16));
+    const auto panel   = __riscv_vrgather_vv_i8m1(lut, indices, 32);
+    __riscv_vse8_v_i8m1(low, panel, 16);
+    __riscv_vse8_v_i8m1(high, __riscv_vslidedown_vx_i8m1(panel, 16, 16), 16);
+}
+
+void pack_q41_i8_n32(const void * data, size_t k, int8_t * panel) {
+    const auto * blocks = static_cast<const q41_block *>(data);
+    auto *       scales = reinterpret_cast<float *>(panel + 32 * k);
+    for (size_t col = 0; col < 32; ++col) {
+        float peak = 0;
+        for (size_t t = 0; t < k / 32; ++t) {
+            const int zp       = blocks[t].zp[col];
+            int       max_code = 0;
+            for (int j = 0; j < 16; ++j) {
+                const int p = blocks[t].data[16 * col + j].val;
+                max_code    = std::max({ max_code, std::abs((p & 15) - zp), std::abs((p >> 4) - zp) });
+            }
+            peak = std::max(peak, max_code * std::fabs(float(blocks[t].scale[col])));
+        }
+        const float scale = peak ? std::max(peak / 127.f, 0x1p-24f) : 0.f;
+        scales[col]       = scale > 65504.f ? scale : float((_Float16) scale);
+        for (size_t t = 0; t < k / 32; ++t) {
+            const int   zp    = blocks[t].zp[col];
+            const float ratio = scales[col] ? float(blocks[t].scale[col]) / scales[col] : 0.f;
+            auto *      low   = panel + (2 * t * 32 + col) * 16;
+            auto *      high  = low + 32 * 16;
+            pack_q41_i8_block(reinterpret_cast<const uint8_t *>(blocks[t].data) + 16 * col, zp, ratio, low, high);
+        }
+    }
+}
+
+bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel) {
+    const bool direct = k > 0 && k % 64 == 0 &&
+                        (q40 ? pack_q40_i8_hp_n32 : pack_q41_i8_hp_n32)(blocks, panel, k / 32);
+    if (!direct) {
+        pack_q41_i8_n32(blocks, k, panel);
+    }
+    return direct;
+}
+
+void gemm_int8_prefill_m16n32(const int8_t * a,
+                              const int8_t * panel,
+                              size_t         k,
+                              uint8_t *      out,
+                              size_t         stride,
+                              const float *  sa,
+                              bool           hp) {
+    if (hp) {
+        gemm_kernel_i8i8_hp_m16n32(a, panel, k, out, stride, sa);
+    } else {
+        const auto * sb = reinterpret_cast<const float *>(panel + 32 * k);
+        gemm_kernel_i8i8_m16n32(a, panel, k / 32, out, stride, sa, sb);
+    }
+}
+
 void gemm_kernel_i8i2k_m1(const uint8_t * quant_a_ptr,
                           const uint8_t * quant_b_data,
                           float *         c_ptr,

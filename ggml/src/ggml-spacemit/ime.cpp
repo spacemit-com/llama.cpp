@@ -9,6 +9,9 @@
 #include "ggml-cpu.h"
 #include "ime_kernels.h"
 #include "repack.h"
+#if defined(RISCV64_SPACEMIT_IME2)
+#    include "kernel_dispatch.h"
+#endif
 #include "rvv_kernels.h"
 #include "scalar_kernels.h"
 #include "spacemit-context.h"
@@ -2630,6 +2633,18 @@ static bool use_f16_link(const ggml_tensor * cur) {
 #endif
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+// INT8 and F16 share the same resident Q41Block weights.
+static bool use_int8_prefill(const ggml_tensor * t) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
+           t->ne[0] > 0 && t->ne[0] <= INT32_MAX / (127 * 127) && t->ne[1] > 0;
+}
+#endif
+
 constexpr size_t Q4_0_F16_SPLIT_K_MIN     = 2048;
 constexpr size_t Q4_0_F16_SPLIT_N_M_MAX   = 256;
 
@@ -2997,6 +3012,30 @@ private:
                 return true;
             }
         }
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (M >= 16 && M % 16 == 0 && use_int8_prefill(src0) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            a_src_stride % sizeof(float) == 0 && out_row_stride % sizeof(float) == 0) {
+            namespace kernel = spacemit_kernels::kernel;
+            const auto activation = kernel::gemm_activation_view::from_raw(src1->data);
+            const auto weight     = kernel::gemm_weight_view::from_raw(src0->data);
+            const auto output     = kernel::gemm_output_view::from_raw(dst->data);
+            kernel::gemm_context gemm_exec{
+                *ctx.runtime, ctx.ith, ctx.nth,
+                { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+                ctx.a_reuse_src == src1,
+            };
+            if (kernel::gemm_kernel<kernel::isa::IME2>(
+                    activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
+                    output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
+                if (gemm_exec.retain_a) {
+                    ctx.a_retained_src = src1;
+                }
+                return true;
+            }
+        }
+#endif
 
         if (q4_0_f16_split_n(K, M) && K % KB == 0) {
             // Keep all padded A rows in TCM and reuse them across this worker's N tiles.

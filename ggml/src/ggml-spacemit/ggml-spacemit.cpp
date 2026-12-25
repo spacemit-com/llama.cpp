@@ -1099,7 +1099,9 @@ static const char * ggml_backend_spacemit_buffer_type_get_name(ggml_backend_buff
 
 static ggml_backend_buffer_t ggml_backend_spacemit_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
                                                                               size_t size) {
-    void * base = spine_mem_pool_alloc(size, 64);
+    // Align large IME2 buffers independently of the preceding weights for tiled KV reads.
+    const size_t alignment = global_spine_env_info.use_ime2 && size >= 8192 ? 8192 : 64;
+    void * base = spine_mem_pool_alloc(size, alignment);
     if (base == nullptr) {
         return nullptr;
     }
@@ -1293,6 +1295,8 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
 
             for (const auto & node : opnodes) {
                 ggml_tensor * op = node.node;
+                ctx.a_reuse_src = ctx.a_retained_src;
+                ctx.a_retained_src = nullptr;
 
                 ggml_profile_log_spacemit_op_begin(op, (int) ith, (int) runtime->grid_dim(0));
 
@@ -1301,6 +1305,17 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                                              ggml_op_desc(op) + " (" + ggml_type_name(op->type) + ")");
                 }
                 ggml_profile_log_spacemit_op_end(op, (int) ith, (int) runtime->grid_dim(0));
+
+                // Ordinary RVV kernels leave worker TCM intact between projections.
+                if (ctx.a_reuse_src && op->type == GGML_TYPE_F32 &&
+                    ((node.fused.empty() && (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_ROPE)) ||
+                     node.opcode == SPACEMIT_OP_RMS_NORM_MUL)) {
+                    ctx.a_retained_src = ctx.a_reuse_src;
+                }
+                if (ctx.a_retained_src &&
+                    (!node.extra_dsts.empty() || tensor_data_overlaps(node.dst(), ctx.a_retained_src))) {
+                    ctx.a_retained_src = nullptr;
+                }
 
                 // Every core must finish the current node before any core starts
                 // the next one. A bounded pointer look-ahead is not sufficient:

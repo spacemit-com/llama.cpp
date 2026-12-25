@@ -64,6 +64,7 @@ ggml_add_backend_library(${TARGET_NAME}
     scalar_kernels.cpp
     repack.cpp
     spe_kernel_dispatch.cpp
+    kernel_dispatch.cpp
     spacemit-context.h
     spacemit-fused.cpp
     spacemit-fused.h
