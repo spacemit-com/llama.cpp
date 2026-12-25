@@ -4543,9 +4543,7 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
     }
 #endif
 #if defined(RISCV64_SPACEMIT_IME2)
-    // Views use logical byte offsets. Keep complete zero-offset Q8_0 aliases on
-    // the packed IME2 path; reject all other views of packed Q8_0 roots so the
-    // scheduler unpacks the requested logical slice for CPU fallback.
+    // Views use logical byte offsets; only complete zero-offset Q8_0 aliases share the packed IME2 layout.
     if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
         op->src[0] && op->src[0]->view_src) {
         const ggml_tensor * base = op->src[0]->view_src;
