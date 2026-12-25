@@ -28,9 +28,11 @@ llama-server -m fastvlm-text-0.5B-Q4_1.gguf --device SPACEMIT0 -ngl 99 \
     --media-backend smt --mmproj mmproj.gguf -t 8 -np 1 -c 4096
 ```
 
-With `--media-backend auto`, an explicit `--mmproj` still selects native mtmd. With `--media-backend smt`, an explicit `--mmproj` takes precedence over `vision_model.model_path` in an optional `--smt-config-dir`. Without a configuration file the importer uses four EP threads and disables QuickGELU.
+With `--media-backend smt` or `auto`, `--smt-config-dir` takes precedence over both an explicit `--mmproj` and a projector automatically selected by `-hf`. The server uses the configured model even when another projector is available. An invalid configuration does not fall back to that projector.
 
-To use the configuration alone, set `vision_model.model_path` to the relative GGUF path in the existing FastVLM `config.json`. Keep `architectures` set to `["LlavaQwen2ForCausalLM"]` and `text_model.hidden_size` set to 896. Existing `ep_config` values, including the thread count and affinity, take precedence over the defaults. An ONNX path continues to load the exported model.
+Without `--smt-config-dir`, use `--media-backend smt --mmproj mmproj.gguf` to run the importer with four EP threads and QuickGELU disabled. In this case `auto` selects native mtmd for a projector. Explicit `--media-backend mtmd` always uses native mtmd.
+
+To configure a vision GGUF, set `vision_model.model_path` to the relative GGUF path in the existing FastVLM `config.json`. Keep `architectures` set to `["LlavaQwen2ForCausalLM"]` and `text_model.hidden_size` set to 896. Existing `ep_config` values, including the thread count and affinity, take precedence over the defaults. An ONNX path continues to load the exported model.
 
 ```sh
 llama-server -m fastvlm-text-0.5B-Q4_1.gguf --device SPACEMIT0 -ngl 99 \

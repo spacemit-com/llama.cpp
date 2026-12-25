@@ -430,7 +430,9 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
     ctx->pimpl_ = std::make_unique<impl>();
     auto & d    = *ctx->pimpl_;
 
-    if (!config_dir.empty() && !load_smt_vision_config(config_dir, d.config)) {
+    if (config_dir.empty()) {
+        d.config.vision_model_path = mmproj_path;
+    } else if (!load_smt_vision_config(config_dir, d.config)) {
         throw std::runtime_error("Failed to load SMT config from: " + config_dir);
     }
 
@@ -438,15 +440,12 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
         d.arch_name = canonicalize_vision_architecture(d.config.architectures[0]);
     }
 
-    if (!mmproj_path.empty()) {
-        d.config.vision_model_path = mmproj_path;
-    }
     const auto & path = d.config.vision_model_path;
     if (path.empty()) {
         throw std::runtime_error("SMT vision requires a model path");
     }
     Ort::Model imported{nullptr};
-    if (!mmproj_path.empty() || (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0)) {
+    if (config_dir.empty() || (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0)) {
         auto vision = smt_media::import_vision_gguf(path);
         if (!d.arch_name.empty() && d.arch_name != vision.architecture && d.arch_name != "FastVLM") {
             throw std::runtime_error("SMT config architecture does not match the vision GGUF: " + d.arch_name);

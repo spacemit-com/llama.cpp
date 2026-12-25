@@ -1290,13 +1290,14 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        const bool has_mmproj = !params.mmproj.path.empty();
 #if defined(LLAMA_SERVER_SMT_MTMD)
-        const bool use_mtmd_projector = has_mmproj && params.media_backend != "smt";
         const bool has_smt_media = !params.smt_config_dir.empty() &&
                 (params.media_backend == "auto" || params.media_backend == "smt");
-        const bool use_multi_asr = has_smt_media && !has_mmproj && params.smt_multi_asr;
+        const bool has_mmproj = !has_smt_media && !params.mmproj.path.empty();
+        const bool use_mtmd_projector = has_mmproj && params.media_backend != "smt";
+        const bool use_multi_asr = has_smt_media && params.smt_multi_asr;
 #else
+        const bool has_mmproj = !params.mmproj.path.empty();
         const bool use_mtmd_projector = has_mmproj;
         const bool has_smt_media = false;
         const bool use_multi_asr = false;
@@ -1334,13 +1335,7 @@ private:
         // SMT multi-ASR uses the normal server media path. The media worker
         // serializes encoder calls; server slots continuous-batch decoding.
         if (has_mmproj || (has_smt_media && !use_multi_asr)) {
-            std::string worker_backend = "mtmd";
-#if defined(LLAMA_SERVER_SMT_MTMD)
-            if (params_base.media_backend == "smt" || (params_base.media_backend == "auto" && !has_mmproj && has_smt_media)) {
-                worker_backend = "smt";
-            }
-#endif
-            media_worker_init.reset(new media_worker(worker_backend));
+            media_worker_init.reset(new media_worker(use_mtmd_projector ? "mtmd" : "smt"));
         }
 
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());

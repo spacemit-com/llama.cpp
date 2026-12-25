@@ -16,7 +16,7 @@ struct smt_vision_context {
     smt_vision_context & operator=(const smt_vision_context &) = delete;
     ~smt_vision_context();
 
-    // An explicit GGUF projector can also be used without a config directory.
+    // Use mmproj_path only when config_dir is empty.
     static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true,
                                                       const std::string & mmproj_path = {});
 

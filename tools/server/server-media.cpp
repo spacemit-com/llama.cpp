@@ -699,12 +699,10 @@ std::unique_ptr<server_media_context> server_media_context::init(
     server_media_backend selected = server_media_backend::none;
     if (backend_pref == "mtmd") {
         selected = server_media_backend::mtmd;
-    } else if (backend_pref == "smt") {
+    } else if (backend_pref == "smt" || has_smt_config) {
         selected = server_media_backend::smt;
     } else if (has_mmproj) {
         selected = server_media_backend::mtmd;
-    } else if (has_smt_config) {
-        selected = server_media_backend::smt;
     }
 
     if (selected == server_media_backend::none) {
@@ -744,9 +742,6 @@ std::unique_ptr<server_media_context> server_media_context::init(
         std::string primary_architecture;
         const server_media_config_modalities modalities = server_media_resolve_config_modalities(config_dir);
 
-        if (has_mmproj && !modalities.wants_vision) {
-            throw std::runtime_error("SMT --mmproj requires a vision configuration");
-        }
         if (modalities.wants_vision) {
             try {
                 ctx->pimpl->smt_vision = ctx->pimpl->worker->invoke("smt_vision_init", [&]() {
@@ -758,7 +753,7 @@ std::unique_ptr<server_media_context> server_media_context::init(
                 ctx->pimpl->tok_img_beg = std::move(boundaries.first);
                 ctx->pimpl->tok_img_end = std::move(boundaries.second);
             } catch (const std::exception & e) {
-                if (has_mmproj) {
+                if (!has_smt_config) {
                     throw;
                 }
                 SRV_WRN("[server-media] failed to initialize SMT vision backend from '%s': %s\n", config_dir.c_str(), e.what());
