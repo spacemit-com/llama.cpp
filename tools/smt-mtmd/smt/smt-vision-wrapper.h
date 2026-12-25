@@ -16,8 +16,9 @@ struct smt_vision_context {
     smt_vision_context & operator=(const smt_vision_context &) = delete;
     ~smt_vision_context();
 
-    // Initialize from SMT config directory (containing config.json)
-    static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true);
+    // An explicit GGUF projector can also be used without a config directory.
+    static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true,
+                                                      const std::string & mmproj_path = {});
 
     // Encode a preprocessed image binary file using ONNX vision engine
     // Returns image embedding vector (n_tokens * hidden_size floats)

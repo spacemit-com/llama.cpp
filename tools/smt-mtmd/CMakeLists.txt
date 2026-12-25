@@ -54,6 +54,8 @@ if(LLAMA_SERVER_SMT_MTMD)
         smt/multi-asr/multi-asr-orchestrator.h
         smt/multi-asr/multi-asr-service.cpp
         smt/multi-asr/multi-asr-service.h
+        smt/smt-gguf-importer.cpp
+        smt/smt-gguf-importer.h
         smt/smt-media-common.cpp
         smt/smt-media-common.h
         smt/smt-profile.h

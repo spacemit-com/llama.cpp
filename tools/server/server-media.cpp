@@ -736,18 +736,21 @@ std::unique_ptr<server_media_context> server_media_context::init(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
     if (selected == server_media_backend::smt) {
-        if (!has_smt_config) {
-            throw std::runtime_error("media backend 'smt' selected but --smt-config-dir is not set");
+        if (!has_smt_config && !has_mmproj) {
+            throw std::runtime_error("media backend 'smt' requires --smt-config-dir or --mmproj");
         }
 
         const std::string & config_dir = params.smt_config_dir;
         std::string primary_architecture;
         const server_media_config_modalities modalities = server_media_resolve_config_modalities(config_dir);
 
+        if (has_mmproj && !modalities.wants_vision) {
+            throw std::runtime_error("SMT --mmproj requires a vision configuration");
+        }
         if (modalities.wants_vision) {
             try {
                 ctx->pimpl->smt_vision = ctx->pimpl->worker->invoke("smt_vision_init", [&]() {
-                    return smt_vision_context::create(config_dir, params.warmup);
+                    return smt_vision_context::create(config_dir, params.warmup, params.mmproj.path);
                 });
                 ctx->pimpl->hidden_size = (int32_t) ctx->pimpl->smt_vision->hidden_size();
                 primary_architecture = ctx->pimpl->smt_vision->architecture();
@@ -755,6 +758,9 @@ std::unique_ptr<server_media_context> server_media_context::init(
                 ctx->pimpl->tok_img_beg = std::move(boundaries.first);
                 ctx->pimpl->tok_img_end = std::move(boundaries.second);
             } catch (const std::exception & e) {
+                if (has_mmproj) {
+                    throw;
+                }
                 SRV_WRN("[server-media] failed to initialize SMT vision backend from '%s': %s\n", config_dir.c_str(), e.what());
             }
         }

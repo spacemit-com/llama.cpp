@@ -2,6 +2,7 @@
 
 #include "smt-vision-wrapper.h"
 
+#include "smt-gguf-importer.h"
 #include "smt-media-common.h"
 #include "smt-profile.h"
 
@@ -40,7 +41,7 @@ class smt_ort_vision_engine {
         arch_name_(std::move(arch_name)),
         env_(ORT_LOGGING_LEVEL_WARNING, "smt-vision") {}
 
-    Ort::Session & create_session() {
+    Ort::Session & create_session(const Ort::Model * model) {
         session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
         provider_options_ = smt_media::make_provider_options(ep_config_, 1, 1);
@@ -55,7 +56,7 @@ class smt_ort_vision_engine {
                       << " to avoid conflicting with EP-managed affinity\n";
         }
 
-        session_ = smt_media::create_spacemit_session(env_, model_path_, session_options_, provider_options_);
+        session_ = smt_media::create_spacemit_session(env_, model_path_, session_options_, provider_options_, model);
         std::cerr << "[SMT][vision] Spacemit EP enabled (";
         for (const auto & pair : provider_options_) {
             std::cerr << ", " << pair.first << "=" << pair.second;
@@ -423,13 +424,13 @@ static void warmup_vision_engine(smt_ort_vision_engine & vision_engine, const st
 
 smt_vision_context::~smt_vision_context() = default;
 
-std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string & config_dir, bool warmup) {
+std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string & config_dir, bool warmup,
+                                                               const std::string & mmproj_path) {
     auto ctx    = std::unique_ptr<smt_vision_context>(new smt_vision_context());
     ctx->pimpl_ = std::make_unique<impl>();
     auto & d    = *ctx->pimpl_;
 
-    // 1. Load config from directory
-    if (!load_smt_vision_config(config_dir, d.config)) {
+    if (!config_dir.empty() && !load_smt_vision_config(config_dir, d.config)) {
         throw std::runtime_error("Failed to load SMT config from: " + config_dir);
     }
 
@@ -437,10 +438,34 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
         d.arch_name = canonicalize_vision_architecture(d.config.architectures[0]);
     }
 
-    // 2. Create vision engine and session
-    d.vision_engine =
-        std::make_unique<smt_ort_vision_engine>(d.config.vision_model_path, d.config.ep_config, d.arch_name);
-    (void) d.vision_engine->create_session();
+    if (!mmproj_path.empty()) {
+        d.config.vision_model_path = mmproj_path;
+    }
+    const auto & path = d.config.vision_model_path;
+    if (path.empty()) {
+        throw std::runtime_error("SMT vision requires a model path");
+    }
+    Ort::Model imported{nullptr};
+    if (!mmproj_path.empty() || (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0)) {
+        auto vision = smt_media::import_vision_gguf(path);
+        if (!d.arch_name.empty() && d.arch_name != vision.architecture && d.arch_name != "FastVLM") {
+            throw std::runtime_error("SMT config architecture does not match the vision GGUF: " + d.arch_name);
+        }
+        if ((d.config.hidden_size && d.config.hidden_size != vision.hidden_size) ||
+            (d.config.input_width && (d.config.input_width != vision.image_size || d.config.input_height != vision.image_size))) {
+            throw std::runtime_error("SMT config dimensions do not match the vision GGUF");
+        }
+        d.config.ep_config.try_emplace("SPACEMIT_EP_INTRA_THREAD_NUM", "4");
+        d.config.ep_config.try_emplace("SPACEMIT_EP_DISABLE_QUICK_GELU", "1");
+        d.arch_name           = vision.architecture;
+        d.config.hidden_size  = vision.hidden_size;
+        d.config.input_width  = vision.image_size;
+        d.config.input_height = vision.image_size;
+        imported              = std::move(vision.model);
+        std::cerr << "[SMT][vision] imported GGUF " << path << " as in-memory ONNX for " << d.arch_name << "\n";
+    }
+    d.vision_engine = std::make_unique<smt_ort_vision_engine>(path, d.config.ep_config, d.arch_name);
+    (void) d.vision_engine->create_session(imported ? &imported : nullptr);
     if (warmup && smt_media::needs_spacemit_warmup(d.config.ep_config)) {
         warmup_vision_engine(*d.vision_engine, d.arch_name);
     }
