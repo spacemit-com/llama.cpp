@@ -52,8 +52,8 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
-static common_speculative_output_limits server_output_limits(const common_params & params) {
-    if (!params.mmproj.path.empty()) {
+static common_speculative_output_limits server_output_limits(const common_params & params, bool use_mtmd_projector) {
+    if (use_mtmd_projector) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
         if (mcaps.gen_audio) {
             // some TTS models decode with embeddings output for the whole batch
@@ -1290,19 +1290,23 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
-
-        const bool has_mmproj = !params.mmproj.path.empty();
 #if defined(LLAMA_SERVER_SMT_MTMD)
         const bool has_smt_media = !params.smt_config_dir.empty() &&
                 (params.media_backend == "auto" || params.media_backend == "smt");
-        const bool use_multi_asr = has_smt_media && !has_mmproj && params.smt_multi_asr;
+        const bool has_mmproj = !has_smt_media && !params.mmproj.path.empty();
+        const bool use_mtmd_projector = has_mmproj && params.media_backend != "smt";
+        const bool use_multi_asr = has_smt_media && params.smt_multi_asr;
 #else
+        const bool has_mmproj = !params.mmproj.path.empty();
+        const bool use_mtmd_projector = has_mmproj;
         const bool has_smt_media = false;
         const bool use_multi_asr = false;
 #endif
+
+        const auto output_limits = server_output_limits(params_base, use_mtmd_projector);
+        params_base.n_outputs_max = output_limits.total;
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
@@ -1331,13 +1335,7 @@ private:
         // SMT multi-ASR uses the normal server media path. The media worker
         // serializes encoder calls; server slots continuous-batch decoding.
         if (has_mmproj || (has_smt_media && !use_multi_asr)) {
-            std::string worker_backend = "mtmd";
-#if defined(LLAMA_SERVER_SMT_MTMD)
-            if (params_base.media_backend == "smt" || (params_base.media_backend == "auto" && !has_mmproj && has_smt_media)) {
-                worker_backend = "smt";
-            }
-#endif
-            media_worker_init.reset(new media_worker(worker_backend));
+            media_worker_init.reset(new media_worker(use_mtmd_projector ? "mtmd" : "smt"));
         }
 
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
@@ -1346,7 +1344,7 @@ private:
         std::string & mmproj_path = params_base.mmproj.path;
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
-        if (has_mmproj) {
+        if (use_mtmd_projector) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
@@ -1365,7 +1363,7 @@ private:
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
         mtmd_memory_usage mmproj_usage = {{}, -1, false};
         int64_t mmproj_usage_t_us = 0;
-        if (has_mmproj) {
+        if (use_mtmd_projector) {
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
@@ -1373,7 +1371,7 @@ private:
 
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (use_mtmd_projector && params_base.fit_params && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
