@@ -61,6 +61,7 @@ struct q6_compact_layout {
 };
 
 void q6_compact_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value);
+void q8_0_32_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value);
 int repack_q6_compact(ggml_tensor * t, const void * data, size_t size);
 void unpack_q6_compact(const ggml_tensor * t, void * data, size_t size);
 #endif

@@ -4079,6 +4079,33 @@ static bool q6_compatible_view(const ggml_tensor * t, const ggml_tensor * root) 
            t->view_offs % sizeof(block_q6_K) == 0 && t->ne[0] % QK_K == 0 &&
            t->view_offs + ggml_row_size(t->type, t->ne[0]) <= root->nb[1];
 }
+
+static bool q8_0_ime2_alias_view(const ggml_tensor * t, const ggml_tensor * root) {
+    return t->type == GGML_TYPE_Q8_0 && root->type == GGML_TYPE_Q8_0 &&
+           ggml_are_same_shape(t, root) && ggml_are_same_stride(t, root);
+}
+
+static const ggml::spacemit::tensor_traits_base * q8_0_ime2_alias_view_traits(const ggml_tensor * cur) {
+    if (!cur || !cur->view_src || cur->type != GGML_TYPE_Q8_0) {
+        return nullptr;
+    }
+    const ggml_tensor * root = cur;
+    while (root->view_src) {
+        if (root->view_offs != 0) {
+            return nullptr;
+        }
+        root = root->view_src;
+    }
+    if (!q8_0_ime2_alias_view(cur, root)) {
+        return nullptr;
+    }
+    const auto * packed =
+        &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q8_0_ime2>();
+    if (root->extra) {
+        return root->extra == packed ? packed : nullptr;
+    }
+    return ggml_spacemit_get_optimal_repack_type(root) == packed ? packed : nullptr;
+}
 #endif
 
 const ggml_tensor * ggml_spacemit_q6_compact_root(const ggml_tensor * t) {
@@ -4086,6 +4113,25 @@ const ggml_tensor * ggml_spacemit_q6_compact_root(const ggml_tensor * t) {
     const auto * root = t->view_src ? t->view_src : t;
     if (root->type == GGML_TYPE_Q6_K && root->extra ==
             &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q6_compact>()) {
+        return root;
+    }
+#else
+    GGML_UNUSED(t);
+#endif
+    return nullptr;
+}
+
+const ggml_tensor * ggml_spacemit_q8_0_ime2_root(const ggml_tensor * t) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (!t) {
+        return nullptr;
+    }
+    const auto * root = t;
+    while (root->view_src) {
+        root = root->view_src;
+    }
+    if (root->type == GGML_TYPE_Q8_0 && root->extra ==
+            &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q8_0_ime2>()) {
         return root;
     }
 #else
@@ -4116,6 +4162,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
 #if defined(RISCV64_SPACEMIT_IME2)
     if (cur->view_src && cur->type == GGML_TYPE_Q6_K) {
         return q6_compatible_view(cur, cur->view_src) ? ggml_spacemit_get_optimal_repack_type(cur->view_src) : nullptr;
+    }
+    if (cur->view_src && cur->type == GGML_TYPE_Q8_0) {
+        return q8_0_ime2_alias_view_traits(cur);
     }
 #endif
     using ggml::cpu::riscv64_spacemit::f16_traits;
@@ -4493,18 +4542,24 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
         return nullptr;
     }
 #endif
-    // Views use logical byte offsets. An alias of a packed weight cannot
-    // directly feed either the dense IME or canonical scalar dot path.
+#if defined(RISCV64_SPACEMIT_IME2)
+    // Views use logical byte offsets; only complete zero-offset Q8_0 aliases share the packed IME2 layout.
     if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
-        op->src[0] && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->view_src) {
+        op->src[0] && op->src[0]->view_src) {
         const ggml_tensor * base = op->src[0]->view_src;
         while (base->view_src) {
             base = base->view_src;
         }
-        if (base->extra || ggml_spacemit_get_optimal_repack_type(base)) {
+        const auto * q8_packed =
+            &ggml::cpu::riscv64_spacemit::traits_instance<ggml::cpu::riscv64_spacemit::tensor_traits_q8_0_ime2>();
+        if (base->type == GGML_TYPE_Q8_0 &&
+            (base->extra == q8_packed ||
+             (!base->extra && ggml_spacemit_get_optimal_repack_type(base) == q8_packed)) &&
+            !q8_0_ime2_alias_view_traits(op->src[0])) {
             return nullptr;
         }
     }
+#endif
 
     const auto * common = &ggml::cpu::riscv64_spacemit::rvv_impl;
     switch (op->op) {
