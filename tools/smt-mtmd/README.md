@@ -1,28 +1,31 @@
-# FastVLM-0.5B F16 vision GGUF
+# SMT vision GGUF importer
 
-Build [llama-server with SMT](../../docs/spacemit-mtmd.md) using an ONNX Runtime package with the Model Editor API. The importer builds the vision encoder and projector in memory once per session. The image path uses the existing FastVLM RGB preprocessing (512 x 512, CHW, float32 in [0, 1]) and returns 64 embeddings of width 896. The text GGUF still runs through llama.cpp.
+Build [llama-server with SMT](../../docs/spacemit-mtmd.md) using an ONNX Runtime package with the Model Editor API. The importer loads a standalone vision GGUF and builds the encoder and projector as an in-memory ONNX graph once per session. The text GGUF still runs through llama.cpp.
 
-## Prepare the projector
+## FastVLM-0.5B F16
 
-The [FastVLM-0.5B F16 checkpoint](https://huggingface.co/gguf-org/fastvlm-gguf/blob/54f3bab9929892d642139c61335e6dc655a619e0/fastvlm-0.5b-f16.gguf) combines text and vision weights. Run this once on the host from the repository root with the gguf-py dependencies installed.
+Use the text GGUF with a matching standalone F16 `mmproj.gguf` containing both the vision encoder and the projector. The examples use `mmproj.gguf` as the filename. Pass the actual path of the downloaded file.
 
-```sh
-PYTHONPATH=gguf-py python3 tools/smt-mtmd/split_fastvlm_mmproj.py \
-    fastvlm-0.5b-f16.gguf mmproj-F16.gguf
-```
+The importer expects the FastVLM-0.5B tensor layout with `v.` names for the vision encoder and `mm.` names for the projector, including `v.patch_embed.0.reparam_conv.weight`, `mm.0.weight` and `mm.2.weight`. It checks the following GGUF metadata.
 
-The script copies the F16 vision and projection tensors without converting their values. It omits the classification head and batch counters. The SMT layout shortens the original prefixes `model.vision_tower.vision_tower.model.` and `model.mm_projector.` to `v.` and `mm.` to fit GGML tensor names. It uses `general.architecture=clip`, `general.type=mmproj`, `clip.projector_type=fastvlm`, `clip.vision.image_size=512`, and `clip.vision.projection_dim=896`.
+| Key | Expected value |
+| --- | --- |
+| `general.architecture` | `clip` |
+| `general.type` | `mmproj` |
+| `clip.projector_type` | `fastvlm` |
+| `clip.vision.image_size` | `512` |
+| `clip.vision.projection_dim` | `896` |
 
-This layout is specific to FastVLM-0.5B. Quantized vision weights, other projector types and the combined checkpoint are unsupported as direct inputs. The importer folds inference batch normalization into the depthwise kernels on load.
+The importer folds inference batch normalization into the depthwise kernels on load. The existing FastVLM preprocessing produces a 512 x 512 RGB image in CHW order with float32 values in [0, 1]. The graph returns 64 embeddings of width 896. Quantized vision weights, other projector layouts and combined text and vision checkpoints are unsupported.
 
 ## Run
 
-Copy the two GGUF files to the board and use the SMT backend explicitly.
+Run the server with the SMT backend and the paths to both GGUF files.
 
 ```sh
 export GGML_SPACEMIT_BACKEND=1
 llama-server -m fastvlm-text-0.5B-Q4_1.gguf --device SPACEMIT0 -ngl 99 \
-    --media-backend smt --mmproj mmproj-F16.gguf -t 8 -np 1 -c 4096
+    --media-backend smt --mmproj mmproj.gguf -t 8 -np 1 -c 4096
 ```
 
 With `--media-backend auto`, an explicit `--mmproj` still selects native mtmd. With `--media-backend smt`, an explicit `--mmproj` takes precedence over `vision_model.model_path` in an optional `--smt-config-dir`. Without a configuration file the importer uses four EP threads and disables QuickGELU.
