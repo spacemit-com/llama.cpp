@@ -7,6 +7,7 @@
 #include "spe_kernels_core.h"
 #include "string.h"
 
+#include "prefix.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -7157,6 +7158,29 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
         base = (char *) ctx.shared.data;
     }
 
+    static const bool prefix_enabled = k3_mask::enabled("K3_FA_TILE");
+    int prefix[128];
+    int64_t kv_end = nek1;
+    bool compact = prefix_enabled && mask && mask->type == GGML_TYPE_F16 && max_bias == 0.0f &&
+                   neq1 > 0 && neq1 <= 128 && neq3 == 1 && nek1 > 0 && nek1 <= 256 &&
+                   mask->ne[0] == nek1 && mask->ne[1] >= neq1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                   mask->nb[0] == sizeof(ggml_fp16_t) && mask->nb[1] % sizeof(ggml_fp16_t) == 0;
+    if (compact) {
+        int limit = 0;
+        for (int i = 0; i < neq1; ++i) {
+            const auto * row = (const ggml_fp16_t *) ((const char *) mask->data + i * mask->nb[1]);
+            prefix[i] = k3_mask::row_length(row, (int) nek1);
+            if (prefix[i] < 0) {
+                compact = false;
+                break;
+            }
+            limit = std::max(limit, prefix[i]);
+        }
+        if (compact) {
+            kv_end = limit;
+        }
+    }
+
     float   S_M_Buf[Q_TILE_SZ * 2];  // buffer to hold S, M, bias for one tile to reduce register pressure in main loop
     float * S = S_M_Buf;
     float * M = S_M_Buf + Q_TILE_SZ;
@@ -7208,13 +7232,21 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
         rvv_fill_f16(Q_f16, 0.0f, Q_TILE_SZ * DK);
         fa_pack_f16_k8(Q_f16, (const char *) K_f16, DK * sizeof(_Float16), tile_rows, DK, 16);
 
-        for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
+        for (int64_t ic = 0; ic < kv_end; ic += KV_TILE_SZ) {
             const int kv_tile = (int) std::min((int64_t) KV_TILE_SZ, nek1 - ic);
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
 
-            // skip the tile entirely if all the masks are -inf
-            if (mask) {
+            if (compact) {
+                max_active_kv = 0;
+                for (int tq = 0; tq < tile_rows; ++tq) {
+                    active_kv[tq] = std::max(0, std::min(kv_tile, prefix[iq1 + tq] - (int) ic));
+                    max_active_kv = std::max(max_active_kv, active_kv[tq]);
+                }
+                if (max_active_kv == 0) {
+                    continue;
+                }
+            } else if (mask) {
                 const ggml_fp16_t * mp_row =
                     (const ggml_fp16_t *) ((const char *) mask->data + iq1 * mask->nb[1] +
                                            (iq2 % mask->ne[2]) * mask->nb[2] + (iq3 % mask->ne[3]) * mask->nb[3]);
@@ -7271,7 +7303,7 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
 
             bool skip[Q_TILE_SZ] = {};
 
-            fa_update_softmax(KQ, mask32, mask != nullptr, logit_softcap, active_kv, skip,
+            fa_update_softmax(KQ, mask32, mask != nullptr && !compact, logit_softcap, active_kv, skip,
                               tile_rows, KV_TILE_SZ, DV, M, S, VKQ32);
 
             // Softmax remains F32. Only the IME2 PV operands are rounded to F16.
