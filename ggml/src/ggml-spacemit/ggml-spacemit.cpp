@@ -946,6 +946,17 @@ static enum ggml_status ggml_backend_spacemit_buffer_init_tensor(ggml_backend_bu
     return GGML_STATUS_SUCCESS;
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static size_t spacemit_view_byte_offset(const ggml_tensor * tensor) {
+    size_t total = 0;
+    for (const ggml_tensor * t = tensor; t && t->view_src; t = t->view_src) {
+        GGML_ASSERT(t->view_offs <= SIZE_MAX - total);
+        total += t->view_offs;
+    }
+    return total;
+}
+#endif
+
 static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buffer,
                                                          ggml_tensor *         tensor,
                                                          uint8_t               value,
@@ -957,6 +968,12 @@ static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buf
 #if defined(RISCV64_SPACEMIT_IME2)
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, nullptr, value);
+        return;
+    }
+    if (const auto * root = ggml_spacemit_q8_0_ime2_root(tensor)) {
+        const size_t view_offs = spacemit_view_byte_offset(tensor);
+        GGML_ASSERT(offset <= SIZE_MAX - view_offs);
+        ggml::cpu::riscv64_spacemit::q8_0_32_slice(root, view_offs + offset, size, nullptr, nullptr, value);
         return;
     }
 #endif
@@ -984,6 +1001,14 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         if (tensor != root || offset != 0 || size != logical_size) {
             ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, data, 0);
+            return;
+        }
+    }
+    if (const auto * root = ggml_spacemit_q8_0_ime2_root(tensor)) {
+        if (tensor != root || offset != 0 || size != logical_size) {
+            const size_t view_offs = spacemit_view_byte_offset(tensor);
+            GGML_ASSERT(offset <= SIZE_MAX - view_offs);
+            ggml::cpu::riscv64_spacemit::q8_0_32_slice(root, view_offs + offset, size, nullptr, data, 0);
             return;
         }
     }
@@ -1018,6 +1043,14 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         if (tensor != root || offset != 0 || size != logical_size) {
             ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, data, nullptr, 0);
+            return;
+        }
+    }
+    if (const auto * root = ggml_spacemit_q8_0_ime2_root(tensor)) {
+        if (tensor != root || offset != 0 || size != logical_size) {
+            const size_t view_offs = spacemit_view_byte_offset(tensor);
+            GGML_ASSERT(offset <= SIZE_MAX - view_offs);
+            ggml::cpu::riscv64_spacemit::q8_0_32_slice(root, view_offs + offset, size, data, nullptr, 0);
             return;
         }
     }

@@ -1731,6 +1731,82 @@ int unpack_q8_0_32_to_q8_0(const ggml_tensor * t, void * data, size_t data_size)
     return 0;
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+// Offsets passed by GGML (including views) address canonical Q8_0 bytes.
+void q8_0_32_slice(const ggml_tensor * root, size_t offset, size_t size, void * dst, const void * src, uint8_t value) {
+    GGML_ASSERT(root && root->type == GGML_TYPE_Q8_0 && root->ne[0] > 0 && root->ne[0] % QK8_0 == 0);
+    const size_t total = ggml_nbytes(root);
+    GGML_ASSERT(offset <= total && size <= total - offset);
+    if (size == 0) {
+        return;
+    }
+
+    constexpr size_t block_bytes = sizeof(block_q8_0);
+    constexpr size_t d_bytes     = sizeof(ggml_half);
+    static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "unexpected block_q8_0 layout");
+    static_assert(offsetof(block_q8_0, d) == 0 && offsetof(block_q8_0, qs) == sizeof(ggml_half),
+                  "unexpected block_q8_0 field offsets");
+
+    const size_t nrows   = static_cast<size_t>(ggml_nrows(root));
+    const size_t nblocks = static_cast<size_t>(root->ne[0] / QK8_0);
+    auto *       packed  = static_cast<block_q8_0x32 *>(root->data);
+
+    const size_t first = offset / block_bytes;
+    const size_t last  = (offset + size - 1) / block_bytes;
+    for (size_t bi = first; bi <= last; ++bi) {
+        const size_t row        = bi / nblocks;
+        const size_t kb         = bi % nblocks;
+        const size_t lane       = row % 32;
+        const size_t q          = (lane / 8) * 256 + (lane % 8) * 16;
+        auto &       blk        = packed[(row / 32) * nblocks + kb];
+        const size_t pos        = bi * block_bytes;
+        const size_t lo         = std::max(pos, offset);
+        const size_t hi         = std::min(pos + block_bytes, offset + size);
+        const bool   full_block = (lo == pos && hi == pos + block_bytes);
+
+        uint8_t raw[block_bytes];
+        if (dst || !full_block) {
+            memcpy(raw, &blk.d[lane], d_bytes);
+            memcpy(raw + d_bytes, blk.qs + q, 16);
+            memcpy(raw + d_bytes + 16, blk.qs + q + 128, 16);
+        }
+
+        if (dst) {
+            memcpy(static_cast<uint8_t *>(dst) + (lo - offset), raw + (lo - pos), hi - lo);
+        } else {
+            if (src) {
+                memcpy(raw + (lo - pos), static_cast<const uint8_t *>(src) + (lo - offset), hi - lo);
+            } else {
+                memset(raw + (lo - pos), value, hi - lo);
+            }
+            memcpy(&blk.d[lane], raw, d_bytes);
+            memcpy(blk.qs + q, raw + d_bytes, 16);
+            memcpy(blk.qs + q + 128, raw + d_bytes + 16, 16);
+        }
+    }
+
+    // Keep unused padding lanes on the final partial N32 tile zeroed, matching full repack.
+    if (!dst && (nrows % 32) != 0) {
+        const size_t tail_group    = nrows / 32;
+        const size_t first_tail_bi = tail_group * 32 * nblocks;
+        if (last >= first_tail_bi) {
+            const size_t t_first = std::max(first, first_tail_bi);
+            const size_t t_count = std::min(nblocks, last - t_first + 1);
+            for (size_t i = 0; i < t_count; ++i) {
+                const size_t kb  = (t_count == nblocks) ? i : ((t_first + i) % nblocks);
+                auto &       blk = packed[tail_group * nblocks + kb];
+                for (size_t pad = nrows % 32; pad < 32; ++pad) {
+                    memset(&blk.d[pad], 0, d_bytes);
+                    const size_t pq = (pad / 8) * 256 + (pad % 8) * 16;
+                    memset(blk.qs + pq, 0, 16);
+                    memset(blk.qs + pq + 128, 0, 16);
+                }
+            }
+        }
+    }
+}
+#endif
+
 int unpack_q8_0_32_to_f32(const ggml_tensor * t, void * data, size_t data_size) {
     const int64_t nrows = ggml_nrows(t);
     if (t->type != GGML_TYPE_F32 || t->ne[0] % QK8_0 != 0 || t->ne[1] % 32 != 0 ||
