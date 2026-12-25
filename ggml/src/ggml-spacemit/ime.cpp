@@ -1686,14 +1686,14 @@ static bool repeat_matrix_rows_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     return x && x->type == GGML_TYPE_F32 && op->type == x->type && ggml_is_matrix(x) && ggml_is_matrix(op) &&
            x->ne[0] == op->ne[0] && x->ne[1] > 1 && op->ne[1] > x->ne[1] && op->ne[1] % x->ne[1] == 0 &&
-           ggml_is_contiguous(x) && ggml_is_contiguous(op);
+           ggml_is_contiguous(x) && ggml_is_contiguous(op) && !ggml_spacemit_is_f32_as_q8_0(x);
 }
 
 static bool strided_f16_cast_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     return x && op->src[1] == op && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16 &&
            x->nb[0] == sizeof(float) && !ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
-           ggml_are_same_shape(op, x);
+           ggml_are_same_shape(op, x) && !ggml_spacemit_is_f32_as_q8_0(x);
 }
 
 static void forward_strided_f16_cast(ggml::spacemit::context & ctx, ggml_tensor * op) {
