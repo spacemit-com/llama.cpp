@@ -63,6 +63,11 @@ static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
     return src->ne[3] <= 1 || src->nb[3] == src->ne[2] * src->nb[2];
 }
 
+// The CONT transpose kernel takes its shape from dst, so dst must have the same shape as the transposed src0.
+static bool cont_is_plain_transpose(const ggml_tensor * op) {
+    return ggml_are_same_shape(op, op->src[0]);
+}
+
 // clang-format off
 #if defined(__riscv)
 
@@ -2299,7 +2304,8 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                 {
                     const ggml_tensor * src0 = op->src[0];
                     if (op->type == src0->type && op->nb[0] != src0->nb[0] && op->nb[0] == src0->nb[1] &&
-                        op->ne[3] * op->ne[2] * op->nb[2] == src0->ne[3] * src0->ne[2] * src0->nb[2]) {
+                        op->ne[3] * op->ne[2] * op->nb[2] == src0->ne[3] * src0->ne[2] * src0->nb[2] &&
+                        cont_is_plain_transpose(op)) {
                         spacemit_kernels::rvv::forward_cont_with_permute(ctx, op);
                         return true;
                     }
@@ -4711,7 +4717,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             if (op->src[0] && op->type == op->src[0]->type) {
                 // permute case
                 if (op->nb[0] != op->src[0]->nb[0] && op->nb[0] == op->src[0]->nb[1] &&
-                    op->ne[3] * op->ne[2] * op->nb[2] == op->src[0]->ne[3] * op->src[0]->ne[2] * op->src[0]->nb[2]) {
+                    op->ne[3] * op->ne[2] * op->nb[2] == op->src[0]->ne[3] * op->src[0]->ne[2] * op->src[0]->nb[2] &&
+                    cont_is_plain_transpose(op)) {
                     return common;
                 }
                 // general stride-aware copy for F32/F16
