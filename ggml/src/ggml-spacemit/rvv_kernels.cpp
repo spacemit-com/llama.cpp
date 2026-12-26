@@ -3585,6 +3585,20 @@ template <typename T> void forward_sum_rows(ggml::spacemit::context & ctx, ggml_
     }
 }
 
+static inline bool repeat_rows_packed(const ggml_tensor * t) {
+    return t->nb[2] == t->ne[1] * t->nb[1] && t->nb[3] == t->ne[2] * t->nb[2];
+}
+
+static inline size_t repeat_row_offset(const ggml_tensor * t, int64_t ir, bool packed) {
+    if (packed) {
+        return ir * t->nb[1];
+    }
+    const int64_t i1 = ir % t->ne[1];
+    const int64_t i2 = (ir / t->ne[1]) % t->ne[2];
+    const int64_t i3 = ir / (t->ne[1] * t->ne[2]);
+    return i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+}
+
 template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;
@@ -3597,10 +3611,13 @@ template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, g
     int64_t ir_start         = ith * nrows_per_thread;
     int64_t ir_end           = std::min(ir_start + nrows_per_thread, nrows);
 
+    const bool src_packed = repeat_rows_packed(src0);
+    const bool dst_packed = repeat_rows_packed(dst);
+
     if (src0->ne[0] == 1) {
         for (int64_t ir = ir_start; ir < ir_end; ir++) {
-            T * src_row = (T *) ((char *) src0->data + ir * src0->nb[1]);
-            T * dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
+            T * src_row = (T *) ((char *) src0->data + repeat_row_offset(src0, ir, src_packed));
+            T * dst_row = (T *) ((char *) dst->data + repeat_row_offset(dst, ir, dst_packed));
 
             T src_scalar = src_row[0];
 
@@ -3626,8 +3643,8 @@ template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, g
         }
     } else if (src0->ne[0] == dst->ne[0]) {
         for (int64_t ir = ir_start; ir < ir_end; ir++) {
-            T * src_row = (T *) ((char *) src0->data + ir * src0->nb[1]);
-            T * dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
+            T * src_row = (T *) ((char *) src0->data + repeat_row_offset(src0, ir, src_packed));
+            T * dst_row = (T *) ((char *) dst->data + repeat_row_offset(dst, ir, dst_packed));
 
             int64_t length = dst->ne[0];
             int64_t idx    = 0;
@@ -3675,7 +3692,7 @@ template <typename T> void forward_repeat_dim1(ggml::spacemit::context & ctx, gg
         const int64_t i3 = b / ne2;
         const int64_t i2 = b % ne2;
 
-        T * src_base  = (T *) ((char *) src0->data + i2 * src0->nb[2] + i3 * src0->nb[3]);
+        T * src_base  = (T *) ((char *) src0->data + (i2 % src0->ne[2]) * src0->nb[2] + (i3 % src0->ne[3]) * src0->nb[3]);
         T * dst_batch = (T *) ((char *) dst->data + i2 * dst->nb[2] + i3 * dst->nb[3]);
 
         for (int64_t i1 = 0; i1 < ne1; i1++) {
