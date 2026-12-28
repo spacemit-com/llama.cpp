@@ -270,6 +270,14 @@ size_t gemm_i8i4_k256(a_pack          ap,
                       size_t          ldc);
 
 #if defined(RISCV64_SPACEMIT_IME2)
+void gemm_q8_0_m1_split(ggml::spacemit::context & ctx, const float * x, const uint8_t * weights, float * out,
+                        uint8_t * shared, size_t k);
+
+void gemm_q8_0_m1_512(const float * x, const uint8_t * weights, float * out, size_t columns, uint8_t * scratch);
+
+bool gemm_q8_0_tiled(const float * x, const uint8_t * weights, float * dst, size_t k, size_t n, size_t ith,
+                     void * tcm, size_t tcm_size);
+
 void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
                       const uint8_t * quant_b_data,
                       float *         c_ptr,

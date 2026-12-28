@@ -6624,7 +6624,7 @@ template void forward_concat<int16_t>(ggml::spacemit::context & ctx, ggml_tensor
 namespace spacemit_kernels::rvv {
 
 // The symmetric M8 dot product reads four scales and four K32 rows, without row sums.
-void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
+void quantize_q8_0_m8(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     constexpr size_t vl = 32;
     const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, vl);
     auto scale = [&](vfloat32m1_t x) {
@@ -6634,34 +6634,41 @@ void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr
     auto pack = [&](int8_t * dst, vfloat32m1_t x, float inv) {
         const auto scaled = __riscv_vfmul_vf_f32m1(x, inv, vl);
         const auto quant  = __riscv_vfncvt_x_f_w_i16mf2(scaled, vl);
-        __riscv_vse8_v_i8mf4(dst, __riscv_vncvt_x_x_w_i8mf4(quant, vl), vl);
+        const auto bytes  = __riscv_vncvt_x_x_w_i8mf4(quant, vl);
+        __riscv_vse8_v_i8mf4(dst, bytes, 16);
+        __riscv_vse8_v_i8mf4(dst + 128, __riscv_vslidedown_vx_i8mf4(bytes, 16, vl), 16);
     };
 
-    // Keep independent row reductions in flight. Each row still has its own
-    // scale per K32 and uses the same two FP32 divisions, including zero handling.
-    for (size_t k = 0; k < count_k; k += vl, quant_a_ptr += q8_m4al_blk_size) {
+    // Each K32 block holds eight scales repeated four times each, then two 8x16 byte panels.
+    const auto indices = __riscv_vsrl_vx_u32m1(__riscv_vid_v_u32m1(vl), 2, vl);
+    for (size_t k = 0; k < count_k; k += vl, quant_a_ptr += q8_m8_blk_size) {
         auto * scales = reinterpret_cast<float *>(quant_a_ptr);
-        auto * values = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
-        const auto x0 = __riscv_vle32_v_f32m1(a_ptr + k, vl);
-        const auto x1 = __riscv_vle32_v_f32m1(a_ptr + k + count_k, vl);
-        const auto x2 = __riscv_vle32_v_f32m1(a_ptr + k + 2 * count_k, vl);
-        const auto x3 = __riscv_vle32_v_f32m1(a_ptr + k + 3 * count_k, vl);
-        const float d0 = scale(x0);
-        const float d1 = scale(x1);
-        const float d2 = scale(x2);
-        const float d3 = scale(x3);
-        scales[0] = d0;
-        scales[1] = d1;
-        scales[2] = d2;
-        scales[3] = d3;
-        const float i0 = d0 ? 1.0f / d0 : 0.0f;
-        const float i1 = d1 ? 1.0f / d1 : 0.0f;
-        const float i2 = d2 ? 1.0f / d2 : 0.0f;
-        const float i3 = d3 ? 1.0f / d3 : 0.0f;
-        pack(values, x0, i0);
-        pack(values + vl, x1, i1);
-        pack(values + 2 * vl, x2, i2);
-        pack(values + 3 * vl, x3, i3);
+        auto * values = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m8_hdr_size);
+        for (size_t r = 0; r < 8; r += 4) {
+            const float * row = a_ptr + r * count_k + k;
+            const auto x0 = __riscv_vle32_v_f32m1(row, vl);
+            const auto x1 = __riscv_vle32_v_f32m1(row + count_k, vl);
+            const auto x2 = __riscv_vle32_v_f32m1(row + 2 * count_k, vl);
+            const auto x3 = __riscv_vle32_v_f32m1(row + 3 * count_k, vl);
+            const float d0 = scale(x0);
+            const float d1 = scale(x1);
+            const float d2 = scale(x2);
+            const float d3 = scale(x3);
+            scales[r + 0] = d0;
+            scales[r + 1] = d1;
+            scales[r + 2] = d2;
+            scales[r + 3] = d3;
+            const float i0 = d0 ? 1.0f / d0 : 0.0f;
+            const float i1 = d1 ? 1.0f / d1 : 0.0f;
+            const float i2 = d2 ? 1.0f / d2 : 0.0f;
+            const float i3 = d3 ? 1.0f / d3 : 0.0f;
+            pack(values + (r + 0) * 16, x0, i0);
+            pack(values + (r + 1) * 16, x1, i1);
+            pack(values + (r + 2) * 16, x2, i2);
+            pack(values + (r + 3) * 16, x3, i3);
+        }
+        const auto data = __riscv_vle32_v_f32m1(scales, 8);
+        __riscv_vse32_v_f32m1(scales, __riscv_vrgather_vv_f32m1(data, indices, vl), vl);
     }
 }
 
