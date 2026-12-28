@@ -454,6 +454,8 @@ void gemm_kernel_f16f16f32_m16_vfwmadot_add(size_t           gemm_k,
 void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
                     int rows, int depth, int panel_rows);
 
+void fa_pack_sparse_k_256(_Float16 * dst, const char * keys, size_t row_bytes, const uint16_t * ids, int64_t count);
+
 // Decode QK: full M8/N32, packed K8 panels, row-major F32 output.
 void fa_qk_f16f16f32_m8n32(size_t depth, const _Float16 * b, const _Float16 * a,
                            float * out, size_t ldc);
