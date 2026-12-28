@@ -167,6 +167,24 @@ void forward_clamp_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t       nc   = src0->ne[0];
     const int64_t       nr   = ggml_nrows(src0);
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 32
+    if (nc == 1 && nr >= 512 && ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+        const float * x = static_cast<const float *>(src0->data);
+        float *       y = static_cast<float *>(op->data);
+        const int64_t end = nr * (ctx.ith + 1) / ctx.nth;
+        for (int64_t i = nr * ctx.ith / ctx.nth; i < end;) {
+            const size_t vl = __riscv_vsetvl_e32m4(end - i);
+            auto v = __riscv_vle32_v_f32m4(x + i, vl);
+            // Match std::min and std::max on signed zeros and unordered values.
+            v = __riscv_vfmerge_vfm_f32m4(v, mx, __riscv_vmfgt_vf_f32m4_b8(v, mx, vl), vl);
+            v = __riscv_vfmerge_vfm_f32m4(v, mn, __riscv_vmflt_vf_f32m4_b8(v, mn, vl), vl);
+            __riscv_vse32_v_f32m4(y + i, v, vl);
+            i += vl;
+        }
+        return;
+    }
+#endif
+
     for (int64_t i = ctx.ith; i < nr; i += ctx.nth) {
         const int64_t i1 = i % src0->ne[1];
         const int64_t i2 = (i / src0->ne[1]) % src0->ne[2];
@@ -1015,6 +1033,86 @@ void forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+static bool top_k_threshold(const float * values, int32_t n, int32_t top_k, float * work, int32_t * out) {
+    // Keep just the scores on the side containing the cutoff. A split tie uses partial_sort below.
+    const float * src = values;
+    int32_t remaining = n;
+    int32_t want      = top_k;
+    float threshold   = 0.0f;
+    for (int step = 0;; ++step) {
+        if (remaining <= 32 || step == 12) {
+            std::nth_element(work, work + want - 1, work + remaining, [](float x, float y) { return x > y; });
+            threshold = work[want - 1];
+            break;
+        }
+        const float a = src[remaining / 4];
+        const float b = src[remaining / 2];
+        const float c = src[3 * remaining / 4];
+        float pivot;
+        if (want < remaining / 3) {
+            pivot = std::max(std::max(a, b), c);
+        } else if (want * 3 > remaining * 2) {
+            pivot = std::min(std::min(a, b), c);
+        } else {
+            pivot = std::max(std::min(a, b), std::min(std::max(a, b), c));
+        }
+        int32_t greater = 0;
+        for (int32_t i = 0; i < remaining;) {
+            const size_t vl = __riscv_vsetvl_e32m4(remaining - i);
+            const auto data = __riscv_vle32_v_f32m4(src + i, vl);
+            if (step == 0 && __riscv_vfirst_m_b8(__riscv_vmfne_vv_f32m4_b8(data, data, vl), vl) >= 0) {
+                return false;
+            }
+            greater += __riscv_vcpop_m_b8(__riscv_vmfgt_vf_f32m4_b8(data, pivot, vl), vl);
+            i += vl;
+        }
+        const bool high = greater >= want;
+        int32_t used = 0;
+        for (int32_t i = 0; i < remaining;) {
+            const size_t vl = __riscv_vsetvl_e32m4(remaining - i);
+            const auto data = __riscv_vle32_v_f32m4(src + i, vl);
+            const auto keep = high ? __riscv_vmfgt_vf_f32m4_b8(data, pivot, vl) :
+                                     __riscv_vmflt_vf_f32m4_b8(data, pivot, vl);
+            const auto selected = __riscv_vcompress_vm_f32m4(data, keep, vl);
+            const size_t count = __riscv_vcpop_m_b8(keep, vl);
+            __riscv_vse32_v_f32m4(work + used, selected, count);
+            used += count;
+            i += vl;
+        }
+        if (!high) {
+            want -= remaining - used;
+            if (want <= 0) {
+                if (want < 0) {
+                    return false;
+                }
+                threshold = pivot;
+                break;
+            }
+        }
+        remaining = used;
+        src = work;
+    }
+    int32_t found = 0;
+    for (int32_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m4(n - i);
+        const auto data = __riscv_vle32_v_f32m4(values + i, vl);
+        const auto keep = __riscv_vmfge_vf_f32m4_b8(data, threshold, vl);
+        const auto ids = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), i, vl);
+        const auto selected = __riscv_vcompress_vm_u32m4(ids, keep, vl);
+        const size_t count = __riscv_vcpop_m_b8(keep, vl);
+        if (count > (size_t) (top_k - found)) {
+            return false;
+        }
+        __riscv_vse32_v_i32m4(out + found, __riscv_vreinterpret_v_u32m4_i32m4(selected), count);
+        found += count;
+        i += vl;
+    }
+    return found == top_k;
+}
+#endif
+
 void forward_top_k_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src = op->src[0];
     const int64_t n = src->ne[0];
@@ -1030,6 +1128,13 @@ void forward_top_k_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
                 i1 * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3]);
         int32_t * out = (int32_t *) ((char *) op->data +
                 i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+        if (top_k >= 128 && top_k < n && n <= INT32_MAX / 3 && ctx.shared.data &&
+            (size_t) n <= ctx.shared.size / sizeof(float) &&
+            top_k_threshold(values, n, top_k, static_cast<float *>(ctx.shared.data), out)) {
+            continue;
+        }
+#endif
         for (int64_t j = 0; j < n; ++j) {
             indices[j] = j;
         }
@@ -1042,11 +1147,188 @@ void forward_top_k_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+static inline float indexer_dot_128(vfloat32m4_t q, vfloat32m4_t k, vfloat32m1_t zero) {
+    const auto product = __riscv_vfmul_vv_f32m4(q, k, 128);
+    const auto sum = __riscv_vfredusum_vs_f32m4_f32m1(product, zero, 128);
+    return __riscv_vfmv_f_s_f32m1_f32(sum);
+}
+
+#if defined(RISCV64_SPACEMIT_IME2)
+// Keep all four queries in registers across keys. Form two products at a time
+// to avoid spilling a 128-element query while preserving each reduction tree.
+static void indexer_single_4x128(const char * q, size_t qs, const char * k, size_t ks,
+                                const float * w, const ggml_fp16_t * mask, float * out, size_t steps) {
+    asm volatile(
+            "vsetvli         t0, zero, e32, m4, ta, ma  \n\t"
+            "vmv.s.x         v31, zero                  \n\t"
+            "fmv.w.x         ft11, zero                 \n\t"
+            "vl4re32.v       v0, (%[q])                 \n\t"
+            "add             %[q], %[q], %[qs]          \n\t"
+            "flw             ft4, 0(%[w])               \n\t"
+            "vl4re32.v       v4, (%[q])                 \n\t"
+            "add             %[q], %[q], %[qs]          \n\t"
+            "flw             ft5, 4(%[w])               \n\t"
+            "vl4re32.v       v8, (%[q])                 \n\t"
+            "add             %[q], %[q], %[qs]          \n\t"
+            "flw             ft6, 8(%[w])               \n\t"
+            "vl4re32.v       v12, (%[q])                \n\t"
+            "add             %[q], %[q], %[qs]          \n\t"
+            "flw             ft7, 12(%[w])              \n\t"
+            "vl4re32.v       v16, (%[k])                \n\t"
+            "add             %[k], %[k], %[ks]          \n\t"
+            ".align          4                          \n\t"
+            "1:                                         \n\t"
+            "flh             ft9, 0(%[mask])            \n\t"
+            "fcvt.s.h        ft9, ft9                   \n\t"
+            "vfmul.vv        v20, v16, v0               \n\t"
+            "vfmul.vv        v24, v16, v4               \n\t"
+            "vfredusum.vs    v28, v20, v31              \n\t"
+            "vfredusum.vs    v29, v24, v31              \n\t"
+            "vfmul.vv        v20, v16, v8               \n\t"
+            "vfmul.vv        v16, v16, v12              \n\t"
+            "vfredusum.vs    v30, v20, v31              \n\t"
+            "vfredusum.vs    v16, v16, v31              \n\t"
+            "vfmv.f.s        ft0, v28                   \n\t"
+            "vfmv.f.s        ft1, v29                   \n\t"
+            "vfmv.f.s        ft2, v30                   \n\t"
+            "vfmv.f.s        ft3, v16                   \n\t"
+            "addi            %[steps], %[steps], -1     \n\t"
+            "beqz            %[steps], 2f               \n\t"
+            "vl4re32.v       v16, (%[k])                \n\t"
+            "add             %[k], %[k], %[ks]          \n\t"
+            "2:                                         \n\t"
+            "fmax.s          ft0, ft0, ft11             \n\t"
+            "fmax.s          ft1, ft1, ft11             \n\t"
+            "fmax.s          ft2, ft2, ft11             \n\t"
+            "fmax.s          ft3, ft3, ft11             \n\t"
+            "fmadd.s         ft8, ft0, ft4, ft11        \n\t"
+            "fmadd.s         ft8, ft1, ft5, ft8         \n\t"
+            "fmadd.s         ft8, ft2, ft6, ft8         \n\t"
+            "fmadd.s         ft8, ft3, ft7, ft8         \n\t"
+            "fadd.s          ft8, ft8, ft9              \n\t"
+            "fsw             ft8, 0(%[out])             \n\t"
+            "addi            %[mask], %[mask], 2        \n\t"
+            "addi            %[out], %[out], 4          \n\t"
+            "bnez            %[steps], 1b               \n\t"
+        : [q] "+&r"(q), [k] "+&r"(k), [out] "+&r"(out), [steps] "+&r"(steps), [mask] "+&r"(mask)
+        : [qs] "r"(qs), [ks] "r"(ks), [w] "r"(w)
+        : "memory", "t0", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft11",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+          "v28", "v29", "v30", "v31");
+}
+#endif
+
+static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * w = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const int64_t n_kv = k->ne[2];
+    const int64_t n_tokens = q->ne[2];
+#if defined(RISCV64_SPACEMIT_IME2)
+    constexpr int lanes = 64;
+    const bool batched = n_tokens >= 32 && n_kv % lanes == 0 && ctx.shared.data &&
+                         ctx.shared.size >= lanes * 128 * sizeof(float);
+    // Decode has just one query. Split the keys evenly and load the four heads once.
+    const bool single = n_tokens == 1 && q->ne[3] == 1 && n_kv >= ctx.nth;
+    const int64_t block = single ? (n_kv + ctx.nth - 1) / ctx.nth : (batched ? lanes : 32);
+#else
+    constexpr int64_t block = 32;
+#endif
+    const int64_t blocks = (n_kv + block - 1) / block;
+    const int64_t jobs = n_tokens * blocks * q->ne[3];
+    const int64_t chunk = (jobs + ctx.nth - 1) / ctx.nth;
+    const int64_t end = std::min(jobs, chunk * (ctx.ith + 1));
+    for (int64_t job = chunk * ctx.ith; job < end; ++job) {
+        const int64_t t = job % n_tokens;
+        const int64_t s = job / (blocks * n_tokens);
+        const int64_t first = (job / n_tokens % blocks) * block;
+        const int64_t last = std::min(first + block, n_kv);
+        const char * query = (const char *) q->data + t * q->nb[2] + s * q->nb[3];
+        const char * keys = (const char *) k->data + s * k->nb[3];
+        const float * weights = (const float *) ((const char *) w->data + t * w->nb[1] + s * w->nb[3]);
+        const ggml_fp16_t * masks = (const ggml_fp16_t *) ((const char *) mask->data +
+                t * mask->nb[1] + (s % mask->ne[3]) * mask->nb[3]);
+        float * out = (float *) ((char *) op->data + t * op->nb[1] + s * op->nb[3]);
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (single && last > first) {
+            indexer_single_4x128(query, q->nb[1], keys + first * k->nb[2], k->nb[2],
+                                 weights, masks + first, out + first, last - first);
+            continue;
+        }
+        if (batched) {
+            auto * tile = (float *) ctx.shared.data;
+            if (t == 0 || job == chunk * ctx.ith) {
+                const float * key = (const float *) (keys + first * k->nb[2]);
+                for (int i = 0; i < 128; ++i) {
+                    const auto col = __riscv_vlse32_v_f32m2(key + i, k->nb[2], lanes);
+                    __riscv_vse32_v_f32m2(tile + i * lanes, col, lanes);
+                }
+            }
+            auto score = __riscv_vfmv_v_f_f32m2(0.0f, lanes);
+            for (int j = 0; j < 4; ++j) {
+                const float * row = (const float *) (query + j * q->nb[1]);
+                // Match the four interleaved sums and final pairings of A100 vfredusum.
+                auto s0 = __riscv_vfmv_v_f_f32m2(0.0f, lanes);
+                auto s1 = s0;
+                auto s2 = s0;
+                auto s3 = s0;
+                for (int i = 0; i < 128; i += 4) {
+                    const auto k0 = __riscv_vle32_v_f32m2(tile + (i + 0) * lanes, lanes);
+                    const auto k1 = __riscv_vle32_v_f32m2(tile + (i + 1) * lanes, lanes);
+                    const auto k2 = __riscv_vle32_v_f32m2(tile + (i + 2) * lanes, lanes);
+                    const auto k3 = __riscv_vle32_v_f32m2(tile + (i + 3) * lanes, lanes);
+                    s0 = __riscv_vfadd_vv_f32m2(s0, __riscv_vfmul_vf_f32m2(k0, row[i + 0], lanes), lanes);
+                    s1 = __riscv_vfadd_vv_f32m2(s1, __riscv_vfmul_vf_f32m2(k1, row[i + 1], lanes), lanes);
+                    s2 = __riscv_vfadd_vv_f32m2(s2, __riscv_vfmul_vf_f32m2(k2, row[i + 2], lanes), lanes);
+                    s3 = __riscv_vfadd_vv_f32m2(s3, __riscv_vfmul_vf_f32m2(k3, row[i + 3], lanes), lanes);
+                }
+                const auto x = __riscv_vfadd_vv_f32m2(s0, s1, lanes);
+                const auto y = __riscv_vfadd_vv_f32m2(s2, s3, lanes);
+                const auto dot = __riscv_vfadd_vv_f32m2(x, y, lanes);
+                score = __riscv_vfmacc_vf_f32m2(score, weights[j], __riscv_vfmax_vf_f32m2(dot, 0.0f, lanes), lanes);
+            }
+            const auto m = __riscv_vle16_v_f16m1((const _Float16 *) (masks + first), lanes);
+            const auto bias = __riscv_vfwcvt_f_f_v_f32m2(m, lanes);
+            __riscv_vse32_v_f32m2(out + first, __riscv_vfadd_vv_f32m2(score, bias, lanes), lanes);
+            continue;
+        }
+#endif
+        const auto q0 = __riscv_vle32_v_f32m4((const float *) (query + 0 * q->nb[1]), 128);
+        const auto q1 = __riscv_vle32_v_f32m4((const float *) (query + 1 * q->nb[1]), 128);
+        const auto q2 = __riscv_vle32_v_f32m4((const float *) (query + 2 * q->nb[1]), 128);
+        const auto q3 = __riscv_vle32_v_f32m4((const float *) (query + 3 * q->nb[1]), 128);
+        const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+        for (int64_t ik = first; ik < last; ++ik) {
+            const auto key = __riscv_vle32_v_f32m4((const float *) (keys + ik * k->nb[2]), 128);
+            const float d0 = indexer_dot_128(q0, key, zero);
+            const float d1 = indexer_dot_128(q1, key, zero);
+            const float d2 = indexer_dot_128(q2, key, zero);
+            const float d3 = indexer_dot_128(q3, key, zero);
+            float score = 0.0f;
+            score += std::fmax(d0, 0.0f) * weights[0];
+            score += std::fmax(d1, 0.0f) * weights[1];
+            score += std::fmax(d2, 0.0f) * weights[2];
+            score += std::fmax(d3, 0.0f) * weights[3];
+            out[ik] = score + GGML_CPU_FP16_TO_FP32(masks[ik]);
+        }
+    }
+}
+#endif
+
 void forward_lightning_indexer_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * q = op->src[0];
     const ggml_tensor * k = op->src[1];
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * mask = op->src[3];
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    if (q->ne[0] == 128 && q->ne[1] == 4 && __riscv_vlenb() == 128) {
+        indexer_4x128(ctx, op);
+        return;
+    }
+#endif
     const int64_t n_kv = k->ne[2];
     const int64_t n_tokens = q->ne[2];
     const int64_t jobs = n_kv * n_tokens * q->ne[3];
