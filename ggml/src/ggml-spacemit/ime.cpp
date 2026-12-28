@@ -1201,18 +1201,30 @@ private:
                        !skip_m8_tail_padding;
         }
 
+        constexpr int tile_rows = 128;
+#if defined(RISCV64_SPACEMIT_IME2)
+        constexpr bool q4k_tiles = std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256 && NB_COLS == 32;
+#else
+        constexpr bool q4k_tiles = false;
+#endif
+        const bool local_tiles = q4k_tiles && global_spine_env_info.use_ime2 && quantize_a_i8_r4 &&
+                                 gemm_rows_kernel_m2 && __riscv_vlenb() == 128 && nth == 8 && n_ids == 8 &&
+                                 n_as == 256 && ne12 == 512 && ids->ne[1] == ne12 &&
+                                 ((ne00 == 2048 && ne01 == 512 && ne11 == 1) ||
+                                  (ne00 == 512 && ne01 == 2048 && ne11 == n_ids));
+
         // Down projection has one input row per route. Full groups are packed
         // directly from FP32. Only the ungrouped rows need the r1 format.
         const bool tails_only = std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256 &&
                                 quantize_a_i8_r4 && ne01 % 32 == 0 && ne11 == n_ids && ne11 > 1 && ne12 > 1;
-        if (!pad8_all && ne11 == 1) {
+        if (!local_tiles && !pad8_all && ne11 == 1) {
             for (int64_t ii = ith; ii < ne12 * a_k_blks; ii += nth) {
                 int64_t i12       = ii / a_k_blks;
                 int64_t ak_blk_id = ii % a_k_blks;
                 quantize_a_i8_r1(a_blk_len, (float *) ((char *) src1->data + i12 * nb12) + ak_blk_id * a_blk_len,
                                   a_blk_len, quant_a_buffer + i12 * nbw2 + ak_blk_id * block_stride_a);
             }
-        } else if (!pad8_all && !tails_only) {
+        } else if (!local_tiles && !pad8_all && !tails_only) {
             for (int64_t ii = ith; ii < ne12 * ne11; ii += nth) {
                 int64_t i12 = ii / ne11;
                 int64_t i11 = ii % ne11;
@@ -1229,6 +1241,55 @@ private:
         int32_t *          valid_act_count         = (int32_t *) (valid_ep_count + 1);
         int64_t *          valid_matrix_row_counts = (int64_t *) (valid_act_count + 1);
         mmid_row_mapping * matrix_rows             = (mmid_row_mapping *) (valid_matrix_row_counts + n_as);
+
+        // One decode token has only eight routes. Read them directly and use the row-count
+        // scratch as a work counter. Missing or repeated experts retain the grouped path.
+        if constexpr (q4k_tiles) {
+            if (global_spine_env_info.use_ime2 && nth == 8 && n_as == 256 && n_ids == 8 && ne12 == 1 &&
+                ne13 == 1 && ids->ne[1] == 1 && __riscv_vlenb() == 128 &&
+                ((ne00 == 2048 && ne01 == 512 && ne11 == 1) || (ne00 == 512 && ne01 == 2048 && ne11 == n_ids))) {
+                uint64_t seen[4] = {};
+                int32_t  expert[8];
+                bool     direct = true;
+                const auto * route = static_cast<const char *>(ids->data);
+                for (int i = 0; i < n_ids; ++i) {
+                    int32_t id;
+                    memcpy(&id, route + i * ids->nb[0], sizeof(id));
+                    if (id < 0 || id >= n_as || (seen[id / 64] & (UINT64_C(1) << (id % 64)))) {
+                        direct = false;
+                        break;
+                    }
+                    seen[id / 64] |= UINT64_C(1) << (id % 64);
+                    expert[i] = id;
+                }
+                if (direct) {
+                    constexpr int64_t panels = 16;
+                    const int64_t     cols   = ne01 / panels;
+                    int64_t *         next   = matrix_row_counts;
+                    if (ith == 0) {
+                        *next = nth;
+                    }
+                    ctx.sync();
+                    const size_t    stride  = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
+                    const uint8_t * weights = static_cast<const uint8_t *>(src0->data);
+                    const uint8_t * a       = quant_a_buffer;
+                    if (ctx.shared.data && gemm_workspace_size <= ctx.shared.size) {
+                        spacemit_kernels::rvv::memcpy1d(ctx.shared.data, a, gemm_workspace_size);
+                        a = static_cast<const uint8_t *>(ctx.shared.data);
+                    }
+                    for (int64_t i = ith; i < n_ids * panels; i = __atomic_fetch_add(next, 1, __ATOMIC_RELAXED)) {
+                        const int64_t slot = i / panels;
+                        const int64_t col  = i % panels * cols;
+                        const auto *  b    = weights + (expert[slot] * ne01 + col) * stride;
+                        const auto *  x    = a + (ne11 == 1 ? 0 : slot * nbw1);
+                        auto *        out  = reinterpret_cast<float *>(static_cast<char *>(dst->data) + slot * nb1);
+                        gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, x, b, b, out + col, 1, cols,
+                                    b_k_blks, ne01);
+                    }
+                    return;
+                }
+            }
+        }
 
         const bool use_m4  = quantize_a_i8_r4 != nullptr && ne01 % 32 == 0;
         bool use_m8 = false;
@@ -1295,7 +1356,45 @@ private:
             valid_ep_count[0]  = valid_ep_count_t;
             valid_act_count[0] = valid_act_count_t;
 
-            if (use_m4) {
+            if (local_tiles) {
+                // The global activation area is idle until the barrier. There is at most one
+                // three-int job per row, well within the reserved quantized row space.
+                constexpr int large_tile = 48;
+                auto * jobs = reinterpret_cast<int32_t *>(m4_quant);
+                int64_t count = 0;
+                int64_t large = 0;
+                for (bool small : { false, true }) {
+                    if (small) {
+                        large = count;
+                    }
+                    for (int vi = 0; vi < valid_ep_count_t; ++vi) {
+                        const int expert = valid_matrix_row_counts[vi];
+                        const int rows   = matrix_row_counts[expert];
+                        for (int r = 0; r < rows; r += tile_rows) {
+                            const int size = std::min(tile_rows, rows - r);
+                            if ((size < large_tile) != small) {
+                                continue;
+                            }
+                            jobs[3 * count + 0] = expert;
+                            jobs[3 * count + 1] = r;
+                            jobs[3 * count + 2] = size;
+                            ++count;
+                        }
+                    }
+                }
+                // Overlap long compute-heavy tiles with short bandwidth-heavy ones. Keep the last
+                // quarter of the small tiles for workers that finish early.
+                const int64_t span = large + (count - large) * 3 / 4;
+                int64_t next_large = 0;
+                int64_t next_small = large;
+                for (int64_t i = 0; i < count; ++i) {
+                    const bool take_large = next_large < large && i == next_large * span / large;
+                    const int64_t job = take_large ? next_large++ : next_small++;
+                    memcpy(m4_groups + 3 * i, jobs + 3 * job, 3 * sizeof(int32_t));
+                }
+                m4_n_groups[0] = count;
+                m4_expert_offset[0] = 0;
+            } else if (use_m4) {
                 int64_t n_groups = 0;
                 int64_t offset   = 0;
                 for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -1339,6 +1438,81 @@ private:
 
         ctx.sync();
 
+        if constexpr (q4k_tiles) {
+            if (local_tiles) {
+                constexpr size_t tile_bytes = 384 * 1024;
+                const size_t b_stride = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
+                // The global M4 packing area is unused here. It can back a private tile if a worker lacks TCM.
+                GGML_ASSERT(m4_quant + nth * tile_bytes <= reinterpret_cast<uint8_t *>(m4_expert_offset));
+                auto * a = ctx.shared.data && ctx.shared.size >= tile_bytes ? static_cast<uint8_t *>(ctx.shared.data) :
+                                                                             m4_quant + ith * tile_bytes;
+                for (;;) {
+                    const int64_t job = __atomic_fetch_add(m4_expert_offset, 1, __ATOMIC_RELAXED);
+                    if (job >= m4_n_groups[0]) {
+                        break;
+                    }
+                    const int expert = m4_groups[3 * job + 0];
+                    const int start  = m4_groups[3 * job + 1];
+                    const int rows   = m4_groups[3 * job + 2];
+                    const auto * map = &MMID_MATRIX_ROW(expert, start);
+                    auto input = [&](int r) {
+                        return (const float *) ((const char *) src1->data + map[r].i2 * nb12 + (map[r].i1 % ne11) * nb11);
+                    };
+                    auto output = [&](int r) {
+                        return (float *) ((char *) dst->data + map[r].i2 * nb2 + map[r].i1 * nb1);
+                    };
+
+                    const int full = rows - rows % 4;
+                    auto * tail = a + full * nbw1_m4;
+                    for (int r = 0; r < full; r += 4) {
+                        const float * x[] = { input(r), input(r + 1), input(r + 2), input(r + 3) };
+                        spacemit_kernels::ime2::quantize_q4k_m4(x, a_k_blks, a + r * nbw1_m4);
+                    }
+                    for (int r = full; r < rows; ++r) {
+                        quantize_a_i8_r1(a_blk_len, input(r), ne10, tail + (r - full) * nbw1);
+                    }
+
+                    const size_t a_size = GGML_PAD(full * nbw1_m4 + (rows - full) * nbw1, spacemit_kernels::q8_hp_al_align);
+                    // Amortize conversion of each 32 x 8 zero-point block over the complete M4 groups.
+                    const bool expanded = full >= 80;
+                    constexpr size_t zp_per_col = INTER_SIZE / 32;
+                    const size_t tile_stride = b_stride + (expanded ? zp_per_col * b_k_blks : 0);
+                    int64_t cols = ne01 / 2;
+                    while (cols > NB_COLS && a_size + cols * tile_stride > tile_bytes) {
+                        cols /= 2;
+                    }
+                    GGML_ASSERT(a_size + cols * tile_stride <= tile_bytes);
+                    for (int64_t n = 0; n < ne01; n += cols) {
+                        const auto * b = static_cast<const uint8_t *>(src0->data) + (expert * ne01 + n) * b_stride;
+                        if (expanded) {
+                            // R1 and R2 tails still read the original packed blocks.
+                            spacemit_kernels::ime2::stage_q4k_m4(a + a_size, b, cols / NB_COLS * b_k_blks);
+                        } else if (full) {
+                            spacemit_kernels::rvv::memcpy1d(a + a_size, b, cols * b_stride);
+                            b = a + a_size;
+                        }
+                        const auto * tile = expanded ? a + a_size : b;
+                        for (int r = 0; r < full; r += 4) {
+                            float * y[] = { output(r) + n, output(r + 1) + n, output(r + 2) + n, output(r + 3) + n };
+                            spacemit_kernels::ime2::gemm_q4k_m4_rows(a + r * nbw1_m4, tile, y, cols, b_k_blks, expanded);
+                        }
+                        int r = full;
+                        if (rows - r >= 2) {
+                            const uint8_t * x[] = { tail, tail + nbw1 };
+                            float * y[] = { output(r) + n, output(r + 1) + n };
+                            gemm_rows_kernel_m2(spacemit_kernels::a_pack::r1, b_blk_len, x, b, b, y, 1, cols, b_k_blks, ne01);
+                            r += 2;
+                        }
+                        if (r < rows) {
+                            gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, tail + (r - full) * nbw1, b, b,
+                                        output(r) + n, 1, cols, b_k_blks, ne01);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         if (tails_only) {
             for (int64_t vi = ith; vi < valid_ep_count[0]; vi += nth) {
                 const int64_t expert = valid_matrix_row_counts[vi];
@@ -1363,9 +1537,10 @@ private:
                         rows[r] = (const float *) ((const char *) src1->data + (rm.i1 % ne11) * nb11 + rm.i2 * nb12);
                     }
                     auto * out = m4_quant + m4_expert_offset[cur_a] + r0 * nbw1_m4;
-                    spacemit_kernels::rvv::quantize_a_i8_r4_hp_rows(a_blk_len, rows, ne10, out);
                     if (use_q4k_prepack) {
-                        spacemit_kernels::ime2::pack_q4k_m4(out, a_k_blks);
+                        spacemit_kernels::ime2::quantize_q4k_m4(rows, a_k_blks, out);
+                    } else {
+                        spacemit_kernels::rvv::quantize_a_i8_r4_hp_rows(a_blk_len, rows, ne10, out);
                     }
                     continue;
                 }
@@ -1400,6 +1575,29 @@ private:
 
         const auto valid_ep_count_t  = valid_ep_count[0];
         const auto valid_act_count_t = valid_act_count[0];
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K> && INTER_SIZE == 256 && NB_COLS == 32) {
+            if (global_spine_env_info.use_ime2 && nth == 8 && n_ids == 8 && ne00 == 2048 && ne01 == 512 && ne12 == 1 && ids->ne[1] == 1 &&
+                (ne11 == 1 || ne11 == n_ids) && valid_ep_count_t == n_ids && ne01 % (nth * NB_COLS) == 0 &&
+                tcm_buffer && gemm_workspace_size <= ctx.shared.size) {
+                auto *       a       = static_cast<uint8_t *>(tcm_buffer);
+                const auto * weights = static_cast<const uint8_t *>(src0->data);
+                spacemit_kernels::rvv::memcpy1d(a, quant_a_buffer, gemm_workspace_size);
+                for (int64_t i = 0; i < n_ids; ++i) {
+                    const int64_t expert = valid_matrix_row_counts[i];
+                    const int64_t slot   = MMID_MATRIX_ROW(expert, 0).i1;
+                    const auto *  x      = a + (slot % ne11) * nbw1;
+                    auto *        out    = reinterpret_cast<float *>(static_cast<char *>(dst->data) + slot * nb1);
+                    for (int64_t n = ith * NB_COLS; n < ne01; n += nth * NB_COLS) {
+                        const auto * b = weights + expert * expert_b_stride + n * row_stride_b;
+                        gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, x, b, b, out + n, 1, NB_COLS, b_k_blks, ne01);
+                    }
+                }
+                return;
+            }
+        }
+#endif
 
         int nth_es = 1;
         int nth_n  = nth;
@@ -1555,13 +1753,17 @@ private:
                         }
                         ir1 = src1_cur_end;
                     }
+                    float * tile = m4_c_tmp;
+                    if (q4k && extra_tcm_buffer && extra_tcm_buffer_size >= 4 * (size_t) n_cols * sizeof(float)) {
+                        tile = static_cast<float *>(extra_tcm_buffer);
+                    }
                     for (; ir1 + 4 <= src1_cur_end; ir1 += 4, a_grp += 4 * nbw1_m4) {
-                        gemm_kernel(a_pack_r4, b_blk_len, a_grp, src0_cur, b_col_zp, m4_c_tmp, 4, n_cols, b_k_blks,
+                        gemm_kernel(a_pack_r4, b_blk_len, a_grp, src0_cur, b_col_zp, tile, 4, n_cols, b_k_blks,
                                     n_cols);
                         for (int r = 0; r < 4; ++r) {
                             const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + r);
                             float * dst_row = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start;
-                            memcpy(dst_row, m4_c_tmp + r * n_cols, n_cols * sizeof(float));
+                            memcpy(dst_row, tile + r * n_cols, n_cols * sizeof(float));
                         }
                     }
                 }
