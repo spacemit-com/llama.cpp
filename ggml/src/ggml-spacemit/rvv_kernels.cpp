@@ -3304,6 +3304,28 @@ template <ggml_op op_type, typename T> void forward_binary(ggml::spacemit::conte
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    if constexpr (op_type == GGML_OP_MUL && std::is_same_v<T, float>) {
+        constexpr int64_t width = 2048;
+        constexpr size_t vl = 256;
+        if (ne00 == width && ne10 == 1 && nr == src1_rows && nr > nth && __riscv_vsetvlmax_e32m8() == vl &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+            for (int64_t r = ith; r < nr; r += nth) {
+                const auto * x = (const float *) src0->data + r * width;
+                auto * y = (float *) dst->data + r * width;
+                const float scale = ((const float *) src1->data)[r];
+                for (int i = 0; i < width; i += 2 * vl) {
+                    const auto x0 = __riscv_vle32_v_f32m8(x + i, vl);
+                    const auto x1 = __riscv_vle32_v_f32m8(x + i + vl, vl);
+                    const auto y0 = __riscv_vfmul_vf_f32m8(x0, scale, vl);
+                    const auto y1 = __riscv_vfmul_vf_f32m8(x1, scale, vl);
+                    __riscv_vse32_v_f32m8(y + i, y0, vl);
+                    __riscv_vse32_v_f32m8(y + i + vl, y1, vl);
+                }
+            }
+            return;
+        }
+    }
+
     auto compute_func_vv = [&](int64_t blk_len, int64_t r, T * src0_ptr, T * src1_ptr, T * dst_ptr) {
         int64_t idx = 0;
         if constexpr (op_type == GGML_OP_ADD) {
@@ -5143,6 +5165,75 @@ void forward_unary_strided_f32(ggml::spacemit::context & ctx, ggml_tensor * op) 
     }
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static inline vfloat32m4_t gate_exp_80(vfloat32m4_t x, size_t vl) {
+    const vfloat32m4_t r = __riscv_vfmv_v_f_f32m4(0x1.8p23f, vl);
+    const vfloat32m4_t z = __riscv_vfmacc_vf_f32m4(r, 0x1.715476p+0f, x, vl);
+    const vfloat32m4_t n = __riscv_vfsub_vv_f32m4(z, r, vl);
+    const vfloat32m4_t b =
+        __riscv_vfnmsac_vf_f32m4(__riscv_vfnmsac_vf_f32m4(x, 0x1.62e4p-1f, n, vl), 0x1.7f7d1cp-20f, n, vl);
+    const vuint32m4_t  e = __riscv_vsll_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(z), 23, vl);
+    const vfloat32m4_t k = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vadd_vx_u32m4(e, 0x3f800000, vl));
+    const vfloat32m4_t u = __riscv_vfmul_vv_f32m4(b, b, vl);
+    const vfloat32m4_t j = __riscv_vfmacc_vv_f32m4(
+        __riscv_vfmul_vf_f32m4(b, 0x1.ffffecp-1f, vl),
+        __riscv_vfmacc_vv_f32m4(
+            __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(0x1.fffdb6p-2f, vl), 0x1.555e66p-3f, b, vl),
+            __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(0x1.573e2ep-5f, vl), 0x1.0e4020p-7f, b, vl), u, vl),
+        u, vl);
+
+    return __riscv_vfmacc_vv_f32m4(k, j, k, vl);
+}
+
+static inline bool gate_rne() {
+    int frm;
+    asm volatile("frrm %0" : "=r"(frm));
+    return frm == 0;
+}
+
+static inline vfloat32m4_t gate_128(const float * src, bool silu, bool rne) {
+    constexpr size_t vl = 128;
+    const auto x = __riscv_vle32_v_f32m4(src, vl);
+    const auto mag = __riscv_vreinterpret_v_f32m4_u32m4(__riscv_vfabs_v_f32m4(x, vl));
+    // The quotient correction is used for 2^-22 <= |x| <= 80. The sigmoid includes zero.
+    const uint32_t low = silu ? UINT32_C(0x34800000) : 0;
+    const auto offset = __riscv_vsub_vx_u32m4(mag, low, vl);
+    const auto other = __riscv_vmsgtu_vx_u32m4_b8(offset, UINT32_C(0x42a00000) - low, vl);
+    if (!rne || __riscv_vfirst_m_b8(other, vl) >= 0) {
+        const auto lo = __riscv_vget_v_f32m4_f32m2(x, 0);
+        const auto hi = __riscv_vget_v_f32m4_f32m2(x, 1);
+        const auto el = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(lo, 64), 64);
+        const auto eh = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(hi, 64), 64);
+        auto exp = __riscv_vset_v_f32m2_f32m4(x, 0, el);
+        exp = __riscv_vset_v_f32m2_f32m4(exp, 1, eh);
+        const auto den = __riscv_vfadd_vf_f32m4(exp, 1.0f, vl);
+        return silu ? __riscv_vfdiv_vv_f32m4(x, den, vl) : __riscv_vfrdiv_vf_f32m4(den, 1.0f, vl);
+    }
+
+    const auto exp = gate_exp_80(__riscv_vfneg_v_f32m4(x, vl), vl);
+    const auto den = __riscv_vfadd_vf_f32m4(exp, 1.0f, vl);
+    const auto one = __riscv_vfmv_v_f_f32m4(1.0f, vl);
+    auto inv = __riscv_vfrec7_v_f32m4(den, vl);
+    for (int i = 0; i < (silu ? 2 : 3); ++i) {
+        const auto err = __riscv_vfnmsac_vv_f32m4(one, den, inv, vl);
+        inv = __riscv_vfmacc_vv_f32m4(inv, inv, err, vl);
+    }
+    if (!silu) {
+        // Correct the last significand below each power of two before rounding the quotient.
+        const auto bits = __riscv_vreinterpret_v_f32m4_u32m4(den);
+        const auto frac = __riscv_vsll_vx_u32m4(bits, 9, vl);
+        const auto edge = __riscv_vmseq_vx_u32m4_b8(frac, UINT32_C(0xfffffe00), vl);
+        const auto exact = __riscv_vrsub_vx_u32m4(bits, UINT32_C(0x7f000000), vl);
+        inv = __riscv_vreinterpret_v_u32m4_f32m4(
+            __riscv_vmerge_vvm_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(inv), exact, edge, vl));
+        return inv;
+    }
+    const auto q = __riscv_vfmul_vv_f32m4(x, inv, vl);
+    const auto residual = __riscv_vfnmsac_vv_f32m4(x, den, q, vl);
+    return __riscv_vfmacc_vv_f32m4(q, inv, residual, vl);
+}
+#endif
+
 void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;
@@ -5161,6 +5252,19 @@ void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const float * src_ptr = (const float *) src0->data;
     float *       dst_ptr = (float *) dst->data;
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    const int64_t tile = ne >= 4096 * ctx.nth ? 4096 : 128;
+    if (ne >= tile * ctx.nth && ne % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+        const bool rne = gate_rne();
+        for (int64_t base = tile * ctx.ith; base < ne; base += tile * ctx.nth) {
+            for (int64_t i = base; i < base + tile; i += 128) {
+                const auto act = gate_128(src_ptr + i, true, rne);
+                __riscv_vse32_v_f32m4(dst_ptr + i, act, 128);
+            }
+        }
+        return;
+    }
+#endif
     int64_t i = i0;
     while (i < i1) {
         const size_t     vl      = __riscv_vsetvl_e32m2(i1 - i);
@@ -5925,6 +6029,21 @@ void forward_glu_swiglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t e1      = MIN(e0 + dr, total);
     const int32_t swapped = ggml_get_op_params_i32(op, 1);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    const int64_t tile = total >= 4096 * ctx.nth ? 4096 : 128;
+    if (src1 && ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(op) &&
+        total >= tile * ctx.nth && total % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+        const bool rne = gate_rne();
+        for (int64_t base = tile * ctx.ith; base < total; base += tile * ctx.nth) {
+            for (int64_t i = base; i < base + tile; i += 128) {
+                const auto act = gate_128((const float *) src0->data + i, true, rne);
+                const auto g = __riscv_vle32_v_f32m4((const float *) src1->data + i, 128);
+                __riscv_vse32_v_f32m4((float *) op->data + i, __riscv_vfmul_vv_f32m4(act, g, 128), 128);
+            }
+        }
+        return;
+    }
+#endif
     int64_t e = e0;
     while (e < e1) {
         const int64_t r   = e / nc;
@@ -6065,10 +6184,33 @@ void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor *
     }
 }
 
+static inline vfloat32m2_t sigmoid_inverse(vfloat32m2_t den, size_t vl) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    // The largest significand below a power of two is a rounding boundary for the last correction.
+    const auto bits  = __riscv_vreinterpret_v_f32m2_u32m2(den);
+    const auto frac  = __riscv_vsll_vx_u32m2(bits, 9, vl);
+    const auto edge  = __riscv_vmseq_vx_u32m2_b16(frac, UINT32_C(0xfffffe00), vl);
+    const auto range = __riscv_vsub_vx_u32m2(bits, UINT32_C(0x3f800000), vl);
+    const auto other = __riscv_vmsgtu_vx_u32m2_b16(range, UINT32_C(0x3e000000), vl);
+    int frm;
+    asm volatile("frrm %0" : "=r"(frm));
+    if (frm == 0 && __riscv_vfirst_m_b16(__riscv_vmor_mm_b16(edge, other, vl), vl) < 0) {
+        const auto one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
+        auto inv = __riscv_vfrec7_v_f32m2(den, vl);
+        for (int i = 0; i < 3; ++i) {
+            const auto err = __riscv_vfnmsac_vv_f32m2(one, den, inv, vl);
+            inv = __riscv_vfmacc_vv_f32m2(inv, inv, err, vl);
+        }
+        return inv;
+    }
+#endif
+    return __riscv_vfrdiv_vf_f32m2(den, 1.0f, vl);
+}
+
 static inline vfloat32m2_t sigmoid_contiguous(const float * src, size_t vl) {
     const auto x = __riscv_vle32_v_f32m2(src, vl);
     const auto e = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
-    return __riscv_vfrdiv_vf_f32m2(__riscv_vfadd_vf_f32m2(e, 1.0f, vl), 1.0f, vl);
+    return sigmoid_inverse(__riscv_vfadd_vf_f32m2(e, 1.0f, vl), vl);
 }
 
 void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
@@ -6082,6 +6224,25 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
     const int64_t dr = (count + ctx.nth - 1) / ctx.nth;
     const int64_t end = std::min(count, dr * (ctx.ith + 1));
     const float scale = pre ? ggml_get_op_params_f32(dst, 0) : 0.0f;
+#if defined(RISCV64_SPACEMIT_IME2)
+    constexpr int64_t tile = 1024;
+    if (pre && n % 128 == 0 && count >= tile * ctx.nth && count % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+        const bool rne = gate_rne();
+        for (int64_t base = ctx.ith * tile; base < count; base += ctx.nth * tile) {
+            for (int64_t i = base; i < base + tile; i += 128) {
+                const int64_t off = i / n * 4 * n + i % n;
+                auto sum = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + off, 128), gate_128(y + off, false, rne), 128);
+                for (int j = 1; j < 4; ++j) {
+                    const int64_t k = off + j * n;
+                    const auto v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, 128), gate_128(y + k, false, rne), 128);
+                    sum = __riscv_vfadd_vv_f32m4(sum, v, 128);
+                }
+                __riscv_vse32_v_f32m4(out + i, __riscv_vfmul_vf_f32m4(sum, scale, 128), 128);
+            }
+        }
+        return;
+    }
+#endif
     for (int64_t i = ctx.ith * dr; i < end;) {
         const int64_t token = i / n;
         const int64_t off = token * 4 * n + i % n;
@@ -6115,60 +6276,94 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
     const int64_t n = post->ne[0];
     const size_t vl = __riscv_vsetvlmax_e32m8();
 
-    bool direct = ctx.shared.data && ctx.shared.size >= 6 * n * sizeof(float) && n % vl == 0;
-    const ggml_tensor * inputs[] = { post, post->src[0], post->src[2], w };
-    for (const ggml_tensor * t : inputs) {
-        direct = direct && !gdn_state_ranges_overlap(mul->data, ggml_nbytes(mul), t->data, ggml_nbytes(t));
-    }
-
-    // When MUL reuses earlier residual rows, assign both visits to the same worker in increasing token order.
+    const int64_t tokens = post->ne[2];
+    const auto overlaps = [](const void * data, size_t size, const ggml_tensor * t) {
+        return gdn_state_ranges_overlap(data, size, t->data, ggml_nbytes(t));
+    };
     const uintptr_t src = (uintptr_t) residual->data;
     const uintptr_t dst = (uintptr_t) mul->data;
-    const bool overlap = src != dst && gdn_state_ranges_overlap(mul->data, ggml_nbytes(mul), residual->data, ggml_nbytes(residual));
-    if (overlap) {
-        direct = direct && dst < src && (src - dst) % (ctx.nth * residual->nb[2]) == 0;
-    }
-    if (!direct) {
+    // An exact or whole worker-cycle shift reuses a row after its owner has read it.
+    const bool shifted = src != dst && !(dst < src && (src - dst) % (ctx.nth * residual->nb[2]) == 0);
+    const auto conflict = [&](const void * data, size_t bytes) {
+        return overlaps(data, bytes, post->src[0]) || overlaps(data, bytes, post->src[2]) ||
+               (shifted && overlaps(data, bytes, residual));
+    };
+    const size_t bytes = ggml_nbytes(mul);
+    const bool defer = conflict(mul->data, bytes);
+    const size_t needed = (defer ? 9 * n + 4 * tokens : 6 * n) * sizeof(float);
+    if (!ctx.shared.data || ctx.shared.size < needed || n % vl || overlaps(mul->data, bytes, post) || overlaps(mul->data, bytes, w)) {
         forward_hc_f32(ctx, post);
         ctx.sync();
         forward_rms_norm_mul_f32(ctx, rms, mul);
         return;
     }
 
-    const int64_t tokens = post->ne[2];
-    const int64_t per = (tokens + ctx.nth - 1) / ctx.nth;
-    const int64_t start = overlap ? ctx.ith : ctx.ith * per;
-    const int64_t end = overlap ? tokens : std::min(tokens, start + per);
-    const int64_t step = overlap ? ctx.nth : 1;
+    const bool stage = ctx.shared.size >= 9 * n * sizeof(float);
     const float eps = ggml_get_op_params_f32(rms, 0);
     const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
 
     float * tmp = (float *) ctx.shared.data;
-    float * weights = tmp + n;
+    float * weights = tmp + (stage ? 4 : 1) * n;
     float * block = weights + 4 * n;
-    memcpy(weights, w->data, 4 * n * sizeof(float));
-    for (int64_t token = start; token < end; token += step) {
-        memcpy(block, (const float *) post->src[0]->data + token * n, n * sizeof(float));
-        for (int j = 0; j < 4; ++j) {
-            const int64_t r = token * 4 + j;
-            const float * res   = (const float *) residual->data + r * n;
-            const float   gate  = ((const float *) post->src[2]->data)[r];
-            const float * gamma = weights + j * n;
-            float * h = (float *) post->data + r * n;
-            float * y = (float *) mul->data + r * n;
-            auto acc = __riscv_vfmv_v_f_f32m8(0.0f, vl);
-            for (int64_t i = 0; i < n; i += vl) {
-                const auto v = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(block + i, vl), gate, vl);
-                const auto x = __riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(res + i, vl), v, vl);
-                __riscv_vse32_v_f32m8(h + i, x, vl);
-                __riscv_vse32_v_f32m8(tmp + i, x, vl);
-                acc = __riscv_vfmacc_vv_f32m8_tu(acc, x, x, vl);
+    float * scales = defer ? block + n : nullptr;
+    auto delayed = [&](int64_t token) {
+        return defer && conflict((float *) mul->data + token * 4 * n, 4 * n * sizeof(float));
+    };
+    auto normalize = [&](const float * row, const float * gamma, float * y, float s) {
+        for (int64_t i = 0; i < n; i += vl) {
+            const auto x = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(row + i, vl), s, vl);
+            __riscv_vse32_v_f32m8(y + i, __riscv_vfmul_vv_f32m8(x, __riscv_vle32_v_f32m8(gamma + i, vl), vl), vl);
+        }
+    };
+    memcpy1d(weights, w->data, 4 * n * sizeof(float));
+    auto compute = [&](float * pending) __attribute__((always_inline)) {
+        for (int64_t token = ctx.ith; token < tokens; token += ctx.nth) {
+            const bool save = pending && delayed(token);
+            memcpy1d(block, (const float *) post->src[0]->data + token * n, n * sizeof(float));
+            for (int j = 0; j < 4; ++j) {
+                const int64_t r = token * 4 + j;
+                const float * res   = (const float *) residual->data + r * n;
+                const float   gate  = ((const float *) post->src[2]->data)[r];
+                const float * gamma = weights + j * n;
+                float * h = (float *) post->data + r * n;
+                float * y = (float *) mul->data + r * n;
+                float * row = stage ? tmp + j * n : tmp;
+                auto acc = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+                for (int64_t i = 0; i < n; i += vl) {
+                    const auto v = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(block + i, vl), gate, vl);
+                    const auto x = __riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(res + i, vl), v, vl);
+                    if (!stage) {
+                        __riscv_vse32_v_f32m8(h + i, x, vl);
+                    }
+                    __riscv_vse32_v_f32m8(row + i, x, vl);
+                    acc = __riscv_vfmacc_vv_f32m8_tu(acc, x, x, vl);
+                }
+                const float ss = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m8_f32m1(acc, zero, vl));
+                const float s = 1.0f / sqrtf(ss / n + eps);
+                if (save) {
+                    pending[r] = s;
+                } else {
+                    normalize(row, gamma, y, s);
+                }
             }
-            const float ss = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m8_f32m1(acc, zero, vl));
-            const float s = 1.0f / sqrtf(ss / n + eps);
-            for (int64_t i = 0; i < n; i += vl) {
-                const auto x = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(tmp + i, vl), s, vl);
-                __riscv_vse32_v_f32m8(y + i, __riscv_vfmul_vv_f32m8(x, __riscv_vle32_v_f32m8(gamma + i, vl), vl), vl);
+            if (stage) {
+                memcpy1d((float *) post->data + 4 * token * n, tmp, 4 * n * sizeof(float));
+            }
+        }
+    };
+    if (!defer) {
+        compute(nullptr);
+        return;
+    }
+    compute(scales);
+
+    // Only the normalized output can overwrite a live input. Reuse the saved scale and the required POST output.
+    ctx.sync();
+    for (int64_t token = ctx.ith; token < tokens; token += ctx.nth) {
+        if (delayed(token)) {
+            for (int j = 0; j < 4; ++j) {
+                const int64_t r = token * 4 + j;
+                normalize((const float *) post->data + r * n, weights + j * n, (float *) mul->data + r * n, scales[r]);
             }
         }
     }
@@ -6177,17 +6372,30 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
 void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * first, ggml_tensor * dst) {
     const int64_t n = dst->ne[0];
     const int64_t count = ggml_nelements(dst);
-    const int64_t dr = (count + ctx.nth - 1) / ctx.nth;
-    const int64_t end = std::min(count, dr * (ctx.ith + 1));
     const auto * src = (const float *) first->src[0]->data;
-    for (int64_t i = ctx.ith * dr; i < end;) {
-        const size_t vl = __riscv_vsetvl_e32m4(std::min(end - i, n - i % n));
-        const float * row = src + (i / n) * 8 * n + i % n;
+    auto * out = (float *) dst->data;
+    auto add = [](const float * row, float * out, int64_t n, size_t vl) {
         auto sum = __riscv_vle32_v_f32m4(row, vl);
         for (int j = 1; j < 8; ++j) {
             sum = __riscv_vfadd_vv_f32m4(sum, __riscv_vle32_v_f32m4(row + j * n, vl), vl);
         }
-        __riscv_vse32_v_f32m4((float *) dst->data + i, sum, vl);
+        __riscv_vse32_v_f32m4(out, sum, vl);
+    };
+    const int64_t rows = ggml_nrows(dst);
+    if (n == 2048 && rows >= ctx.nth && __riscv_vsetvlmax_e32m4() == 128) {
+        for (int64_t r = ctx.ith; r < rows; r += ctx.nth) {
+            for (int64_t j = 0; j < n; j += 128) {
+                add(src + r * 8 * n + j, out + r * n + j, n, 128);
+            }
+        }
+        return;
+    }
+    const int64_t dr = (count + ctx.nth - 1) / ctx.nth;
+    const int64_t end = std::min(count, dr * (ctx.ith + 1));
+    for (int64_t i = ctx.ith * dr; i < end;) {
+        const size_t vl = __riscv_vsetvl_e32m4(std::min(end - i, n - i % n));
+        const float * row = src + (i / n) * 8 * n + i % n;
+        add(row, out + i, n, vl);
         i += vl;
     }
 }
@@ -6195,7 +6403,7 @@ void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * 
 #if defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
 // Match the K3 scalar expf rounding used by the strided sigmoid. Reduce in units of
 // ln(2)/32, then scale the cubic by 2^(k/32) using the low five bits for the table.
-static inline vfloat32m2_t gated_sigmoid(const float * z, size_t vl) {
+static inline vfloat32m1_t gated_exp_32(vfloat32m1_t f) {
     static constexpr double pow2[32] = {
         0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
         0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
@@ -6206,6 +6414,29 @@ static inline vfloat32m2_t gated_sigmoid(const float * z, size_t vl) {
         0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
         0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
     };
+    constexpr size_t vl = 32;
+    constexpr double inv = -0x1.71547652b82fep+5;
+    constexpr double bias = 0x1.8p52;
+    const auto x = __riscv_vfwcvt_f_f_v_f64m2(f, vl);
+    const auto kd = __riscv_vfmacc_vf_f64m2(__riscv_vfmv_v_f_f64m2(bias, vl), inv, x, vl);
+    const auto k = __riscv_vreinterpret_v_f64m2_u64m2(kd);
+    const auto r = __riscv_vfmsac_vf_f64m2(__riscv_vfsub_vf_f64m2(kd, bias, vl), inv, x, vl);
+    const auto idx = __riscv_vand_vx_u64m2(k, 31, vl);
+    const auto table = __riscv_vle64_v_f64m2(pow2, 32);
+    const auto narrow = __riscv_vncvt_x_x_w_u16mf2(__riscv_vncvt_x_x_w_u32m1(idx, vl), vl);
+    const auto frac = __riscv_vrgatherei16_vv_f64m2(table, narrow, vl);
+    const auto exponent = __riscv_vsll_vx_u64m2(__riscv_vsrl_vx_u64m2(k, 5, vl), 52, vl);
+    const auto scale = __riscv_vreinterpret_v_u64m2_f64m2(
+        __riscv_vadd_vv_u64m2(__riscv_vreinterpret_v_f64m2_u64m2(frac), exponent, vl));
+    const auto high = __riscv_vfmacc_vf_f64m2(__riscv_vfmv_v_f_f64m2(0x1.ebfce50fac4f3p-13, vl),
+                                               0x1.c6af84b912394p-20, r, vl);
+    const auto low = __riscv_vfmacc_vf_f64m2(__riscv_vfmv_v_f_f64m2(1.0, vl), 0x1.62e42ff0c52d6p-6, r, vl);
+    const auto poly = __riscv_vfmacc_vv_f64m2(low, high, __riscv_vfmul_vv_f64m2(r, r, vl), vl);
+    const auto exp = __riscv_vfncvt_f_f_w_f32m1(__riscv_vfmul_vv_f64m2(scale, poly, vl), vl);
+    return exp;
+}
+
+static inline vfloat32m2_t gated_sigmoid(const float * z, size_t vl) {
     const auto f = __riscv_vle32_v_f32m2(z, vl);
     if (__riscv_vcpop_m_b16(__riscv_vmfle_vf_f32m2_b16(__riscv_vfabs_v_f32m2(f, vl), 80.0f, vl), vl) != vl) {
         float tmp[64];
@@ -6213,23 +6444,11 @@ static inline vfloat32m2_t gated_sigmoid(const float * z, size_t vl) {
         return __riscv_vle32_v_f32m2(tmp, vl);
     }
 
-    constexpr double inv = -0x1.71547652b82fep+5;
-    constexpr double bias = 0x1.8p52;
-    const auto x = __riscv_vfwcvt_f_f_v_f64m4(f, vl);
-    const auto kd = __riscv_vfmacc_vf_f64m4(__riscv_vfmv_v_f_f64m4(bias, vl), inv, x, vl);
-    const auto k = __riscv_vreinterpret_v_f64m4_u64m4(kd);
-    const auto r = __riscv_vfmsac_vf_f64m4(__riscv_vfsub_vf_f64m4(kd, bias, vl), inv, x, vl);
-    const auto idx = __riscv_vsll_vx_u64m4(__riscv_vand_vx_u64m4(k, 31, vl), 3, vl);
-    const auto frac = __riscv_vluxei64_v_f64m4(pow2, idx, vl);
-    const auto exponent = __riscv_vsll_vx_u64m4(__riscv_vsrl_vx_u64m4(k, 5, vl), 52, vl);
-    const auto scale = __riscv_vreinterpret_v_u64m4_f64m4(
-        __riscv_vadd_vv_u64m4(__riscv_vreinterpret_v_f64m4_u64m4(frac), exponent, vl));
-    const auto high = __riscv_vfmacc_vf_f64m4(__riscv_vfmv_v_f_f64m4(0x1.ebfce50fac4f3p-13, vl),
-                                               0x1.c6af84b912394p-20, r, vl);
-    const auto low = __riscv_vfmacc_vf_f64m4(__riscv_vfmv_v_f_f64m4(1.0, vl), 0x1.62e42ff0c52d6p-6, r, vl);
-    const auto poly = __riscv_vfmacc_vv_f64m4(low, high, __riscv_vfmul_vv_f64m4(r, r, vl), vl);
-    const auto exp = __riscv_vfncvt_f_f_w_f32m2(__riscv_vfmul_vv_f64m4(scale, poly, vl), vl);
-    return __riscv_vfrdiv_vf_f32m2(__riscv_vfadd_vf_f32m2(exp, 1.0f, vl), 1.0f, vl);
+    const auto lo = gated_exp_32(__riscv_vget_v_f32m2_f32m1(f, 0));
+    const auto hi = gated_exp_32(__riscv_vget_v_f32m2_f32m1(f, 1));
+    auto exp = __riscv_vset_v_f32m1_f32m2(f, 0, lo);
+    exp = __riscv_vset_v_f32m1_f32m2(exp, 1, hi);
+    return sigmoid_inverse(__riscv_vfadd_vf_f32m2(exp, 1.0f, vl), vl);
 }
 #endif
 
@@ -6245,19 +6464,25 @@ void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rm
         const bool contiguous = ggml_is_contiguous(z);
         const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
         const auto weight = __riscv_vle32_v_f32m4(w, 128);
-        for (int64_t row = ctx.ith * rows; row < (ctx.ith + 1) * rows; ++row) {
-            const auto v = __riscv_vle32_v_f32m4(x + row * 128, 128);
-            const auto ss = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, 128), zero, 128);
-            const float s = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(ss) / 128 + eps);
-            const auto y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, s, 128), weight, 128);
-            const int64_t p = row / z->ne[1];
-            const auto * g = (const float *) ((const char *) z->data + (row % z->ne[1]) * z->nb[1] +
-                                              (p % z->ne[2]) * z->nb[2] + (p / z->ne[2]) * z->nb[3]);
-            float * out = (float *) dst->data + row * 128;
-            const auto a = __riscv_vget_v_f32m4_f32m2(y, 0);
-            const auto b = __riscv_vget_v_f32m4_f32m2(y, 1);
-            __riscv_vse32_v_f32m2(out, __riscv_vfmul_vv_f32m2(a, (contiguous ? sigmoid_contiguous(g, 64) : gated_sigmoid(g, 64)), 64), 64);
-            __riscv_vse32_v_f32m2(out + 64, __riscv_vfmul_vv_f32m2(b, (contiguous ? sigmoid_contiguous(g + 64, 64) : gated_sigmoid(g + 64, 64)), 64), 64);
+        // Distribute complete groups of 32 rows cyclically to balance strided gate reads.
+        const int64_t tile = !contiguous && rows % 32 == 0 ? 32 : rows;
+        for (int64_t first = ctx.ith * tile; first < rows * ctx.nth; first += tile * ctx.nth) {
+            for (int64_t row = first; row < first + tile; ++row) {
+                const int64_t p = row / z->ne[1];
+                const auto * g = (const float *) ((const char *) z->data + (row % z->ne[1]) * z->nb[1] +
+                                                  (p % z->ne[2]) * z->nb[2] + (p / z->ne[2]) * z->nb[3]);
+                float * out = (float *) dst->data + row * 128;
+                const auto lo = contiguous ? sigmoid_contiguous(g, 64) : gated_sigmoid(g, 64);
+                const auto hi = contiguous ? sigmoid_contiguous(g + 64, 64) : gated_sigmoid(g + 64, 64);
+                const auto v = __riscv_vle32_v_f32m4(x + row * 128, 128);
+                const auto ss = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, 128), zero, 128);
+                const float s = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(ss) / 128 + eps);
+                const auto y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, s, 128), weight, 128);
+                const auto a = __riscv_vget_v_f32m4_f32m2(y, 0);
+                const auto b = __riscv_vget_v_f32m4_f32m2(y, 1);
+                __riscv_vse32_v_f32m2(out, __riscv_vfmul_vv_f32m2(a, lo, 64), 64);
+                __riscv_vse32_v_f32m2(out + 64, __riscv_vfmul_vv_f32m2(b, hi, 64), 64);
+            }
         }
         return;
     }

@@ -148,6 +148,26 @@ void forward_argsort_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const int64_t i3 = i / (src0->ne[1] * src0->ne[2]);
         const float * x  = (const float *) ((const char *) src0->data + i1 * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
         int32_t *     y  = (int32_t *) ((char *) op->data + i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+        if (nr > 1 && ne0 == 256 && order == GGML_SORT_ORDER_DESC && __riscv_vlenb() == 128) {
+            const auto scores = __riscv_vle32_v_f32m8(x, 256);
+            const auto equal  = __riscv_vmfeq_vf_f32m8_b4(scores, x[0], 256);
+            if (__riscv_vcpop_m_b4(equal, 256) == 1) {
+                int total = 0;
+                for (int i = 0; i < 256; i += 2) {
+                    const int r0 = __riscv_vcpop_m_b4(__riscv_vmfgt_vf_f32m8_b4(scores, x[i], 256), 256);
+                    const int r1 = __riscv_vcpop_m_b4(__riscv_vmfgt_vf_f32m8_b4(scores, x[i + 1], 256), 256);
+                    total += r0 + r1;
+                    y[r0] = i;
+                    y[r1] = i + 1;
+                }
+                // Every unordered pair contributes one rank count unless tied or unordered by NaN.
+                if (total == 256 * 255 / 2) {
+                    continue;
+                }
+            }
+        }
+#endif
         for (int64_t j = 0; j < ne0; j++) {
             y[j] = (int32_t) j;
         }
