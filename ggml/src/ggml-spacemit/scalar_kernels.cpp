@@ -519,6 +519,164 @@ __attribute__((noinline)) static void mul_mat_bf16_blocked_dot(
     }
 }
 
+static __attribute__((noinline)) void mul_mat_bf16_4x32(
+        int64_t k, const float * GGML_RESTRICT packed, const float * rhs, float * const out[4]) {
+    constexpr size_t vl = 32;
+    auto sum0 = __riscv_vfmv_v_f_f64m2(0.0, vl);
+    auto sum1 = sum0;
+    auto sum2 = sum0;
+    auto sum3 = sum0;
+    for (int64_t i = 0; i < k; i += 4) {
+        const auto w0 = __riscv_vle32_v_f32m1(packed + (i + 0) * vl, vl);
+        const auto w1 = __riscv_vle32_v_f32m1(packed + (i + 1) * vl, vl);
+        const auto w2 = __riscv_vle32_v_f32m1(packed + (i + 2) * vl, vl);
+        const auto w3 = __riscv_vle32_v_f32m1(packed + (i + 3) * vl, vl);
+        auto step = [&](vfloat32m1_t w, int64_t j) {
+            sum0 = __riscv_vfwmacc_vf_f64m2(sum0, rhs[j], w, vl);
+            sum1 = __riscv_vfwmacc_vf_f64m2(sum1, rhs[k + j], w, vl);
+            sum2 = __riscv_vfwmacc_vf_f64m2(sum2, rhs[2 * k + j], w, vl);
+            sum3 = __riscv_vfwmacc_vf_f64m2(sum3, rhs[3 * k + j], w, vl);
+        };
+        step(w0, i);
+        step(w1, i + 1);
+        step(w2, i + 2);
+        step(w3, i + 3);
+    }
+    __riscv_vse32_v_f32m1(out[0], __riscv_vfncvt_f_f_w_f32m1(sum0, vl), vl);
+    __riscv_vse32_v_f32m1(out[1], __riscv_vfncvt_f_f_w_f32m1(sum1, vl), vl);
+    __riscv_vse32_v_f32m1(out[2], __riscv_vfncvt_f_f_w_f32m1(sum2, vl), vl);
+    __riscv_vse32_v_f32m1(out[3], __riscv_vfncvt_f_f_w_f32m1(sum3, vl), vl);
+}
+
+// Process eight tokens against 32 weights at once. Each output retains its own
+// F64 accumulator and consumes the four successive K rows in order.
+static __attribute__((noinline)) void mul_mat_bf16_8x32(
+        size_t k, const float * w, const float * rhs, float * out, size_t stride) {
+    const float * a0 = rhs;
+    const float * a1 = rhs + 1 * k;
+    const float * a2 = rhs + 2 * k;
+    const float * a3 = rhs + 3 * k;
+    const float * a4 = rhs + 4 * k;
+    const float * a5 = rhs + 5 * k;
+    const float * a6 = rhs + 6 * k;
+    const float * a7 = rhs + 7 * k;
+    asm volatile(
+            "vsetvli         t0, zero, e32, m8, ta, ma  \n\t"
+            "vmv.v.i         v16, 0                     \n\t"
+            "vmv.v.i         v24, 0                     \n\t"
+            "vsetvli         t0, zero, e32, m1, ta, ma  \n\t"
+            ".align          4                          \n\t"
+            "1:                                         \n\t"
+            "vl4r.v          v0, (%[w])                 \n\t"
+            "addi            %[w], %[w], 512            \n\t"
+            "flw             ft0, 0(%[a0])              \n\t"
+            "flw             ft1, 0(%[a1])              \n\t"
+            "flw             ft2, 0(%[a2])              \n\t"
+            "vfwmacc.vf      v16, ft0, v0               \n\t"
+            "flw             ft3, 0(%[a3])              \n\t"
+            "vfwmacc.vf      v18, ft1, v0               \n\t"
+            "flw             ft4, 0(%[a4])              \n\t"
+            "vfwmacc.vf      v20, ft2, v0               \n\t"
+            "flw             ft5, 0(%[a5])              \n\t"
+            "vfwmacc.vf      v22, ft3, v0               \n\t"
+            "flw             ft6, 0(%[a6])              \n\t"
+            "vfwmacc.vf      v24, ft4, v0               \n\t"
+            "flw             ft7, 0(%[a7])              \n\t"
+            "vfwmacc.vf      v26, ft5, v0               \n\t"
+            "flw             ft8, 4(%[a0])              \n\t"
+            "vfwmacc.vf      v28, ft6, v0               \n\t"
+            "flw             ft9, 4(%[a1])              \n\t"
+            "vfwmacc.vf      v30, ft7, v0               \n\t"
+            "flw             ft10, 4(%[a2])             \n\t"
+            "vfwmacc.vf      v16, ft8, v1               \n\t"
+            "flw             ft11, 4(%[a3])             \n\t"
+            "vfwmacc.vf      v18, ft9, v1               \n\t"
+            "flw             fa0, 4(%[a4])              \n\t"
+            "vfwmacc.vf      v20, ft10, v1              \n\t"
+            "flw             fa1, 4(%[a5])              \n\t"
+            "vfwmacc.vf      v22, ft11, v1              \n\t"
+            "flw             fa2, 4(%[a6])              \n\t"
+            "vfwmacc.vf      v24, fa0, v1               \n\t"
+            "flw             fa3, 4(%[a7])              \n\t"
+            "vfwmacc.vf      v26, fa1, v1               \n\t"
+            "flw             fa4, 8(%[a0])              \n\t"
+            "vfwmacc.vf      v28, fa2, v1               \n\t"
+            "flw             fa5, 8(%[a1])              \n\t"
+            "vfwmacc.vf      v30, fa3, v1               \n\t"
+            "flw             fa6, 8(%[a2])              \n\t"
+            "vfwmacc.vf      v16, fa4, v2               \n\t"
+            "flw             fa7, 8(%[a3])              \n\t"
+            "vfwmacc.vf      v18, fa5, v2               \n\t"
+            "flw             fs0, 8(%[a4])              \n\t"
+            "vfwmacc.vf      v20, fa6, v2               \n\t"
+            "flw             fs1, 8(%[a5])              \n\t"
+            "vfwmacc.vf      v22, fa7, v2               \n\t"
+            "flw             fs2, 8(%[a6])              \n\t"
+            "vfwmacc.vf      v24, fs0, v2               \n\t"
+            "flw             fs3, 8(%[a7])              \n\t"
+            "vfwmacc.vf      v26, fs1, v2               \n\t"
+            "flw             ft0, 12(%[a0])             \n\t"
+            "vfwmacc.vf      v28, fs2, v2               \n\t"
+            "flw             ft1, 12(%[a1])             \n\t"
+            "vfwmacc.vf      v30, fs3, v2               \n\t"
+            "flw             ft2, 12(%[a2])             \n\t"
+            "vfwmacc.vf      v16, ft0, v3               \n\t"
+            "flw             ft3, 12(%[a3])             \n\t"
+            "vfwmacc.vf      v18, ft1, v3               \n\t"
+            "flw             ft4, 12(%[a4])             \n\t"
+            "vfwmacc.vf      v20, ft2, v3               \n\t"
+            "flw             ft5, 12(%[a5])             \n\t"
+            "vfwmacc.vf      v22, ft3, v3               \n\t"
+            "flw             ft6, 12(%[a6])             \n\t"
+            "vfwmacc.vf      v24, ft4, v3               \n\t"
+            "flw             ft7, 12(%[a7])             \n\t"
+            "vfwmacc.vf      v26, ft5, v3               \n\t"
+            "vfwmacc.vf      v28, ft6, v3               \n\t"
+            "vfwmacc.vf      v30, ft7, v3               \n\t"
+            "addi            %[a0], %[a0], 16           \n\t"
+            "addi            %[a1], %[a1], 16           \n\t"
+            "addi            %[a2], %[a2], 16           \n\t"
+            "addi            %[a3], %[a3], 16           \n\t"
+            "addi            %[a4], %[a4], 16           \n\t"
+            "addi            %[a5], %[a5], 16           \n\t"
+            "addi            %[a6], %[a6], 16           \n\t"
+            "addi            %[a7], %[a7], 16           \n\t"
+            "addi            %[k], %[k], -4             \n\t"
+            "bnez            %[k], 1b                   \n\t"
+            "vfncvt.f.f.w    v16, v16                   \n\t"
+            "vfncvt.f.f.w    v18, v18                   \n\t"
+            "vfncvt.f.f.w    v20, v20                   \n\t"
+            "vfncvt.f.f.w    v22, v22                   \n\t"
+            "vfncvt.f.f.w    v24, v24                   \n\t"
+            "vfncvt.f.f.w    v26, v26                   \n\t"
+            "vfncvt.f.f.w    v28, v28                   \n\t"
+            "vfncvt.f.f.w    v30, v30                   \n\t"
+            "vse32.v         v16, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v18, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v20, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v22, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v24, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v26, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v28, (%[out])              \n\t"
+            "add             %[out], %[out], %[stride]  \n\t"
+            "vse32.v         v30, (%[out])              \n\t"
+        : [k] "+&r"(k), [w] "+&r"(w), [out] "+&r"(out),
+          [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3),
+          [a4] "+&r"(a4), [a5] "+&r"(a5), [a6] "+&r"(a6), [a7] "+&r"(a7)
+        : [stride] "r"(stride)
+        : "t0", "memory", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11",
+          "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "fs0", "fs1", "fs2", "fs3",
+          "v0", "v1", "v2", "v3", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+
+
 static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_tensor * dst,
                                          const uint16_t * repacked, size_t pitch) {
     const ggml_tensor * src0 = dst->src[0];
@@ -572,7 +730,20 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
         for (int64_t r = first; widen && r < end; ++r) {
             widen = bf16_widen_safe(reinterpret_cast<const float *>(rhs_batch + r * src1->nb[1]), k);
         }
-        for (int64_t token = first; token < end; token += 4) {
+        // Stage the original F32 rows after the packed weights in worker-local TCM.
+        const bool unroll = widen && vl == channels && k % 4 == 0 && src1->nb[1] == (size_t) k * sizeof(float) &&
+                            ctx.shared.data && scratch_stride + 4 * src1->nb[1] <= ctx.shared.size;
+        int64_t token = first;
+        if (unroll && k == 2048 && scratch_stride + 8 * src1->nb[1] <= ctx.shared.size) {
+            for (; token + 8 <= end; token += 8) {
+                const auto * rows = reinterpret_cast<const float *>(rhs_batch + token * src1->nb[1]);
+                auto *       out  = reinterpret_cast<float *>(out_batch + token * dst->nb[1]);
+                float * staged = packed + k * channels;
+                rvv::memcpy1d(staged, rows, 8 * src1->nb[1]);
+                mul_mat_bf16_8x32(k, packed, staged, out, dst->nb[1]);
+            }
+        }
+        for (; token < end; token += 4) {
             const int nr = std::min<int64_t>(4, src1->ne[1] - token);
             const float * rows[4] = {};
             float * out[4] = {};
@@ -582,7 +753,11 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
             }
             switch (nr) {
                 case 4:
-                    if (widen) {
+                    if (unroll) {
+                        float * staged = packed + k * channels;
+                        rvv::memcpy1d(staged, rows[0], 4 * src1->nb[1]);
+                        mul_mat_bf16_4x32(k, packed, staged, out);
+                    } else if (widen) {
                         mul_mat_bf16_blocked_dot<4, true>(k, vl, packed, rows, out);
                     } else {
                         mul_mat_bf16_blocked_dot<4>(k, vl, packed, rows, out);
