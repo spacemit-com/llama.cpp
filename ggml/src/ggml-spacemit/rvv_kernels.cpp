@@ -3811,6 +3811,15 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
     const int cr0 = dc * cols_ith;
     const int cr1 = MIN(cr0 + dc, nc);
 
+    if (nr > 1 && ne00 >= 128 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        for (int64_t i = ir0; i < ir1; ++i) {
+            auto * row = static_cast<char *>(dst->data) + i * nb1;
+            memcpy1d(row, static_cast<const char *>(src0->data) + i * ne00 * sizeof(T), ne00 * sizeof(T));
+            memcpy1d(row + ne00 * sizeof(T), static_cast<const char *>(src1->data) + i * ne10 * sizeof(T), ne10 * sizeof(T));
+        }
+        return;
+    }
+
     int64_t o[4] = { 0, 0, 0, 0 };
     o[dim]       = src0->ne[dim];
     const T * x;
@@ -5430,6 +5439,49 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t r0 = ith * dr;
     const int64_t r1 = MIN(r0 + dr, nr);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (K == 4 && M == 1 && ne02 == bn2 && ne03 == bn3 && __riscv_vlenb() == 128 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        // The A100 reduction adds adjacent pairs first. Narrowing shifts select the two FP32 lanes without conversion.
+        auto dot = [](const float * x, vfloat32m8_t w, float * y, size_t vl) {
+            const auto p = __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(x, 4 * vl), w, 4 * vl);
+            const auto pairs = __riscv_vreinterpret_v_u32m8_u64m8(__riscv_vreinterpret_v_f32m8_u32m8(p));
+            const auto even = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vnsrl_wx_u32m4(pairs,  0, 2 * vl));
+            const auto odd  = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vnsrl_wx_u32m4(pairs, 32, 2 * vl));
+            const auto sums = __riscv_vfadd_vv_f32m4(even, odd, 2 * vl);
+            const auto half = __riscv_vreinterpret_v_u32m4_u64m4(__riscv_vreinterpret_v_f32m4_u32m4(sums));
+            const auto lo = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vnsrl_wx_u32m2(half,  0, vl));
+            const auto hi = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vnsrl_wx_u32m2(half, 32, vl));
+            const auto sum = __riscv_vfadd_vv_f32m2(lo, hi, vl);
+            __riscv_vse32_v_f32m2(y, __riscv_vfadd_vf_f32m2(sum, 0.0f, vl), vl);
+        };
+        const auto * w = static_cast<const _Float16 *>(src0->data);
+        const auto * x = static_cast<const float *>(src1->data);
+        auto * y = static_cast<float *>(dst->data);
+        if (N == 1) {
+            for (int64_t r = r0; r < r1;) {
+                const size_t vl = __riscv_vsetvl_e32m2(r1 - r);
+                const auto weights = __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(w + r * 4, 4 * vl), 4 * vl);
+                dot(x + r * 4, weights, y + r, vl);
+                r += vl;
+            }
+        } else {
+            for (int64_t r = r0; r < r1; ++r) {
+                uint64_t packed;
+                memcpy(&packed, w + 4 * r, sizeof(packed));
+                const auto lanes = __riscv_vreinterpret_v_u64m4_u16m4(__riscv_vmv_v_x_u64m4(packed, 64));
+                const auto weights = __riscv_vfwcvt_f_f_v_f32m8(__riscv_vreinterpret_v_u16m4_f16m4(lanes), 256);
+                for (int64_t i = 0; i < N;) {
+                    const size_t vl = __riscv_vsetvl_e32m2(N - i);
+                    dot(x + (r * N + i) * 4, weights, y + r * N + i, vl);
+                    i += vl;
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t i3 = r / (M * bn2);
         const int64_t i2 = (r - i3 * M * bn2) / M;
@@ -5475,6 +5527,66 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
 // General stride-aware contiguous copy for F32/F16.
 // src0 may be non-contiguous; dst is always contiguous.
 // Parallel over elements across ctx.nth cores.
+// Convert a 2D transposed view to dense rows. Strided stores target private TCM,
+// so both the source reads and the final writes run along contiguous memory.
+static bool copy_transposed_rows(ggml::spacemit::context & ctx, const ggml_tensor * src, ggml_tensor * dst,
+                                 int64_t prefix, int64_t begin, int64_t end) {
+    constexpr int64_t row_tile = 32;
+    constexpr int64_t col_tile = 512;
+    if (!ctx.shared.data || dst->ne[0] != prefix + src->ne[0] || src->ne[0] < 64 ||
+        src->ne[0] % 8 != 0 || src->ne[1] < 32 || src->ne[1] != dst->ne[1] ||
+        src->ne[2] != 1 || src->ne[3] != 1 || src->nb[1] != sizeof(uint32_t) ||
+        src->nb[0] < (size_t) src->ne[1] * sizeof(uint32_t) || src->nb[0] % sizeof(uint32_t) != 0) {
+        return false;
+    }
+    const int64_t stride = src->nb[0] / sizeof(uint32_t);
+    const int64_t width  = dst->ne[0];
+    const int64_t pitch  = prefix ? width : col_tile;
+    if ((prefix && src->ne[0] > col_tile) || (size_t) pitch > ctx.shared.size / (row_tile * sizeof(uint32_t))) {
+        return false;
+    }
+
+    const auto * x = static_cast<const uint32_t *>(src->data);
+    auto *       y = static_cast<uint32_t *>(dst->data);
+    auto *       tmp = static_cast<uint32_t *>(ctx.shared.data);
+    for (int64_t row = begin; row < end; row += row_tile) {
+        const int64_t rows = std::min(row_tile, end - row);
+        for (int64_t col = 0; col < src->ne[0]; col += col_tile) {
+            const int64_t cols  = std::min(col_tile, src->ne[0] - col);
+            uint32_t *    block = tmp + prefix;
+            for (int64_t r = 0; r < rows;) {
+                const size_t vl = __riscv_vsetvl_e32m1(rows - r);
+                for (int64_t j = 0; j < cols; j += 8) {
+                    const uint32_t * p = x + (col + j) * stride + row + r;
+                    vuint32m1x8_t    v = {};
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 0, __riscv_vle32_v_u32m1(p, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 1, __riscv_vle32_v_u32m1(p + 1 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 2, __riscv_vle32_v_u32m1(p + 2 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 3, __riscv_vle32_v_u32m1(p + 3 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 4, __riscv_vle32_v_u32m1(p + 4 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 5, __riscv_vle32_v_u32m1(p + 5 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 6, __riscv_vle32_v_u32m1(p + 6 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 7, __riscv_vle32_v_u32m1(p + 7 * stride, vl));
+                    __riscv_vssseg8e32_v_u32m1x8(block + r * pitch + j, pitch * sizeof(uint32_t), v, vl);
+                }
+                r += vl;
+            }
+            if (prefix) {
+                const auto * state = static_cast<const char *>(dst->src[0]->data);
+                for (int64_t i = 0; i < rows; ++i) {
+                    memcpy1d(tmp + i * pitch, state + (row + i) * dst->src[0]->nb[1], prefix * sizeof(uint32_t));
+                }
+                memcpy1d(y + row * width, tmp, rows * width * sizeof(uint32_t));
+            } else {
+                for (int64_t i = 0; i < rows; ++i) {
+                    memcpy1d(y + (row + i) * width + col, tmp + i * pitch, cols * sizeof(uint32_t));
+                }
+            }
+        }
+    }
+    return true;
+}
+
 template <typename T>
 void forward_cont_general(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
@@ -5492,6 +5604,11 @@ void forward_cont_general(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t r0    = dr * ith;
     const int64_t r1    = MIN(r0 + dr, nr);
     const size_t row_size = (size_t) src0->ne[0] * sizeof(T);
+
+    if (sizeof(T) == sizeof(uint32_t) && ggml_are_same_shape(src0, dst) &&
+        copy_transposed_rows(ctx, src0, dst, 0, r0, r1)) {
+        return;
+    }
 
     // Match ggml-cpu's fast duplicate path: when the source row itself is
     // contiguous, copy complete rows instead of doing per-element index math.
@@ -6465,6 +6582,11 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
     const int64_t dc = (ne1 + (int64_t) ctx.nth - 1) / (int64_t) ctx.nth;
     const int64_t c0 = dc * (int64_t) ctx.ith;
     const int64_t c1 = std::min(c0 + dc, ne1);
+
+    if (col0 == 0 && ne00 > 0 && nb01 >= (size_t) ne00 * sizeof(float) && ggml_is_contiguous(op) &&
+        copy_transposed_rows(ctx, src1, op, ne00, c0, c1)) {
+        return true;
+    }
 
     // The existing channel-vectorized copy scatters each token over many dst
     // cache lines. Instead transpose small channel/token tiles: a vector loads
