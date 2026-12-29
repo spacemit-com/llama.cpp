@@ -1795,6 +1795,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cvec             (params.cvec),
     loras            (params.loras),
     mctx             (params.mctx),
+    mctx_ime2_fa     (params.mctx_ime2_fa),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
@@ -2187,6 +2188,55 @@ llm_graph_qkv llm_graph_context::build_qkv(
     return { Qcur, Kcur, Vcur };
 }
 
+ggml_tensor * llm_graph_context::build_fa_packed_q(
+        ggml_tensor * cur,
+        ggml_tensor * norm,
+        ggml_tensor * pos,
+        const llama_rope_params & rope,
+        float packed_scale,
+        float eps,
+        int il) const {
+    GGML_UNUSED(il);
+    GGML_ASSERT(cur && pos);
+    const int64_t depth  = cur->ne[0];
+    const int64_t heads  = cur->ne[1];
+    const int64_t tokens = cur->ne[2];
+    GGML_ASSERT(cur->ne[3] == 1 && depth % 8 == 0);
+    const int64_t panels = (tokens + 15) / 16;
+    const int64_t dense_elems = depth * heads * tokens;
+    const int64_t packed_elems = depth * heads * panels * 16;
+    ggml_tensor * storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems + packed_elems);
+    ggml_tensor * view = ggml_view_3d(ctx0, storage, depth, heads, tokens,
+        depth * sizeof(ggml_fp16_t), depth * heads * sizeof(ggml_fp16_t), 0);
+    ggml_tensor * result = ggml_view_3d(ctx0, storage, depth, heads, tokens,
+        depth * sizeof(ggml_fp16_t), depth * heads * sizeof(ggml_fp16_t), 0);
+    result->op = GGML_OP_CPY;
+    result->src[0] = cur;
+    result->src[1] = view;
+    result->src[2] = norm;
+    result->src[3] = pos;
+    result->src[4] = rope.factors;
+    const int32_t magic = GGML_SPACEMIT_FA_PACKED_Q_MAGIC;
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_PARAM, &magic, sizeof(magic));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_SCALE_PARAM, &packed_scale, sizeof(packed_scale));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_EPS_PARAM, &eps, sizeof(eps));
+    auto set_i32 = [&](int index, int32_t value) {
+        memcpy(result->op_params + index, &value, sizeof(value));
+    };
+    set_i32(GGML_SPACEMIT_FA_PACKED_Q_N_DIMS_PARAM, rope.n_rot);
+    set_i32(GGML_SPACEMIT_FA_PACKED_Q_MODE_PARAM, rope.type);
+    set_i32(GGML_SPACEMIT_FA_PACKED_Q_N_CTX_ORIG_PARAM, rope.n_ctx_orig);
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_FREQ_BASE_PARAM, &rope.freq_base, sizeof(rope.freq_base));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_FREQ_SCALE_PARAM, &rope.freq_scale, sizeof(rope.freq_scale));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_EXT_FACTOR_PARAM, &rope.ext_factor, sizeof(rope.ext_factor));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_ATTN_FACTOR_PARAM, &rope.attn_factor, sizeof(rope.attn_factor));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_BETA_FAST_PARAM, &rope.beta_fast, sizeof(rope.beta_fast));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_BETA_SLOW_PARAM, &rope.beta_slow, sizeof(rope.beta_slow));
+    memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_Q_SECTIONS_PARAM,
+           hparams.rope_sections.data(), sizeof(int32_t) * 4);
+    return result;
+}
+
 ggml_tensor * llm_graph_context::build_fa_packed_k(
         ggml_tensor * cur,
         ggml_tensor * norm,
@@ -2194,9 +2244,10 @@ ggml_tensor * llm_graph_context::build_fa_packed_k(
         const llama_rope_params & rope,
         float eps,
         int il,
-        bool produce_packed) const {
+        bool produce_packed,
+        bool use_packed_cache) const {
     GGML_UNUSED(il);
-    GGML_ASSERT(cur && norm && pos);
+    GGML_ASSERT(cur && pos);
     const int64_t depth  = cur->ne[0];
     const int64_t heads  = cur->ne[1];
     const int64_t tokens = cur->ne[2];
@@ -2231,13 +2282,27 @@ ggml_tensor * llm_graph_context::build_fa_packed_k(
     const int32_t produce_packed_i32 = produce_packed ? 1 : 0;
     memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_K_PACKED_PARAM,
            &produce_packed_i32, sizeof(produce_packed_i32));
+    if (use_packed_cache) {
+        GGML_ASSERT(mctx && produce_packed);
+        ggml_tensor * k_cache = mctx->get_k_packed(ctx0, il);
+        GGML_ASSERT(k_cache && k_cache->type == GGML_TYPE_F16 &&
+                    k_cache->ne[0] == depth && k_cache->ne[2] == heads);
+        const uint32_t offset = mctx->get_packed_kv_offset();
+        GGML_ASSERT((uint64_t) offset + tokens <= (uint64_t) k_cache->ne[1]);
+        result->src[5] = k_cache;
+        result->src[6] = ggml_view_3d(ctx0, k_cache, depth, tokens, heads,
+                (size_t) depth * sizeof(ggml_fp16_t),
+                k_cache->nb[2],
+                (size_t) offset * depth * sizeof(ggml_fp16_t));
+    }
     return result;
 }
 
 ggml_tensor * llm_graph_context::build_fa_packed_v(
         ggml_tensor * cur,
         int il,
-        bool produce_packed) const {
+        bool produce_packed,
+        bool use_packed_cache) const {
     GGML_UNUSED(il);
     GGML_ASSERT(cur);
     const int64_t depth  = cur->ne[0];
@@ -2256,6 +2321,22 @@ ggml_tensor * llm_graph_context::build_fa_packed_v(
     const int32_t produce_packed_i32 = produce_packed ? 1 : 0;
     memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_V_PACKED_PARAM,
            &produce_packed_i32, sizeof(produce_packed_i32));
+    if (use_packed_cache) {
+        GGML_ASSERT(mctx && produce_packed);
+        ggml_tensor * v_cache = mctx->get_v_packed(ctx0, il);
+        GGML_ASSERT(v_cache && v_cache->type == GGML_TYPE_F16 &&
+                    v_cache->ne[0] == depth && v_cache->ne[2] == heads);
+        const uint32_t offset = mctx->get_packed_kv_offset();
+        GGML_ASSERT((uint64_t) offset + tokens <= (uint64_t) v_cache->ne[1]);
+        result->src[5] = v_cache;
+        result->src[6] = ggml_view_3d(ctx0, v_cache, depth, tokens, heads,
+                (size_t) depth * sizeof(ggml_fp16_t),
+                v_cache->nb[2],
+                (size_t) offset * depth * sizeof(ggml_fp16_t));
+        const int32_t cache_offset = (int32_t) offset;
+        memcpy(result->op_params + GGML_SPACEMIT_FA_PACKED_V_CACHE_OFFSET_PARAM,
+               &cache_offset, sizeof(cache_offset));
+    }
     return result;
 }
 
@@ -3379,12 +3460,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
-        if (direct_fused_kv && cur->src[8] && cur->src[9]) {
+        if (mctx_ime2_fa && direct_fused_kv && cur->src[8] && cur->src[9]) {
             const int32_t direct = 1;
             memcpy(cur->op_params + GGML_SPACEMIT_FA_PACKED_KV_DIRECT_PARAM,
                    &direct, sizeof(direct));
         }
-
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
@@ -3674,7 +3754,7 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        {
+        if (!mctx_cur->is_packed_kv_prefill()) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
@@ -3694,7 +3774,8 @@ ggml_tensor * llm_graph_context::build_attn(
         llama_find_fa_packed_producer(k_cur, GGML_SPACEMIT_FA_PACKED_K_PARAM, GGML_SPACEMIT_FA_PACKED_K_MAGIC) : nullptr;
     ggml_tensor * v_packed = packed_kv_enabled ?
         llama_find_fa_packed_producer(v_cur, GGML_SPACEMIT_FA_PACKED_V_PARAM, GGML_SPACEMIT_FA_PACKED_V_MAGIC) : nullptr;
-    const bool direct_fused_kv = packed_kv_enabled && mctx_cur->is_initial_prefill();
+    const bool direct_fused_kv = packed_kv_enabled &&
+        (mctx_cur->is_initial_prefill() || mctx_cur->is_packed_kv_prefill());
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_packed, v_packed, direct_fused_kv);
     cb(cur, "kqv_out", il);

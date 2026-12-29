@@ -892,6 +892,9 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     bool                           mctx_initial_prefill = false;
+    bool                           mctx_packed_kv_prefill = false;
+    bool                           mctx_ime2_fa = false;
+    uint32_t                       mctx_packed_kv_offset = 0;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
@@ -999,6 +1002,9 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             mctx_initial_prefill == other.mctx_initial_prefill &&
+            mctx_packed_kv_prefill == other.mctx_packed_kv_prefill &&
+            mctx_ime2_fa == other.mctx_ime2_fa &&
+            mctx_packed_kv_offset == other.mctx_packed_kv_offset &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1170,6 +1176,7 @@ struct llm_graph_context {
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
+    const bool                     mctx_ime2_fa;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
@@ -1272,7 +1279,19 @@ struct llm_graph_context {
                       int   il,
                      bool   reshape = true) const;
 
+    // Produce dense F16 plus an IME2 FA-packed K8 Q tail on SpacemiT.
+    // norm may be null for models without Q RMSNorm.
+    ggml_tensor * build_fa_packed_q(
+              ggml_tensor * cur,
+              ggml_tensor * norm,
+              ggml_tensor * pos,
+        const llama_rope_params & rope,
+                    float   packed_scale,
+                    float   eps,
+                      int   il) const;
+
     // Produce dense F16 plus IME2 FA-packed K/V tails on SpacemiT.
+    // norm may be null for models without K RMSNorm.
     ggml_tensor * build_fa_packed_k(
               ggml_tensor * cur,
               ggml_tensor * norm,
@@ -1280,12 +1299,14 @@ struct llm_graph_context {
         const llama_rope_params & rope,
                     float   eps,
                       int   il,
-                     bool   produce_packed) const;
+                     bool   produce_packed,
+                     bool   use_packed_cache = false) const;
 
     ggml_tensor * build_fa_packed_v(
               ggml_tensor * cur,
                       int   il,
-                     bool   produce_packed) const;
+                     bool   produce_packed,
+                     bool   use_packed_cache = false) const;
 
     ggml_tensor * build_ffn(
              ggml_tensor * cur,

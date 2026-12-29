@@ -9,6 +9,7 @@
 #include <vector>
 
 struct llama_ubatch;
+struct llama_context;
 
 class llama_batch_allocr;
 
@@ -98,6 +99,21 @@ struct llama_memory_context_i {
 
     // whether this ubatch fills an empty cache in contiguous positions from zero
     virtual bool is_initial_prefill() const { return false; }
+
+    // Persistent IME2-packed K/V cache used by the SpacemiT FA path.
+    virtual bool is_packed_kv_prefill() const { return false; }
+    virtual bool is_ime2_fa() const { return false; }
+    virtual uint32_t get_packed_kv_offset() const { return 0; }
+    virtual ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const {
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(il);
+        return nullptr;
+    }
+    virtual ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const {
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(il);
+        return nullptr;
+    }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -115,6 +131,12 @@ struct llama_memory_i {
     using layer_share_cb = std::function<int32_t(int32_t il)>;
 
     virtual ~llama_memory_i() = default;
+
+    // attach the owning context so memory implementations can synchronize
+    // pending backend work before accessing device-resident cache data
+    virtual void set_context(llama_context * lctx) {
+        GGML_UNUSED(lctx);
+    }
 
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them

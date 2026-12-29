@@ -5496,6 +5496,36 @@ static void ggml_compute_forward_cpy_fa_packed_q(
     }
 }
 
+static bool ggml_fa_packed_kv_target(
+        const ggml_tensor * dst,
+        ggml_fp16_t * dense,
+        ggml_fp16_t ** packed,
+        int64_t * packed_head_stride) {
+    const ggml_tensor * src = dst->src[0];
+    GGML_ASSERT(src && packed && packed_head_stride);
+    const int64_t depth = src->ne[0];
+    const int64_t heads = src->ne[1];
+    const int64_t tokens = src->ne[2];
+    const int64_t padded_tokens = (tokens + 63) / 64 * 64;
+    const bool has_cache = dst->src[5] != nullptr;
+    const bool has_view = dst->src[6] != nullptr;
+    GGML_ASSERT(has_cache == has_view);
+    if (has_cache) {
+        const ggml_tensor * view = dst->src[6];
+        GGML_ASSERT(view->type == GGML_TYPE_F16 && view->data);
+        GGML_ASSERT(view->ne[0] == depth && view->ne[1] == tokens &&
+                    view->ne[2] == heads);
+        GGML_ASSERT((tokens & 63) == 0);
+        GGML_ASSERT(view->nb[2] % sizeof(ggml_fp16_t) == 0);
+        *packed = static_cast<ggml_fp16_t *>(view->data);
+        *packed_head_stride = (int64_t) (view->nb[2] / sizeof(ggml_fp16_t));
+    } else {
+        *packed = dense + depth * heads * tokens;
+        *packed_head_stride = padded_tokens * depth;
+    }
+    return has_cache;
+}
+
 static void ggml_compute_forward_cpy_fa_packed_k(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -5514,7 +5544,10 @@ static void ggml_compute_forward_cpy_fa_packed_k(
     const int64_t padded_tokens = (tokens + 63) / 64 * 64;
     const bool produce_packed = ggml_get_op_params_i32(dst, GGML_SPACEMIT_FA_PACKED_K_PACKED_PARAM) != 0;
     ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(dst->data);
-    ggml_fp16_t * packed = dense + depth * heads * tokens;
+    ggml_fp16_t * packed = nullptr;
+    int64_t packed_head_stride = 0;
+    const bool persistent_packed = ggml_fa_packed_kv_target(
+        dst, dense, &packed, &packed_head_stride);
 
     const float eps = ggml_fa_packed_q_param_f32(dst, GGML_SPACEMIT_FA_PACKED_K_EPS_PARAM);
     const int n_dims = ggml_get_op_params_i32(dst, GGML_SPACEMIT_FA_PACKED_K_N_DIMS_PARAM);
@@ -5610,7 +5643,7 @@ static void ggml_compute_forward_cpy_fa_packed_k(
             static_cast<char *>(dst->data) + head * dst->nb[1] + token * dst->nb[2]);
         if (produce_packed) {
             const int64_t tile_token = token % 64;
-            ggml_fp16_t * packed_row = packed + head * padded_tokens * depth +
+            ggml_fp16_t * packed_row = packed + head * packed_head_stride +
                                        (token / 64) * 64 * depth +
                                        (tile_token / 32) * 32 * depth +
                                        (tile_token % 32) * 8;
@@ -5627,13 +5660,13 @@ static void ggml_compute_forward_cpy_fa_packed_k(
     }
 
     const int64_t pad_tokens = padded_tokens - tokens;
-    if (produce_packed && pad_tokens > 0) {
+    if (produce_packed && pad_tokens > 0 && !persistent_packed) {
         const int64_t pad_rows = heads * pad_tokens;
         for (int64_t pr = params->ith; pr < pad_rows; pr += params->nth) {
             const int64_t head = pr / pad_tokens;
             const int64_t token = tokens + pr % pad_tokens;
             const int64_t tile_token = token % 64;
-            ggml_fp16_t * packed_row = packed + head * padded_tokens * depth +
+            ggml_fp16_t * packed_row = packed + head * packed_head_stride +
                                        (token / 64) * 64 * depth +
                                        (tile_token / 32) * 32 * depth +
                                        (tile_token % 32) * 8;
@@ -5658,7 +5691,10 @@ static void ggml_compute_forward_cpy_fa_packed_v(
     const int64_t padded_tokens = (tokens + 63) / 64 * 64;
     const bool produce_packed = ggml_get_op_params_i32(dst, GGML_SPACEMIT_FA_PACKED_V_PACKED_PARAM) != 0;
     ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(dst->data);
-    ggml_fp16_t * packed = dense + depth * heads * tokens;
+    ggml_fp16_t * packed = nullptr;
+    int64_t packed_head_stride = 0;
+    const bool persistent_packed = ggml_fa_packed_kv_target(
+        dst, dense, &packed, &packed_head_stride);
     const int64_t rows = heads * tokens;
     const int64_t dr = (rows + params->nth - 1) / params->nth;
     const int64_t r0 = dr * params->ith;
@@ -5672,7 +5708,7 @@ static void ggml_compute_forward_cpy_fa_packed_v(
             static_cast<char *>(dst->data) + head * dst->nb[1] + token * dst->nb[2]);
         if (produce_packed) {
             const int64_t tile_token = token % 64;
-            ggml_fp16_t * packed_row = packed + head * padded_tokens * depth +
+            ggml_fp16_t * packed_row = packed + head * packed_head_stride +
                                        (token / 64) * 64 * depth;
             for (int64_t d = 0; d < depth; ++d) {
                 const ggml_fp16_t h = ggml_fp32_to_fp16(x[d]);
@@ -5688,13 +5724,13 @@ static void ggml_compute_forward_cpy_fa_packed_v(
         }
     }
     const int64_t pad_tokens = padded_tokens - tokens;
-    if (produce_packed && pad_tokens > 0) {
+    if (produce_packed && pad_tokens > 0 && !persistent_packed) {
         const int64_t pad_rows = heads * pad_tokens;
         for (int64_t pr = params->ith; pr < pad_rows; pr += params->nth) {
             const int64_t head = pr / pad_tokens;
             const int64_t token = tokens + pr % pad_tokens;
             const int64_t tile_token = token % 64;
-            ggml_fp16_t * packed_row = packed + head * padded_tokens * depth +
+            ggml_fp16_t * packed_row = packed + head * packed_head_stride +
                                        (token / 64) * 64 * depth;
             for (int64_t d = 0; d < depth; d += 32) {
                 const int64_t block = d / 32;

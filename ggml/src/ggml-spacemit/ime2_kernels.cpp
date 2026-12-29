@@ -6211,6 +6211,523 @@ static void gemm_kernel_f16f16f32_m16_vfwmadot_impl(size_t           gemm_k,
     }
 }
 
+static void gemm_kernel_f16f16f32_m16_vfwmadot_cache(size_t           gemm_k,
+                                        const _Float16 * b_f16_k8,
+                                        _Float16 *       b_cache,
+                                        const _Float16 * a_f16_k8,
+                                        float *          c_ptr,
+                                        size_t           count_m,
+                                        size_t          count_n,
+                                        size_t           ldc,
+                                        bool             accumulate) {
+    GGML_ASSERT(count_m > 0 && count_m <= 16);
+    GGML_ASSERT(count_n > 0 && count_n <= 32);
+    GGML_ASSERT(gemm_k > 0 && gemm_k % 8 == 0);
+    // count_n < 32 with a partial-M accumulate seed is not supported (every
+    // call site gates on N % 32 == 0, so tiles are always full N32).
+    GGML_ASSERT(count_m == 16 || count_n == 32 || !accumulate);
+
+    alignas(128) float tile[16 * 32];
+    const _Float16 *   a0            = a_f16_k8;
+    const _Float16 *   a1            = a_f16_k8 + 64;
+    const _Float16 *   b0            = b_f16_k8;
+    const _Float16 *   b1            = b_f16_k8 + 64;
+    const _Float16 *   b2            = b_f16_k8 + 128;
+    const _Float16 *   b3            = b_f16_k8 + 192;
+    size_t             kc_left       = gemm_k / 8;
+    // Accumulator register pairs are not row-major; add existing C only after unpacking.
+    // The local tile also avoids writing beyond a partial-M output.
+    const bool       via_tile      = !true && (accumulate || count_m != 16);
+    const bool       store_vs8r    = count_m == 16 && count_n == 32 && ldc == 32 && !accumulate;
+    float *          out           = via_tile ? tile : c_ptr;
+    const size_t     out_row_bytes = (via_tile ? size_t{ 32 } : ldc) * sizeof(float);
+    _Float16 * cb0 = b_cache;
+    _Float16 * cb1 = b_cache;
+    _Float16 * cb2 = b_cache;
+    _Float16 * cb3 = b_cache;
+
+#define GGML_IME2_PV_ACCUMULATE_ROW(VREG)                  \
+        "vle32.v   v0, (%[out])\n\t"                     \
+        "vfadd.vv  " #VREG ", v0, " #VREG "\n\t"         \
+        "vse32.v   " #VREG ", (%[out])\n\t"              \
+        "addi      t1, t1, -1\n\t"                       \
+        "beqz      t1, .L_f16_store_done_%=\n\t"          \
+        "add       %[out], %[out], %[out_stride]\n\t"
+
+    asm volatile(
+        "addi      %[cb1], %[cb1], 128\n\t"
+        "addi      %[cb2], %[cb2], 256\n\t"
+        "addi      %[cb3], %[cb3], 384\n\t"
+        "vsetvli   t0, zero, e32, m4, tu, mu\n\t"
+        "vxor.vv   v12, v12, v12\n\t"
+        "vxor.vv   v16, v16, v16\n\t"
+        "vxor.vv   v20, v20, v20\n\t"
+        "vxor.vv   v24, v24, v24\n\t"
+        "vsetvli   t0, zero, e16, m1, tu, mu\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_single_%=\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vle16.v   v2, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v2, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vle16.v   v8, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v8, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vle16.v   v3, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v3, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vle16.v   v9, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v9, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vle16.v   v4, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v4, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vle16.v   v10, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v10, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vle16.v   v5, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v5, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vle16.v   v11, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v11, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_0_%=\n\t"
+        ".L_f16_l2_loop_%=:\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v0, v2\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v1, v2\n\t"
+        "vle16.v   v28, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v28, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v0, v3\n\t"
+        "vfwmadot  v22, v1, v3\n\t"
+        "vle16.v   v29, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v29, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v0, v4\n\t"
+        "vfwmadot  v24, v1, v4\n\t"
+        "vle16.v   v30, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v30, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v0, v5\n\t"
+        "vle16.v   v31, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v31, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v1, v5\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_1_%=\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v6, v8\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v7, v8\n\t"
+        "vle16.v   v2, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v2, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v6, v9\n\t"
+        "vfwmadot  v22, v7, v9\n\t"
+        "vle16.v   v3, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v3, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v6, v10\n\t"
+        "vfwmadot  v24, v7, v10\n\t"
+        "vle16.v   v4, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v4, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v6, v11\n\t"
+        "vle16.v   v5, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v5, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v7, v11\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_2_%=\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v0, v28\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v1, v28\n\t"
+        "vle16.v   v8, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v8, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v0, v29\n\t"
+        "vfwmadot  v22, v1, v29\n\t"
+        "vle16.v   v9, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v9, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v0, v30\n\t"
+        "vfwmadot  v24, v1, v30\n\t"
+        "vle16.v   v10, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v10, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v0, v31\n\t"
+        "vle16.v   v11, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v11, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v1, v31\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_3_%=\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v6, v2\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v7, v2\n\t"
+        "vle16.v   v28, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v28, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v6, v3\n\t"
+        "vfwmadot  v22, v7, v3\n\t"
+        "vle16.v   v29, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v29, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v6, v4\n\t"
+        "vfwmadot  v24, v7, v4\n\t"
+        "vle16.v   v30, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v30, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v6, v5\n\t"
+        "vle16.v   v31, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v31, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v7, v5\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_4_%=\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v0, v8\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v1, v8\n\t"
+        "vle16.v   v2, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v2, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v0, v9\n\t"
+        "vfwmadot  v22, v1, v9\n\t"
+        "vle16.v   v3, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v3, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v0, v10\n\t"
+        "vfwmadot  v24, v1, v10\n\t"
+        "vle16.v   v4, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v4, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v0, v11\n\t"
+        "vle16.v   v5, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v5, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v1, v11\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_5_%=\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "addi      %[a0], %[a0], 256\n\t"
+        "vfwmadot  v12, v6, v28\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "addi      %[a1], %[a1], 256\n\t"
+        "vfwmadot  v20, v7, v28\n\t"
+        "vle16.v   v8, (%[b0])\n\t"
+        "addi      %[b0], %[b0], 512\n\t"
+        "vse16.v   v8, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vfwmadot  v14, v6, v29\n\t"
+        "vfwmadot  v22, v7, v29\n\t"
+        "vle16.v   v9, (%[b1])\n\t"
+        "addi      %[b1], %[b1], 512\n\t"
+        "vse16.v   v9, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vfwmadot  v16, v6, v30\n\t"
+        "vfwmadot  v24, v7, v30\n\t"
+        "vle16.v   v10, (%[b2])\n\t"
+        "addi      %[b2], %[b2], 512\n\t"
+        "vse16.v   v10, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vfwmadot  v18, v6, v31\n\t"
+        "vle16.v   v11, (%[b3])\n\t"
+        "addi      %[b3], %[b3], 512\n\t"
+        "vse16.v   v11, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v26, v7, v31\n\t"
+        "addi      %[kc], %[kc], -1\n\t"
+        "beqz      %[kc], .L_f16_l2_tail_0_%=\n\t"
+        "j         .L_f16_l2_loop_%=\n\t"
+        ".L_f16_l2_tail_0_%=:\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "vfwmadot  v12, v0, v2\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "vfwmadot  v20, v1, v2\n\t"
+        "vfwmadot  v14, v0, v3\n\t"
+        "vfwmadot  v22, v1, v3\n\t"
+        "vfwmadot  v16, v0, v4\n\t"
+        "vfwmadot  v24, v1, v4\n\t"
+        "vfwmadot  v18, v0, v5\n\t"
+        "vfwmadot  v26, v1, v5\n\t"
+        "vfwmadot  v12, v6, v8\n\t"
+        "vfwmadot  v20, v7, v8\n\t"
+        "vfwmadot  v14, v6, v9\n\t"
+        "vfwmadot  v22, v7, v9\n\t"
+        "vfwmadot  v16, v6, v10\n\t"
+        "vfwmadot  v24, v7, v10\n\t"
+        "vfwmadot  v18, v6, v11\n\t"
+        "vfwmadot  v26, v7, v11\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_tail_1_%=:\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "vfwmadot  v12, v6, v8\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "vfwmadot  v20, v7, v8\n\t"
+        "vfwmadot  v14, v6, v9\n\t"
+        "vfwmadot  v22, v7, v9\n\t"
+        "vfwmadot  v16, v6, v10\n\t"
+        "vfwmadot  v24, v7, v10\n\t"
+        "vfwmadot  v18, v6, v11\n\t"
+        "vfwmadot  v26, v7, v11\n\t"
+        "vfwmadot  v12, v0, v28\n\t"
+        "vfwmadot  v20, v1, v28\n\t"
+        "vfwmadot  v14, v0, v29\n\t"
+        "vfwmadot  v22, v1, v29\n\t"
+        "vfwmadot  v16, v0, v30\n\t"
+        "vfwmadot  v24, v1, v30\n\t"
+        "vfwmadot  v18, v0, v31\n\t"
+        "vfwmadot  v26, v1, v31\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_tail_2_%=:\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "vfwmadot  v12, v0, v28\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "vfwmadot  v20, v1, v28\n\t"
+        "vfwmadot  v14, v0, v29\n\t"
+        "vfwmadot  v22, v1, v29\n\t"
+        "vfwmadot  v16, v0, v30\n\t"
+        "vfwmadot  v24, v1, v30\n\t"
+        "vfwmadot  v18, v0, v31\n\t"
+        "vfwmadot  v26, v1, v31\n\t"
+        "vfwmadot  v12, v6, v2\n\t"
+        "vfwmadot  v20, v7, v2\n\t"
+        "vfwmadot  v14, v6, v3\n\t"
+        "vfwmadot  v22, v7, v3\n\t"
+        "vfwmadot  v16, v6, v4\n\t"
+        "vfwmadot  v24, v7, v4\n\t"
+        "vfwmadot  v18, v6, v5\n\t"
+        "vfwmadot  v26, v7, v5\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_tail_3_%=:\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "vfwmadot  v12, v6, v2\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "vfwmadot  v20, v7, v2\n\t"
+        "vfwmadot  v14, v6, v3\n\t"
+        "vfwmadot  v22, v7, v3\n\t"
+        "vfwmadot  v16, v6, v4\n\t"
+        "vfwmadot  v24, v7, v4\n\t"
+        "vfwmadot  v18, v6, v5\n\t"
+        "vfwmadot  v26, v7, v5\n\t"
+        "vfwmadot  v12, v0, v8\n\t"
+        "vfwmadot  v20, v1, v8\n\t"
+        "vfwmadot  v14, v0, v9\n\t"
+        "vfwmadot  v22, v1, v9\n\t"
+        "vfwmadot  v16, v0, v10\n\t"
+        "vfwmadot  v24, v1, v10\n\t"
+        "vfwmadot  v18, v0, v11\n\t"
+        "vfwmadot  v26, v1, v11\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_tail_4_%=:\n\t"
+        "vle16.v   v6, (%[a0])\n\t"
+        "vfwmadot  v12, v0, v8\n\t"
+        "vle16.v   v7, (%[a1])\n\t"
+        "vfwmadot  v20, v1, v8\n\t"
+        "vfwmadot  v14, v0, v9\n\t"
+        "vfwmadot  v22, v1, v9\n\t"
+        "vfwmadot  v16, v0, v10\n\t"
+        "vfwmadot  v24, v1, v10\n\t"
+        "vfwmadot  v18, v0, v11\n\t"
+        "vfwmadot  v26, v1, v11\n\t"
+        "vfwmadot  v12, v6, v28\n\t"
+        "vfwmadot  v20, v7, v28\n\t"
+        "vfwmadot  v14, v6, v29\n\t"
+        "vfwmadot  v22, v7, v29\n\t"
+        "vfwmadot  v16, v6, v30\n\t"
+        "vfwmadot  v24, v7, v30\n\t"
+        "vfwmadot  v18, v6, v31\n\t"
+        "vfwmadot  v26, v7, v31\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_tail_5_%=:\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "vfwmadot  v12, v6, v28\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "vfwmadot  v20, v7, v28\n\t"
+        "vfwmadot  v14, v6, v29\n\t"
+        "vfwmadot  v22, v7, v29\n\t"
+        "vfwmadot  v16, v6, v30\n\t"
+        "vfwmadot  v24, v7, v30\n\t"
+        "vfwmadot  v18, v6, v31\n\t"
+        "vfwmadot  v26, v7, v31\n\t"
+        "vfwmadot  v12, v0, v2\n\t"
+        "vfwmadot  v20, v1, v2\n\t"
+        "vfwmadot  v14, v0, v3\n\t"
+        "vfwmadot  v22, v1, v3\n\t"
+        "vfwmadot  v16, v0, v4\n\t"
+        "vfwmadot  v24, v1, v4\n\t"
+        "vfwmadot  v18, v0, v5\n\t"
+        "vfwmadot  v26, v1, v5\n\t"
+        "j         .L_f16_l2_pack_%=\n\t"
+        ".L_f16_l2_single_%=:\n\t"
+        "vle16.v   v0, (%[a0])\n\t"
+        "vle16.v   v1, (%[a1])\n\t"
+        "vle16.v   v2, (%[b0])\n\t"
+        "vse16.v   v2, (%[cb0])\n\t"
+        "addi      %[cb0], %[cb0], 512\n\t"
+        "vle16.v   v3, (%[b1])\n\t"
+        "vse16.v   v3, (%[cb1])\n\t"
+        "addi      %[cb1], %[cb1], 512\n\t"
+        "vle16.v   v4, (%[b2])\n\t"
+        "vse16.v   v4, (%[cb2])\n\t"
+        "addi      %[cb2], %[cb2], 512\n\t"
+        "vle16.v   v5, (%[b3])\n\t"
+        "vse16.v   v5, (%[cb3])\n\t"
+        "addi      %[cb3], %[cb3], 512\n\t"
+        "vfwmadot  v12, v0, v2\n\t"
+        "vfwmadot  v20, v1, v2\n\t"
+        "vfwmadot  v14, v0, v3\n\t"
+        "vfwmadot  v22, v1, v3\n\t"
+        "vfwmadot  v16, v0, v4\n\t"
+        "vfwmadot  v24, v1, v4\n\t"
+        "vfwmadot  v18, v0, v5\n\t"
+        "vfwmadot  v26, v1, v5\n\t"
+        ".L_f16_l2_pack_%=:\n\t"
+        "vsetvli   t0, zero, e32, m1, tu, mu\n\t"
+        "vpack.vv  v0, v12, v14, 2\n\t"
+        "vpack.vv  v2, v16, v18, 2\n\t"
+        "vpack.vv  v4, v13, v15, 2\n\t"
+        "vpack.vv  v6, v17, v19, 2\n\t"
+        "vpack.vv  v8, v20, v22, 2\n\t"
+        "vpack.vv  v10, v24, v26, 2\n\t"
+        "vpack.vv  v12, v21, v23, 2\n\t"
+        "vpack.vv  v14, v25, v27, 2\n\t"
+        "vpack.vv  v16, v0, v2, 3\n\t"
+        "vpack.vv  v18, v1, v3, 3\n\t"
+        "vpack.vv  v20, v4, v6, 3\n\t"
+        "vpack.vv  v22, v5, v7, 3\n\t"
+        "vpack.vv  v24, v8, v10, 3\n\t"
+        "vpack.vv  v26, v9, v11, 3\n\t"
+        "vpack.vv  v28, v12, v14, 3\n\t"
+        "vpack.vv  v30, v13, v15, 3\n\t"
+        ".if       %[fa_direct_accumulate]\n\t"
+        "vsetvli   t0, %[count_n], e32, m1, tu, mu\n\t"
+        "mv        t1, %[count_m]\n\t"
+        GGML_IME2_PV_ACCUMULATE_ROW(v16)
+        GGML_IME2_PV_ACCUMULATE_ROW(v17)
+        GGML_IME2_PV_ACCUMULATE_ROW(v18)
+        GGML_IME2_PV_ACCUMULATE_ROW(v19)
+        GGML_IME2_PV_ACCUMULATE_ROW(v20)
+        GGML_IME2_PV_ACCUMULATE_ROW(v21)
+        GGML_IME2_PV_ACCUMULATE_ROW(v22)
+        GGML_IME2_PV_ACCUMULATE_ROW(v23)
+        GGML_IME2_PV_ACCUMULATE_ROW(v24)
+        GGML_IME2_PV_ACCUMULATE_ROW(v25)
+        GGML_IME2_PV_ACCUMULATE_ROW(v26)
+        GGML_IME2_PV_ACCUMULATE_ROW(v27)
+        GGML_IME2_PV_ACCUMULATE_ROW(v28)
+        GGML_IME2_PV_ACCUMULATE_ROW(v29)
+        GGML_IME2_PV_ACCUMULATE_ROW(v30)
+        GGML_IME2_PV_ACCUMULATE_ROW(v31)
+        ".else\n\t"
+        "bnez      %[store_vs8r], .L_f16_store_whole_registers_%=\n\t"
+        "vsetvli   t0, %[count_n], e32, m1, tu, mu\n\t"
+        "vse32.v   v16, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v17, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v18, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v19, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v20, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v21, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v22, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v23, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v24, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v25, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v26, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v27, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v28, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v29, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v30, (%[out])\n\t"
+        "add       %[out], %[out], %[out_stride]\n\t"
+        "vse32.v   v31, (%[out])\n\t"
+        "j         .L_f16_store_done_%=\n\t"
+        ".L_f16_store_whole_registers_%=:\n\t"
+        "vs8r.v    v16, (%[out])\n\t"
+        "addi      %[out], %[out], 1024\n\t"
+        "vs8r.v    v24, (%[out])\n\t"
+        ".endif\n\t"
+        ".L_f16_store_done_%=:\n\t"
+        : [a0] "+&r"(a0), [a1] "+&r"(a1), [b0] "+&r"(b0), [b1] "+&r"(b1),
+          [b2] "+&r"(b2), [b3] "+&r"(b3), [kc] "+&r"(kc_left), [out] "+&r"(out),
+          [cb0] "+&r"(cb0), [cb1] "+&r"(cb1), [cb2] "+&r"(cb2), [cb3] "+&r"(cb3)
+        : [count_n] "r"(count_n), [out_stride] "r"(out_row_bytes), [store_vs8r] "r"(store_vs8r),
+          [count_m] "r"(count_m), [fa_direct_accumulate] "i"(true)
+        : "cc", "memory", "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+          "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28",
+          "v29", "v30", "v31");
+#undef GGML_IME2_PV_ACCUMULATE_ROW
+
+    if (via_tile) {
+        for (size_t m = 0; m < count_m; ++m) {
+            for (size_t n = 0; n < count_n; ++n) {
+                c_ptr[m * ldc + n] = accumulate ? c_ptr[m * ldc + n] + tile[m * 32 + n] : tile[m * 32 + n];
+            }
+        }
+    }
+}
+
 void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                         const _Float16 * b_f16_k8,
                                         _Float16 *       a_f16_k8,
@@ -6338,6 +6855,17 @@ void fa_pv_f16f16f32_m16n32_k64_accumulate(const _Float16 * b_f16_k8,
                                                 count_m, 32, ldc, true);
 }
 
+static void fa_pv_f16f16f32_m16n32_k64_accumulate_cache(
+        const _Float16 * b_f16_k8,
+        _Float16 *       b_cache,
+        const _Float16 * a_f16_k8,
+        float *          c_ptr,
+        size_t           count_m,
+        size_t           ldc) {
+    gemm_kernel_f16f16f32_m16_vfwmadot_cache(64, b_f16_k8, b_cache, a_f16_k8,
+                                             c_ptr, count_m, 32, ldc, true);
+}
+
 void gemm_kernel_f16f16f32_m16_vfwmadot_add(size_t           gemm_k,
                                             const _Float16 * b_f16_k8,
                                             const _Float16 * a_f16_k8,
@@ -6368,23 +6896,7 @@ void fa_pack_f16_k8(_Float16 * dst, const char * src, size_t row_bytes,
         }
         return;
     }
-    // For short rows, load contiguous words and scatter K8 pairs. This
-    // avoids many VL=8 F16 loads/stores without gathering a narrow panel.
-    const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
-    const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
-    for (int r = 0; r < rows; ++r) {
-        const auto * row = reinterpret_cast<const uint64_t *>(src + r * row_bytes);
-        auto * out = dst + (r / panel_rows) * panel_rows * depth + (r % panel_rows) * 8;
-        for (int k = 0; k < depth; k += 64) {
-            const int count = std::min(64, depth - k) / 8;
-            const auto words = __riscv_vle64_v_u64m1(row + k / 4, count * 2);
-            vuint64m1x2_t packed;
-            packed = __riscv_vset_v_u64m1_u64m1x2(packed, 0, __riscv_vrgather_vv_u64m1(words, even, count));
-            packed = __riscv_vset_v_u64m1_u64m1x2(packed, 1, __riscv_vrgather_vv_u64m1(words, odd, count));
-            __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<uint64_t *>(out + k * panel_rows),
-                                         panel_rows * 8 * sizeof(_Float16), packed, count);
-        }
-    }
+    rvv::detail::rvv_pack_f16_short_rows_to_k8(dst, src, row_bytes, rows, depth, panel_rows);
 }
 
 void detail::gemm_f32_tile(size_t gemm_k, const _Float16 * b_f16_k8,
@@ -6906,9 +7418,10 @@ static const ggml_tensor * ime2_find_fa_packed_kv(const ggml_tensor * t, int par
 static bool ime2_direct_fa_packed_kv(const ggml_tensor * dst,
                                      const _Float16 ** packed_k,
                                      const _Float16 ** packed_v,
-                                     int64_t * packed_tiles) {
+                                     int64_t * packed_tiles,
+                                     int64_t * packed_stride_tiles) {
     const int direct_param = ggml_get_op_params_i32(dst, GGML_SPACEMIT_FA_PACKED_KV_DIRECT_PARAM);
-    if (direct_param == 0) {
+    if (direct_param == 0 || !packed_k || !packed_v || !packed_tiles || !packed_stride_tiles) {
         return false;
     }
     const ggml_tensor * k_src = ime2_find_fa_packed_kv(dst->src[8],
@@ -6922,18 +7435,65 @@ static bool ime2_direct_fa_packed_kv(const ggml_tensor * dst,
     const ggml_tensor * v = dst->src[2];
     const int64_t tokens = k_src->ne[2];
     const int64_t padded_tokens = (tokens + 63) / 64 * 64;
-    // The graph builder supplies these sources only for an empty-to-full cache
-    // fill. The cache view itself is padded to 256 positions, so allow masked
-    // padding tiles beyond the directly packed producer range.
     if (tokens <= 0 || k_src->ne[3] != 1 || v_src->ne[3] != 1 ||
         k->ne[3] != 1 || v->ne[3] != 1 ||
-        (k->ne[1] & 63) != 0 || k->ne[1] < padded_tokens ||
-        k->ne[1] != v->ne[1] ||
+        (k->ne[1] & 63) != 0 || k->ne[1] != v->ne[1] ||
         k_src->ne[0] != k->ne[0] || k_src->ne[1] != k->ne[2] ||
         v_src->ne[2] != tokens || v_src->ne[0] != v->ne[0] || v_src->ne[1] != v->ne[2]) {
         return false;
     }
+
+    const bool k_cached = k_src->src[5] != nullptr || k_src->src[6] != nullptr;
+    const bool v_cached = v_src->src[5] != nullptr || v_src->src[6] != nullptr;
+    if (k_cached != v_cached ||
+        (k_src->src[5] != nullptr) != (k_src->src[6] != nullptr) ||
+        (v_src->src[5] != nullptr) != (v_src->src[6] != nullptr)) {
+        return false;
+    }
+
+    if (k_cached) {
+        if ((tokens & 63) != 0) {
+            return false;
+        }
+        const int32_t v_offset_i32 = ggml_get_op_params_i32(
+            v_src, GGML_SPACEMIT_FA_PACKED_V_CACHE_OFFSET_PARAM);
+        if (v_offset_i32 < 0) {
+            return false;
+        }
+        const uint32_t offset = (uint32_t) v_offset_i32;
+        const int64_t valid_tokens = (int64_t) offset + tokens;
+        const ggml_tensor * k_cache = k_src->src[5];
+        const ggml_tensor * v_cache = v_src->src[5];
+        const ggml_tensor * k_view  = k_src->src[6];
+        const ggml_tensor * v_view  = v_src->src[6];
+        if ((offset & 63) != 0 ||
+            k_cache->type != GGML_TYPE_F16 || v_cache->type != GGML_TYPE_F16 ||
+            k_cache->ne[3] != 1 || v_cache->ne[3] != 1 ||
+            (k_cache->ne[1] & 63) != 0 || k_cache->ne[1] != v_cache->ne[1] ||
+            k_cache->ne[1] < valid_tokens || k->ne[1] < valid_tokens ||
+            k_cache->ne[0] != k->ne[0] || k_cache->ne[2] != k->ne[2] ||
+            v_cache->ne[0] != v->ne[0] || v_cache->ne[2] != v->ne[2] ||
+            k_view->type != GGML_TYPE_F16 || v_view->type != GGML_TYPE_F16 ||
+            k_view->ne[0] != k->ne[0] || k_view->ne[1] != tokens || k_view->ne[2] != k->ne[2] ||
+            v_view->ne[0] != v->ne[0] || v_view->ne[1] != tokens || v_view->ne[2] != v->ne[2] ||
+            !k_cache->data || !v_cache->data) {
+            return false;
+        }
+        *packed_tiles = valid_tokens / 64;
+        *packed_stride_tiles = k_cache->ne[1] / 64;
+        *packed_k = reinterpret_cast<const _Float16 *>(k_cache->data);
+        *packed_v = reinterpret_cast<const _Float16 *>(v_cache->data);
+        return true;
+    }
+
+    // The graph builder supplies these sources only for an all-new cache fill.
+    // The cache view itself can be padded, so allow masked padding tiles beyond
+    // the directly packed producer range.
+    if (k->ne[1] < padded_tokens) {
+        return false;
+    }
     *packed_tiles = padded_tokens / 64;
+    *packed_stride_tiles = *packed_tiles;
     *packed_k = reinterpret_cast<const _Float16 *>(k_src->data) +
         k_src->ne[0] * k_src->ne[1] * tokens;
     *packed_v = reinterpret_cast<const _Float16 *>(v_src->data) +
@@ -7031,12 +7591,14 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
     const _Float16 * packed_k = nullptr;
     const _Float16 * packed_v = nullptr;
     int64_t packed_kv_tiles = 0;
-    int64_t packed_kv_stride_tiles = kv_tiles;
+    int64_t packed_kv_stride_tiles = 0;
     if (use_shared_kv) {
-        // A fused K/V producer already wrote the exact IME2 tile layout for
-        // an initial all-new cache window. Later batches and decode fall back
-        // to prepacking the dense F16 cache.
-        if (!ime2_direct_fa_packed_kv(dst, &packed_k, &packed_v, &packed_kv_tiles)) {
+        // The fused K/V producer either writes the persistent cache sidecar or
+        // the tail of its local scratch buffer. Anything else falls back to
+        // prepacking the dense F16 cache.
+        const bool direct_packed = ime2_direct_fa_packed_kv(
+            dst, &packed_k, &packed_v, &packed_kv_tiles, &packed_kv_stride_tiles);
+        if (!direct_packed) {
             // Workers with empty query ranges also participate in prepacking.
             forward_flash_attn_ext_f16_prepack(ctx, dst);
             ctx.sync();
@@ -7044,8 +7606,6 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
             packed_v = packed_k + kv_tiles * nek2 * KV_TILE_SZ * DK;
             packed_kv_tiles = kv_tiles;
             packed_kv_stride_tiles = kv_tiles;
-        } else {
-            packed_kv_stride_tiles = packed_kv_tiles;
         }
     }
     char * base = (char *) ctx.workspace + ith * base_size;
@@ -7083,12 +7643,14 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
 
         _Float16 * Q_f16  = (_Float16 *) base;
         float *    KQ     = (float *) (base + q_bytes);
-        float *    mask32 = KQ + Q_TILE_SZ * KV_TILE_SZ;
-        float *    VKQ32  = mask32 + Q_TILE_SZ * KV_TILE_SZ;
+        float *    P_storage = KQ + Q_TILE_SZ * KV_TILE_SZ;
+        float *    VKQ32     = P_storage + Q_TILE_SZ * KV_TILE_SZ;
         _Float16 * V_f16  = (_Float16 *) (VKQ32 + Q_TILE_SZ * DV);
         _Float16 * K_f16  = (_Float16 *) ((char *) V_f16 + v_bytes);
 
         rvv_zero_f32(VKQ32, Q_TILE_SZ * DV);
+        auto * P_ime2 = reinterpret_cast<_Float16 *>(P_storage);
+        memset(P_ime2, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(_Float16));
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -7128,26 +7690,31 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
 
+            const char * mask_tile = nullptr;
+            int64_t      mask_tile_stride = 0;
+
             // skip the tile entirely if all the masks are -inf
             if (mask) {
                 const ggml_fp16_t * mp_row =
                     (const ggml_fp16_t *) ((const char *) mask->data + iq1 * mask->nb[1] +
                                            (iq2 % mask->ne[2]) * mask->nb[2] + (iq3 % mask->ne[3]) * mask->nb[3]);
-                rvv_pack_scaled_f16_as_f32(mask32, KV_TILE_SZ * sizeof(float), mp_row + ic, mask->nb[1], tile_rows,
-                                           kv_tile, slope);
+                mask_tile = reinterpret_cast<const char *>(mp_row + ic);
+                mask_tile_stride = mask->nb[1];
 
                 max_active_kv = 0;
-                for (int tq = 0; tq < tile_rows; tq++) {
-                    int tk = kv_tile;
-                    if (mask32[tq * KV_TILE_SZ + tk - 1] == -INFINITY) {
-                        const size_t vl = __riscv_vsetvl_e32m2(tk);
-                        const auto values = __riscv_vle32_v_f32m2(mask32 + tq * KV_TILE_SZ, vl);
-                        const auto valid = __riscv_vmfne_vf_f32m2_b16(values, -INFINITY, vl);
-                        const auto indices = __riscv_vadd_vx_u32m2(__riscv_vid_v_u32m2(vl), 1, vl);
-                        const auto selected = __riscv_vmerge_vvm_u32m2(__riscv_vmv_v_x_u32m2(0, vl), indices, valid, vl);
-                        const auto last = __riscv_vredmaxu_vs_u32m2_u32m1(selected, __riscv_vmv_v_x_u32m1(0, 1), vl);
-                        tk = __riscv_vmv_x_s_u32m1_u32(last);
-                    }
+                int tq = 0;
+                for (; tq + 3 < tile_rows; tq += 4) {
+                    const auto * mask_row = reinterpret_cast<const uint16_t *>(mask_tile + tq * mask_tile_stride);
+                    rvv_fa_mask_active_f16_x4(active_kv + tq, mask_row, mask_tile_stride, kv_tile, slope);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 0]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 1]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 2]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 3]);
+                }
+                for (; tq < tile_rows; ++tq) {
+                    const _Float16 * mask_row =
+                        reinterpret_cast<const _Float16 *>(mask_tile + tq * mask_tile_stride);
+                    const int tk = rvv_fa_mask_active_f16(mask_row, kv_tile, slope);
                     active_kv[tq] = tk;
                     max_active_kv = std::max(max_active_kv, tk);
                 }
@@ -7163,18 +7730,23 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
             if (!use_shared_kv && max_active_kv < KV_TILE_SZ) {
                 rvv_fill_f16(K_f16, 0.0f, DK * KV_TILE_SZ);
             }
+            const _Float16 * K_gemm = K_f16;
             if (use_shared_kv) {
                 const int64_t tile = ik2 * packed_kv_stride_tiles + ic / KV_TILE_SZ;
                 const int64_t local_tile = ic / KV_TILE_SZ;
-                if (local_tile < packed_kv_tiles) {
-                    rvv::memcpy1d(K_f16, packed_k + tile * KV_TILE_SZ * DK, KV_TILE_SZ * DK * sizeof(_Float16));
+                if (local_tile < packed_kv_tiles && max_active_kv == KV_TILE_SZ) {
+                    K_gemm = packed_k + tile * KV_TILE_SZ * DK;
                 } else {
-                    rvv_fill_f16(K_f16, 0.0f, KV_TILE_SZ * DK);
-                }
-                // Preserve padding semantics when a causal tile ends in masked NaN/Inf rows.
-                for (int r = max_active_kv; r < KV_TILE_SZ; ++r) {
-                    for (int d = 0; d < DK; d += 8) {
-                        rvv_fill_f16(K_f16 + (r / 32) * 32 * DK + d * 32 + (r % 32) * 8, 0.0f, 8);
+                    if (local_tile < packed_kv_tiles) {
+                        rvv::memcpy1d(K_f16, packed_k + tile * KV_TILE_SZ * DK, KV_TILE_SZ * DK * sizeof(_Float16));
+                    } else {
+                        rvv_fill_f16(K_f16, 0.0f, KV_TILE_SZ * DK);
+                    }
+                    // Preserve padding semantics when a causal tile ends in masked NaN/Inf rows.
+                    for (int r = max_active_kv; r < KV_TILE_SZ; ++r) {
+                        for (int d = 0; d < DK; d += 8) {
+                            rvv_fill_f16(K_f16 + (r / 32) * 32 * DK + d * 32 + (r % 32) * 8, 0.0f, 8);
+                        }
                     }
                 }
             } else {
@@ -7185,64 +7757,70 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
                 for (int tk = 0; tk < max_active_kv; tk += 32) {
                     const int q_rows = std::min(16, tile_rows - tq);
                     const int k_rows = std::min(32, max_active_kv - tk);
-                    gemm_kernel_f16f16f32_m16_vfwmadot(DK, K_f16 + tk * DK, Q_f16 + tq * DK,
+                    gemm_kernel_f16f16f32_m16_vfwmadot(DK, K_gemm + tk * DK, Q_f16 + tq * DK,
                                     KQ + tq * KV_TILE_SZ + tk, q_rows, k_rows, KV_TILE_SZ, false);
                 }
             }
 
-            bool skip[Q_TILE_SZ] = {};
+            fa_update_softmax_pack_k8(KQ, mask_tile, mask_tile_stride, slope, mask != nullptr,
+                                       logit_softcap, active_kv, nullptr, P_ime2, tile_rows,
+                                       KV_TILE_SZ, DV, M, S, VKQ32);
 
-            fa_update_softmax(KQ, mask32, mask != nullptr, logit_softcap, active_kv, skip,
-                              tile_rows, KV_TILE_SZ, DV, M, S, VKQ32);
-
-            // Softmax remains F32. Only the IME2 PV operands are rounded to F16.
-            // mask32 is dead here and can hold the packed probability tile.
-            auto * P_ime2 = reinterpret_cast<_Float16 *>(mask32);
-            memset(P_ime2, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(_Float16));
-            // Gather K8 word pairs and store eight groups with a segmented stride.
-            const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
-            const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
-            for (int tq = 0; tq < tile_rows; ++tq) {
-                if (skip[tq]) continue;
-                auto * row = P_ime2 + (tq / 16) * 16 * KV_TILE_SZ + (tq % 16) * 8;
-                {
-                    // Tail-undisturbed load zero-pads past row_active without reading stale logits.
-                    const auto zero = __riscv_vfmv_v_f_f32m2(0.0f, KV_TILE_SZ);
-                    const auto p32 = __riscv_vle32_v_f32m2_tu(zero, KQ + tq * KV_TILE_SZ, active_kv[tq]);
-                    const auto p16 = __riscv_vfncvt_f_f_w_f16m1(p32, KV_TILE_SZ);
-                    const auto words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(p16));
-                    vuint64m1x2_t packed;
-                    packed = __riscv_vset_v_u64m1_u64m1x2(packed, 0, __riscv_vrgather_vv_u64m1(words, even, 8));
-                    packed = __riscv_vset_v_u64m1_u64m1x2(packed, 1, __riscv_vrgather_vv_u64m1(words, odd, 8));
-                    __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<uint64_t *>(row), 16 * 8 * sizeof(_Float16), packed, 8);
-                }
-            }
-            if (use_shared_kv) {
+            const bool packed_full_v = use_shared_kv &&
+                (ic / KV_TILE_SZ) < packed_kv_tiles && max_active_kv == KV_TILE_SZ;
+            if (packed_full_v) {
                 const int64_t tile = iv2 * packed_kv_stride_tiles + ic / KV_TILE_SZ;
-                const int64_t local_tile = ic / KV_TILE_SZ;
-                if (local_tile < packed_kv_tiles) {
-                    rvv::memcpy1d(V_f16, packed_v + tile * KV_TILE_SZ * DV, KV_TILE_SZ * DV * sizeof(_Float16));
-                } else {
-                    rvv_fill_f16(V_f16, 0.0f, KV_TILE_SZ * DV);
-                }
-                if (max_active_kv < KV_TILE_SZ) {
-                    const auto zero = __riscv_vfmv_v_f_f16m1((_Float16) 0, 32);
+                const _Float16 * packed_v_tile = packed_v + tile * KV_TILE_SZ * DV;
+                if (tile_rows <= 16) {
                     for (int d = 0; d < DV; d += 32) {
-                        for (int tk = max_active_kv; tk < KV_TILE_SZ; ++tk) {
-                            __riscv_vsse16_v_f16m1(V_f16 + d * KV_TILE_SZ + (tk / 8) * 256 + tk % 8,
-                                                  8 * sizeof(_Float16), zero, 32);
+                        fa_pv_f16f16f32_m16n32_k64_accumulate(
+                            packed_v_tile + d * KV_TILE_SZ, P_ime2,
+                            VKQ32 + d, tile_rows, DV);
+                    }
+                } else {
+                    // First query panel computes directly from the persistent packed V
+                    // tile while caching each V vector into the per-thread TCM buffer.
+                    for (int d = 0; d < DV; d += 32) {
+                        fa_pv_f16f16f32_m16n32_k64_accumulate_cache(
+                            packed_v_tile + d * KV_TILE_SZ, V_f16 + d * KV_TILE_SZ,
+                            P_ime2, VKQ32 + d, 16, DV);
+                    }
+                    for (int tq = 16; tq < tile_rows; tq += 16) {
+                        for (int d = 0; d < DV; d += 32) {
+                            fa_pv_f16f16f32_m16n32_k64_accumulate(
+                                V_f16 + d * KV_TILE_SZ, P_ime2 + tq * KV_TILE_SZ,
+                                VKQ32 + tq * DV + d, std::min(16, tile_rows - tq), DV);
                         }
                     }
                 }
             } else {
-                fa_pack_v_f16(V_f16, (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3,
-                              nbv1, max_active_kv, DV);
-            }
-            for (int tq = 0; tq < tile_rows; tq += 16) {
-                for (int d = 0; d < DV; d += 32) {
-                    fa_pv_f16f16f32_m16n32_k64_accumulate(
-                        V_f16 + d * KV_TILE_SZ, P_ime2 + tq * KV_TILE_SZ,
-                        VKQ32 + tq * DV + d, std::min(16, tile_rows - tq), DV);
+                if (use_shared_kv) {
+                    const int64_t tile = iv2 * packed_kv_stride_tiles + ic / KV_TILE_SZ;
+                    const int64_t local_tile = ic / KV_TILE_SZ;
+                    if (local_tile < packed_kv_tiles) {
+                        rvv::memcpy1d(V_f16, packed_v + tile * KV_TILE_SZ * DV, KV_TILE_SZ * DV * sizeof(_Float16));
+                    } else {
+                        rvv_fill_f16(V_f16, 0.0f, KV_TILE_SZ * DV);
+                    }
+                    if (max_active_kv < KV_TILE_SZ) {
+                        const auto zero = __riscv_vfmv_v_f_f16m1((_Float16) 0, 32);
+                        for (int d = 0; d < DV; d += 32) {
+                            for (int tk = max_active_kv; tk < KV_TILE_SZ; ++tk) {
+                                __riscv_vsse16_v_f16m1(V_f16 + d * KV_TILE_SZ + (tk / 8) * 256 + tk % 8,
+                                                      8 * sizeof(_Float16), zero, 32);
+                            }
+                        }
+                    }
+                } else {
+                    fa_pack_v_f16(V_f16, (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3,
+                                  nbv1, max_active_kv, DV);
+                }
+                for (int tq = 0; tq < tile_rows; tq += 16) {
+                    for (int d = 0; d < DV; d += 32) {
+                        fa_pv_f16f16f32_m16n32_k64_accumulate(
+                            V_f16 + d * KV_TILE_SZ, P_ime2 + tq * KV_TILE_SZ,
+                            VKQ32 + tq * DV + d, std::min(16, tile_rows - tq), DV);
+                    }
                 }
             }
         }

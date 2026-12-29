@@ -552,6 +552,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->set_context(this);
+        }
     }
 
     // init backends
@@ -3151,6 +3154,9 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.mctx_initial_prefill =*/ mctx && mctx->is_initial_prefill(),
+        /*.mctx_packed_kv_prefill =*/ mctx && mctx->is_packed_kv_prefill(),
+        /*.mctx_ime2_fa         =*/ mctx && mctx->is_ime2_fa(),
+        /*.mctx_packed_kv_offset =*/ mctx ? mctx->get_packed_kv_offset() : 0u,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,

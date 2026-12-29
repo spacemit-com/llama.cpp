@@ -124,6 +124,8 @@ public:
     // llama_memory_i
     //
 
+    void set_context(llama_context * lctx) override;
+
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -166,8 +168,15 @@ public:
     ggml_type type_k() const;
     ggml_type type_v() const;
 
+    bool is_ime2_fa_enabled() const;
+
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+
+    ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const;
+    bool prepare_packed_kv(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t & offset);
+    void convert_packed_kv_to_dense();
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -295,6 +304,12 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        ggml_tensor * k_storage = nullptr;
+        ggml_tensor * v_storage = nullptr;
+
+        ggml_tensor * k_packed = nullptr;
+        ggml_tensor * v_packed = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -340,6 +355,8 @@ private:
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
+    llama_context * lctx = nullptr;
+
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
@@ -351,6 +368,16 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // Packed-capable KV caches use one backing allocation. It starts in the
+    // packed layout and switches to dense when a non-IME2 path is requested.
+    // After a full clear the empty backing can be used as packed again.
+    // Other caches allocate only dense storage.
+    bool ime2_fa_enabled = false;
+    bool packed_kv_enabled = false;
+    bool packed_kv_layout = false;
+    bool packed_kv_prefix_valid = true;
+    uint32_t packed_kv_valid_tokens = 0;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -439,6 +466,11 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
     bool     is_initial_prefill() const override;
+    bool     is_packed_kv_prefill() const override;
+    bool     is_ime2_fa() const override;
+    uint32_t get_packed_kv_offset() const override;
+    ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const override;
+    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const override;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -521,4 +553,9 @@ private:
     // consecutively indexed cells. Fused K/V packing may only be consumed
     // directly under this layout.
     bool initial_prefill = false;
+    bool ime2_fa = false;
+
+    // Current ubatch writes/reads the persistent packed K/V sidecar.
+    bool packed_kv_prefill = false;
+    uint32_t packed_kv_offset = 0;
 };

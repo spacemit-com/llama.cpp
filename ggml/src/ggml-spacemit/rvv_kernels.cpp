@@ -2178,8 +2178,8 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
 
         _Float16 * Q_f16  = (_Float16 *) base;
         float *    KQ     = (float *) (base + q_bytes);
-        float *    mask32 = KQ + Q_TILE_SZ * KV_TILE_SZ;
-        float *    VKQ32  = mask32 + Q_TILE_SZ * KV_TILE_SZ;
+        float *    scratch = KQ + Q_TILE_SZ * KV_TILE_SZ;
+        float *    VKQ32   = scratch + Q_TILE_SZ * KV_TILE_SZ;
         _Float16 * V_f16  = (_Float16 *) (VKQ32 + Q_TILE_SZ * DV);
         _Float16 * K_f16  = (_Float16 *) ((char *) V_f16 + v_bytes);
 
@@ -2202,20 +2202,22 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
 
+            const char * mask_tile = nullptr;
+            int64_t      mask_tile_stride = 0;
+
             // skip the tile entirely if all the masks are -inf
             if (mask) {
                 const ggml_fp16_t * mp_row =
                     (const ggml_fp16_t *) ((const char *) mask->data + iq1 * mask->nb[1] +
                                            (iq2 % mask->ne[2]) * mask->nb[2] + (iq3 % mask->ne[3]) * mask->nb[3]);
-                rvv_pack_scaled_f16_as_f32(mask32, KV_TILE_SZ * sizeof(float), mp_row + ic, mask->nb[1], tile_rows,
-                                           kv_tile, slope);
+                mask_tile = reinterpret_cast<const char *>(mp_row + ic);
+                mask_tile_stride = mask->nb[1];
 
                 max_active_kv = 0;
                 for (int tq = 0; tq < tile_rows; tq++) {
-                    int tk = kv_tile;
-                    while (tk > 0 && mask32[tq * KV_TILE_SZ + tk - 1] == -INFINITY) {
-                        --tk;
-                    }
+                    const _Float16 * mask_row =
+                        reinterpret_cast<const _Float16 *>(mask_tile + tq * mask_tile_stride);
+                    const int tk = rvv_fa_mask_active_f16(mask_row, kv_tile, slope);
                     active_kv[tq] = tk;
                     max_active_kv = std::max(max_active_kv, tk);
                 }
@@ -2251,8 +2253,8 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
 
             bool skip[Q_TILE_SZ] = {};
 
-            fa_update_softmax(KQ, mask32, mask != nullptr, logit_softcap, active_kv, skip,
-                              tile_rows, KV_TILE_SZ, DV, M, S, VKQ32);
+            fa_update_softmax(KQ, mask_tile, mask_tile_stride, slope, mask != nullptr,
+                              logit_softcap, active_kv, skip, tile_rows, KV_TILE_SZ, DV, M, S, VKQ32);
 
             const char * v_data = (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3;
             memcpy2d(V_f16, DV * sizeof(_Float16), v_data, nbv1, max_active_kv, DV * sizeof(_Float16));

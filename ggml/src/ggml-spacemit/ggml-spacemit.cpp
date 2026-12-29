@@ -1358,6 +1358,10 @@ static ggml_guid_t ggml_backend_spacemit_guid() {
     return &guid;
 }
 
+bool ggml_backend_spacemit_ime2_enabled(void) {
+    return global_spine_env_info.use_ime2 && global_spine_env_info.vlen == 128;
+}
+
 bool ggml_backend_is_spacemit(ggml_backend_t backend) {
     return backend && backend->iface.get_name == ggml_backend_spacemit_name;
 }

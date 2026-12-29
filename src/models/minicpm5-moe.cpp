@@ -119,11 +119,32 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             cb(gate, "attn_gate_proj", il);
 
-            Qcur = build_rope(Qcur, inp_pos, il);
-            cb(Qcur, "Qcur_rope", il);
+            const llama_rope_params q_rope = model.get_rope_params(cparams, il);
+            const bool use_ime2_fa = mctx && mctx->is_ime2_fa() && !cparams.training;
+            if (use_ime2_fa) {
+                // MiniCPM5 has no Q/K RMSNorm: rotate the projections directly
+                // and fuse the F16 conversion, K8/8x8 packing and optional
+                // packed-cache writes.
+                const float q_fa_scale = hparams.attn_soft_cap ?
+                    kq_scale / hparams.f_attn_logit_softcapping : kq_scale;
+                Qcur = build_fa_packed_q(Qcur, nullptr, inp_pos, q_rope,
+                        q_fa_scale, hparams.f_norm_rms_eps, il);
 
-            Kcur = build_rope(Kcur, inp_pos, il);
-            cb(Kcur, "Kcur_rope", il);
+                const bool use_packed_cache = mctx->is_packed_kv_prefill();
+                const bool produce_packed = mctx->is_initial_prefill() || use_packed_cache;
+                Kcur = build_fa_packed_k(Kcur, nullptr, inp_pos, q_rope,
+                        hparams.f_norm_rms_eps, il, produce_packed, use_packed_cache);
+                Vcur = build_fa_packed_v(Vcur, il, produce_packed, use_packed_cache);
+            } else {
+                Qcur = build_rope(Qcur, inp_pos, il);
+                cb(Qcur, "Qcur_rope", il);
+
+                Kcur = build_rope(Kcur, inp_pos, il);
+                cb(Kcur, "Kcur_rope", il);
+            }
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+            cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
                     NULL, NULL,  // wo will be applied after gating
