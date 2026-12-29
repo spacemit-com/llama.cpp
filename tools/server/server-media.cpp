@@ -202,7 +202,7 @@ static bool server_media_arch_is_gemma4_audio(const std::string & arch_name) {
 }
 
 struct server_media_config_modalities {
-    bool has_explicit_modality = false;
+    bool parsed = false;
     bool wants_vision = true;
     bool wants_audio = false;
 };
@@ -245,8 +245,8 @@ static server_media_config_modalities server_media_resolve_config_modalities(con
                 server_media_json_has_architecture(config, "Gemma4Audio") ||
                 server_media_json_has_architecture(config, "Qwen3ASRForConditionalGeneration");
 
-        result.has_explicit_modality = has_vision_model || has_audio_model;
-        if (result.has_explicit_modality) {
+        result.parsed = config.is_object();
+        if (has_vision_model || has_audio_model) {
             result.wants_vision = has_vision_model;
             result.wants_audio = has_audio_model;
         } else if (audio_only_arch) {
@@ -656,9 +656,7 @@ static int server_media_decode_embd(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
 bool server_media_context::tts_config_matches(const common_params & params) {
-    return !params.smt_config_dir.empty() &&
-           (params.media_backend == "auto" || params.media_backend == "smt") &&
-           smt_tts_context::matches(params.smt_config_dir);
+    return server_media_select(params).from_config && smt_tts_context::matches(params.smt_config_dir);
 }
 
 std::unique_ptr<server_media_context> server_media_context::init_tts(const common_params & params) {
@@ -681,6 +679,51 @@ std::unique_ptr<server_media_context> server_media_context::init_tts(const commo
 }
 #endif
 
+server_media_selection server_media_select(const common_params & params) {
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    const auto & mode = params.media_backend;
+    if (mode != "auto" && mode != "mtmd" && mode != "smt") {
+        throw std::runtime_error("media backend must be one of: auto, mtmd, smt");
+    }
+    if (mode != "mtmd" && !params.smt_config_dir.empty()) {
+        return {server_media_backend::smt, true};
+    }
+    if (mode == "mtmd") {
+        return {server_media_backend::mtmd, false};
+    }
+    if (mode == "smt") {
+        return {server_media_backend::smt, false};
+    }
+#endif
+    return {params.mmproj.path.empty() ? server_media_backend::none : server_media_backend::mtmd, false};
+}
+
+mtmd_caps server_media_offline_caps(const common_params & params) {
+    const auto selection = server_media_select(params);
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    if (selection.from_config) {
+        if (smt_tts_context::matches(params.smt_config_dir)) {
+            return {false, false, true};
+        }
+        const auto m = server_media_resolve_config_modalities(params.smt_config_dir);
+        if (!m.parsed) {
+            return {};
+        }
+        if (params.smt_multi_asr) {
+            return {false, true, false};
+        }
+        return {m.wants_vision, m.wants_audio, false};
+    }
+    if (selection.backend == server_media_backend::smt) {
+        return {!params.no_mmproj && !params.mmproj.path.empty(), false, false};
+    }
+#endif
+    if (selection.backend == server_media_backend::mtmd && !params.no_mmproj && !params.mmproj.path.empty()) {
+        return mtmd_get_cap_from_file(params.mmproj.path.c_str());
+    }
+    return {};
+}
+
 std::unique_ptr<server_media_context> server_media_context::init(
         llama_context * ctx_llama,
         llama_model * model,
@@ -688,29 +731,8 @@ std::unique_ptr<server_media_context> server_media_context::init(
         const common_params & params,
         const mtmd_context_params & mtmd_params,
         std::unique_ptr<media_worker> worker) {
-    const bool has_mmproj = !params.mmproj.path.empty();
-
-    std::string backend_pref = "auto";
-#if defined(LLAMA_SERVER_SMT_MTMD)
-    backend_pref = params.media_backend;
-    const bool has_smt_config = !params.smt_config_dir.empty();
-#else
-    const bool has_smt_config = false;
-#endif
-
-    if (backend_pref != "auto" && backend_pref != "mtmd" && backend_pref != "smt") {
-        throw std::runtime_error("media backend must be one of: auto, mtmd, smt");
-    }
-
-    server_media_backend selected = server_media_backend::none;
-    if (backend_pref == "mtmd") {
-        selected = server_media_backend::mtmd;
-    } else if (backend_pref == "smt" || has_smt_config) {
-        selected = server_media_backend::smt;
-    } else if (has_mmproj) {
-        selected = server_media_backend::mtmd;
-    }
-
+    const auto selection = server_media_select(params);
+    const auto selected = selection.backend;
     if (selected == server_media_backend::none) {
         return nullptr;
     }
@@ -719,12 +741,12 @@ std::unique_ptr<server_media_context> server_media_context::init(
     ctx->pimpl->mode = selected;
     ctx->pimpl->vocab = vocab;
     if (!worker) {
-        worker.reset(new media_worker(backend_pref == "auto" ? (selected == server_media_backend::mtmd ? "mtmd" : "smt") : backend_pref));
+        worker.reset(new media_worker(selected == server_media_backend::mtmd ? "mtmd" : "smt"));
     }
     ctx->pimpl->worker = std::move(worker);
 
     if (selected == server_media_backend::mtmd) {
-        if (!has_mmproj) {
+        if (params.mmproj.path.empty()) {
             throw std::runtime_error("media backend 'mtmd' selected but --mmproj is not set");
         }
         ctx->pimpl->mtmd_ctx = ctx->pimpl->worker->invoke("mtmd_init_from_file", [&]() {
@@ -740,7 +762,7 @@ std::unique_ptr<server_media_context> server_media_context::init(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
     if (selected == server_media_backend::smt) {
-        if (!has_smt_config && !has_mmproj) {
+        if (!selection.from_config && params.mmproj.path.empty()) {
             throw std::runtime_error("media backend 'smt' requires --smt-config-dir or --mmproj");
         }
 
@@ -760,7 +782,7 @@ std::unique_ptr<server_media_context> server_media_context::init(
                 ctx->pimpl->tok_img_beg = std::move(boundaries.first);
                 ctx->pimpl->tok_img_end = std::move(boundaries.second);
             } catch (const std::exception & e) {
-                if (!has_smt_config) {
+                if (!selection.from_config) {
                     throw;
                 }
                 SRV_WRN("[server-media] failed to initialize SMT vision backend from '%s': %s\n", config_dir.c_str(), e.what());
