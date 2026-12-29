@@ -2598,7 +2598,7 @@ private:
             kernel::gemm_context gemm_exec{
                 *ctx.runtime, ctx.ith, ctx.nth,
                 { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
-                { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size }, false,
+                { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
             };
             if (ggml_spacemit_ffn_i4_eligible(first, second) &&
                 kernel::gemm_int4_swiglu(kernel::gemm_activation_view::from_raw(x->data), x->nb[1] / sizeof(float),
@@ -2608,6 +2608,7 @@ private:
                     { size_t(x->ne[1]), size_t(glu->ne[0]), size_t(x->ne[0]) }, gemm_exec)) {
                 return true;
             }
+            ctx.a_reuse_src = nullptr;
             if (!compute_forward(ctx, first)) {
                 return false;
             }
@@ -2616,6 +2617,7 @@ private:
                 return false;
             }
             ctx.sync();
+            ctx.a_retained_src = nullptr;
             spacemit_kernels::rvv::forward_glu_swiglu_f32(ctx, glu);
             return true;
         }
@@ -2929,13 +2931,14 @@ private:
                 *ctx.runtime, ctx.ith, ctx.nth,
                 { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
                 { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
-                ctx.a_reuse_src == src1,
+                ctx.a_reuse_src == src1 ? ctx.a_layout : ggml::spacemit::a_pack::NONE,
             };
             if (kernel::gemm_kernel<kernel::isa::IME2>(
                     activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
                     output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
-                if (gemm_exec.retain_a) {
+                if (gemm_exec.retain_a != ggml::spacemit::a_pack::NONE) {
                     ctx.a_retained_src = src1;
+                    ctx.a_layout = gemm_exec.retain_a;
                 }
                 return true;
             }

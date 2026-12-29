@@ -21,6 +21,7 @@
 namespace spacemit_kernels::kernel {
 
 namespace ime2 = spacemit_kernels::ime2;
+using ggml::spacemit::a_pack;
 
 static void share_a16(gemm_context & ctx, int8_t * a, float * sa, size_t k,
                       size_t first, size_t count, size_t lane) {
@@ -265,6 +266,11 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }
     const auto * sibling_a = use_a ? sibling + panel_bytes : nullptr;
     const auto * sibling_sa = use_a ? reinterpret_cast<const float *>(sibling_a + capacity * 32 * k) : nullptr;
+    // With a fixed M split, one round leaves every local A tile and scale intact beyond the node barrier.
+    if (balanced && !use_a && group_tiles <= capacity) {
+        ctx.retain_a = use_b ? a_pack::INT4_PAIRED_B : a_pack::INT4;
+    }
+    const bool hit = ctx.retain_a != a_pack::NONE && ctx.reuse_a == ctx.retain_a;
     prefill_phase_stats phase("int4", shape, ctx.ith);
     size_t fallback_tiles = 0;
     size_t shared_a_tiles = 0;
@@ -274,7 +280,7 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     uint64_t wait_ns = 0;
     for (size_t m = m_first; m < m_last; m += capacity) {
         const size_t count = std::min(capacity, m_last - m);
-        for (size_t i = use_a ? side : 0; i < count; i += use_a ? 2 : 1) {
+        for (size_t i = use_a ? side : 0; !hit && i < count; i += use_a ? 2 : 1) {
             const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
             const prefill_phase_timer timer(phase, phase.a, phase.ac);
             ime2::pack_i4_m32_adj(x, activation_stride, int(k), a + i * 32 * k, sa + i * 32);
@@ -347,13 +353,13 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }
     static const bool trial_trace = std::getenv("GGML_SPACEMIT_I4_TRIAL_TRACE") != nullptr;
     if (trial_trace) {
-        std::fprintf(stderr, "I4_TRIAL mode=%s M=%zu N=%zu K=%zu worker=%u apack_tiles=%zu bpack_panels=%zu remote_a=%zu remote_b=%zu copies=%zu wait_ns=%llu wait_calls=%zu fallback=%zu\n",
+        std::fprintf(stderr, "I4_TRIAL mode=%s M=%zu N=%zu K=%zu worker=%u apack_tiles=%zu bpack_panels=%zu remote_a=%zu remote_b=%zu copies=%zu wait_ns=%llu wait_calls=%zu fallback=%zu reuse=%d\n",
                      ready_b ? "tcm" : use_a ? "a" : use_b ? "b" : "base", shape.m, shape.n, k, ctx.ith,
-                     (m_last - m_first) - shared_a_tiles,
+                     hit ? 0 : (m_last - m_first) - shared_a_tiles,
                      ready_b ? 0 : (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels,
                      shared_a_tiles, shared_b_panels,
                      ready_b ? (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels : 0,
-                     (unsigned long long) wait_ns, wait_calls, fallback_tiles);
+                     (unsigned long long) wait_ns, wait_calls, fallback_tiles, int(hit));
     }
     return true;
 }
@@ -526,8 +532,8 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     auto *       b     = static_cast<int8_t *>(tcm);
     auto *       a     = b + (cache && !bases ? 0 : panel_bytes * (ping_pong ? 2 : 1));
     auto *       sa    = reinterpret_cast<float *>(a + capacity * 16 * k);
-    const bool   hit   = shared_pack && ctx.reuse_a;
-    ctx.retain_a = shared_pack;
+    const bool   hit   = shared_pack && ctx.reuse_a == a_pack::INT8;
+    ctx.retain_a = shared_pack ? a_pack::INT8 : a_pack::NONE;
     const bool legacy_b = fixed_zp_8 && resident::enabled();
     auto pack_panel = [&](size_t n, int8_t * dst) {
         const auto * blocks = legacy_b ? resident::restore(resident::panel(weight.data(), n, k / 32), k / 32) :

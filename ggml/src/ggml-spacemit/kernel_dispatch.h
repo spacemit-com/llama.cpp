@@ -3,6 +3,7 @@
 #if defined(RISCV64_SPACEMIT_IME2)
 #define GGML_COMMON_DECL_CPP
 #include "repack.h"
+#include "spacemit-context.h"
 
 #include <packed_ptr.hpp>
 #include <spert.hpp>
@@ -36,8 +37,8 @@ struct gemm_context {
     uint32_t nth;
     gemm_buffer workspace;
     gemm_buffer tcm;
-    bool reuse_a;
-    bool retain_a = false;
+    ggml::spacemit::a_pack reuse_a = ggml::spacemit::a_pack::NONE;
+    ggml::spacemit::a_pack retain_a = ggml::spacemit::a_pack::NONE;
 };
 
 bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,

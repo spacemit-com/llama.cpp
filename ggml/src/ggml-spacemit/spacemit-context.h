@@ -14,6 +14,8 @@ namespace ggml::spacemit {
 
 inline constexpr size_t cache_line_size_f32 = 64 / sizeof(float);
 
+enum class a_pack : uint8_t { NONE, INT8, INT4, INT4_PAIRED_B };
+
 struct context {
     spert::Context *        runtime       = nullptr;
     uint32_t                ith           = 0;
@@ -23,6 +25,7 @@ struct context {
     spert::SharedBufferView shared        = {};
     const ggml_tensor *     a_reuse_src = nullptr;
     const ggml_tensor *     a_retained_src = nullptr;
+    a_pack                  a_layout = a_pack::NONE;
 
     void reset(spert::Context & runtime_in, uint32_t ith_in, uint32_t nth_in,
                void * workspace_in, size_t workspace_size_in, spert::SharedBufferView shared_in) {
@@ -34,6 +37,7 @@ struct context {
         shared         = shared_in;
         a_reuse_src = nullptr;
         a_retained_src = nullptr;
+        a_layout = a_pack::NONE;
     }
 
     void clear() {
@@ -45,6 +49,7 @@ struct context {
         shared         = {};
         a_reuse_src = nullptr;
         a_retained_src = nullptr;
+        a_layout = a_pack::NONE;
     }
 
     void sync() { runtime->sync(); }
