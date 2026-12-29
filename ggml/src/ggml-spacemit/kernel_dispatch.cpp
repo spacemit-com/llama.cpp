@@ -38,7 +38,7 @@ static int8_t * aligned_workspace(gemm_context & ctx, size_t count, size_t strid
 
 template <>
 bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_stride,
-                            gemm_weight_view weight, size_t weight_stride, bool fixed_zp_8,
+                            gemm_weight_view weight, size_t weight_stride, gemm_weight_kind weight_kind,
                             gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx) {
     const size_t k           = shape.k;
     const bool   k64         = k > 0 && k % 64 == 0;
@@ -50,9 +50,40 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     const size_t nt          = shape.n / 32;
     const size_t tile_bytes  = 16 * (k + sizeof(float));
     const size_t panel_bytes = k64 ? 32 * k + k * sizeof(_Float16) : 32 * (k + sizeof(float));
-    if (shape.m % 16 || shape.n % 32 || shape.k % 32 || !nth || ith >= nth ||
+    if (shape.m % 16 || shape.n % 32 || shape.k % 32 ||
+        (weight_kind == gemm_weight_kind::q5_1 && !k64) || !nth || ith >= nth ||
         !tcm || tcm_size < panel_bytes + tile_bytes || __riscv_vlenb() != 128) {
         return false;
+    }
+    if (weight_kind == gemm_weight_kind::q5_1) {
+        const size_t need = mt * 16 * (k + sizeof(float));
+        auto * aws = aligned_workspace(ctx, need, 1);
+        if (!aws || tcm_size < panel_bytes) {
+            return false;
+        }
+        auto * a_all  = aws;
+        auto * sa_all = reinterpret_cast<float *>(a_all + mt * 16 * k);
+        const size_t am0 = mt * ith / nth;
+        const size_t am1 = mt * (ith + 1) / nth;
+        for (size_t m = am0; m < am1; ++m) {
+            ime2::pack_q8_rows_m16(activation.tile_ptr_strided(m * 16, 0, activation_stride),
+                                   activation_stride, int(k), a_all + m * 16 * k, sa_all + m * 16);
+        }
+        ctx.runtime.sync();
+        auto * panel = static_cast<int8_t *>(tcm);
+        const size_t first = nt * ith / nth;
+        const size_t last  = nt * (ith + 1) / nth;
+        for (size_t n = first; n < last; ++n) {
+            const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
+            const bool direct = ime2::pack_q5_1_i8_hp_n32(blocks, k, panel);
+            for (size_t m = 0; m < mt; ++m) {
+                auto * tile = output.tile_ptr_strided(m * 16, n * 32, output_stride);
+                ime2::gemm_int8_prefill_m16n32(a_all + m * 16 * k, panel, k,
+                                               reinterpret_cast<uint8_t *>(tile),
+                                               output_stride * sizeof(float), sa_all + m * 16, direct);
+            }
+        }
+        return true;
     }
     // A K32 panel can also hold the per-column FP32 fallback (K is a multiple of 64).
     static_assert(64 * sizeof(_Float16) >= 32 * sizeof(float), "K32 panel must fit fallback scales");
@@ -119,7 +150,10 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     ctx.retain_a = shared_pack;
     auto pack_panel = [&](size_t n, int8_t * dst) {
         const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
-        return ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst);
+        if (weight_kind == gemm_weight_kind::q5_1) {
+            return ime2::pack_q5_1_i8_hp_n32(blocks, k, dst);
+        }
+        return ime2::pack_int8_prefill_b_n32(blocks, k, weight_kind == gemm_weight_kind::q4_fixed8, dst);
     };
     panel_state * self    = nullptr;
     panel_state * peer    = nullptr;

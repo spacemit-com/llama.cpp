@@ -365,6 +365,8 @@ extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks
 void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst);
 // Pack one INT8-prefill N32 panel; returns true when the HP layout was produced.
 bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel);
+// Pack a repacked Q5_1 N32 panel directly into the HP int8 layout.
+bool pack_q5_1_i8_hp_n32(const void * blocks, size_t k, int8_t * panel);
 
 // The integer kernel takes K/32 blocks. HP takes K elements (K % 64 == 0).
 extern "C" void gemm_kernel_i8i8_m16n32(const int8_t * a,

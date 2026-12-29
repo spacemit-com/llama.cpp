@@ -727,6 +727,48 @@ private:
         const int64_t gemm_k = ne10;
         const int64_t gemm_n = ne01;
 
+#if defined(RISCV64_SPACEMIT_IME2)
+        // Q5_K is repacked as Q5_1 N32/K32 tiles. Prefill can run the same
+        // M16xN32 INT8 HP microkernel as dense Q4 by centering q-zp in int8
+        // and keeping the original FP16 per-block scales.
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q5_K> && INTER_SIZE == 32 && NB_COLS == 32) {
+            static const bool int8_prefill_enabled = [] {
+                const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (int8_prefill_enabled && global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
+                !src0->view_src && ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                src1->ne[2] == 1 && src1->ne[3] == 1 && gemm_m >= 16 && gemm_m % 16 == 0 &&
+                gemm_n > 0 && gemm_n % 32 == 0 && gemm_k > 0 && gemm_k % 64 == 0 &&
+                src0->ne[0] <= INT32_MAX / (127 * 127) && src1->nb[0] == sizeof(float) &&
+                dst->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
+                dst->nb[1] % sizeof(float) == 0) {
+                namespace kernel = spacemit_kernels::kernel;
+                const auto activation = kernel::gemm_activation_view::from_raw(src1->data);
+                const auto weight     = kernel::gemm_weight_view::from_raw(src0->data);
+                const auto output     = kernel::gemm_output_view::from_raw(dst->data);
+                kernel::gemm_context gemm_exec{
+                    *ctx.runtime, ctx.ith, ctx.nth,
+                    { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                    { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+                    ctx.a_reuse_src == src1,
+                };
+                const size_t weight_stride =
+                    static_cast<size_t>(gemm_k / 32) * sizeof(spacemit_kernels::nrow_block_q5_1<32>);
+                if (kernel::gemm_kernel<kernel::isa::IME2>(
+                        activation, src1->nb[1] / sizeof(float), weight, weight_stride,
+                        kernel::gemm_weight_kind::q5_1, output, dst->nb[1] / sizeof(float),
+                        { static_cast<size_t>(gemm_m), static_cast<size_t>(gemm_n), static_cast<size_t>(gemm_k) },
+                        gemm_exec)) {
+                    if (gemm_exec.retain_a) {
+                        ctx.a_retained_src = src1;
+                    }
+                    return;
+                }
+            }
+        }
+#endif
+
         const gemm_path_i8 & path = dense_ops_;
         if (!path.kernel) {
             GGML_ABORT("no kernel implementation found for the block type");
@@ -2879,7 +2921,10 @@ private:
                 ctx.a_reuse_src == src1,
             };
             if (kernel::gemm_kernel<kernel::isa::IME2>(
-                    activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
+                    activation, a_src_stride / sizeof(float), weight,
+                    (K / KB) * sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>),
+                    Mode == q41_zero_point_mode::fixed_8 ? kernel::gemm_weight_kind::q4_fixed8 :
+                                                           kernel::gemm_weight_kind::q4_dynamic,
                     output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
                 if (gemm_exec.retain_a) {
                     ctx.a_retained_src = src1;
