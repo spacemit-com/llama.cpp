@@ -4,6 +4,7 @@
 
 #include "ime_kernels.h"
 #include "int4_pack.h"
+#include "i4_resident.h"
 #include "rvv_kernels.h"
 #include <riscv_vector.h>
 
@@ -153,6 +154,40 @@ static void gemm_q40_reference(const float * x, size_t activation_stride, const 
     }
 }
 
+static inline void copy_panel(int8_t * dst, const int8_t * src, size_t bytes) {
+    while (bytes >= 2048) {
+        asm volatile(
+            "vl4re8.v v0, (%0)\n\t"
+            "vl4re8.v v4, (%1)\n\t"
+            "vl4re8.v v8, (%2)\n\t"
+            "vs4r.v v0, (%4)\n\t"
+            "vl4re8.v v12, (%3)\n\t"
+            "vs4r.v v4, (%5)\n\t"
+            "vs4r.v v8, (%6)\n\t"
+            "vs4r.v v12, (%7)"
+            :
+            : "r"(src), "r"(src + 512), "r"(src + 1024), "r"(src + 1536),
+              "r"(dst), "r"(dst + 512), "r"(dst + 1024), "r"(dst + 1536)
+            : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
+        src += 2048;
+        dst += 2048;
+        bytes -= 2048;
+    }
+    while (bytes >= 1024) {
+        const auto x0 = __riscv_vle8_v_i8m4(src, 512);
+        const auto x1 = __riscv_vle8_v_i8m4(src + 512, 512);
+        __riscv_vse8_v_i8m4(dst, x0, 512);
+        __riscv_vse8_v_i8m4(dst + 512, x1, 512);
+        dst += 1024;
+        src += 1024;
+        bytes -= 1024;
+    }
+    if (bytes) {
+        std::memcpy(dst, src, bytes);
+    }
+}
+
 static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation_stride,
                               gemm_weight_view weight, size_t weight_stride,
                               gemm_output_view output, size_t output_stride,
@@ -175,6 +210,7 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     while (ctx.nth % groups) {
         --groups;
     }
+    const bool ready_b = resident::enabled();
     const size_t local_capacity = (ctx.tcm.size - panel_bytes) / tile_bytes;
     const size_t lanes = ctx.nth / groups;
     static const bool share_a = [] {
@@ -249,11 +285,16 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
             ctx.runtime.sync();
         }
         const auto pack = [&](size_t n, int8_t * panel) {
+            if (ready_b) {
+                const auto * src = resident::panel(weight.data(), n, k / 32);
+                const prefill_phase_timer timer(phase, phase.b, phase.bc);
+                copy_panel(panel, src, panel_bytes);
+                return resident::valid(panel, k / 32);
+            }
             const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
             return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(blocks, panel, k / 32));
         };
         const auto compute = [&](size_t n, const int8_t * panel, bool packed) {
-            const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
             const auto * sb = reinterpret_cast<const _Float16 *>(panel + 16 * k);
             for (size_t i = 0; i < count; ++i) {
                 const bool remote_a = use_a && i % 2 != side;
@@ -263,6 +304,7 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
                 if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc), ime2::i4_hp_m32n32(ai, panel, k / 32,
                                         tile, output_stride * sizeof(float), sai, sb))) {
                     const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
+                    const auto * blocks = ready_b ? resident::restore(panel, k / 32) : weight.tile_ptr_strided(n, 0, weight_stride);
                     gemm_q40_reference(x, activation_stride, blocks, k, tile, output_stride, packed);
                     ++fallback_tiles;
                 }
@@ -305,11 +347,13 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }
     static const bool trial_trace = std::getenv("GGML_SPACEMIT_I4_TRIAL_TRACE") != nullptr;
     if (trial_trace) {
-        std::fprintf(stderr, "I4_TRIAL mode=%s M=%zu N=%zu K=%zu worker=%u apack_tiles=%zu bpack_panels=%zu remote_a=%zu remote_b=%zu wait_ns=%llu wait_calls=%zu fallback=%zu\n",
-                     use_a ? "a" : use_b ? "b" : "base", shape.m, shape.n, k, ctx.ith,
+        std::fprintf(stderr, "I4_TRIAL mode=%s M=%zu N=%zu K=%zu worker=%u apack_tiles=%zu bpack_panels=%zu remote_a=%zu remote_b=%zu copies=%zu wait_ns=%llu wait_calls=%zu fallback=%zu\n",
+                     ready_b ? "tcm" : use_a ? "a" : use_b ? "b" : "base", shape.m, shape.n, k, ctx.ith,
                      (m_last - m_first) - shared_a_tiles,
-                     (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels,
-                     shared_a_tiles, shared_b_panels, (unsigned long long) wait_ns, wait_calls, fallback_tiles);
+                     ready_b ? 0 : (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels,
+                     shared_a_tiles, shared_b_panels,
+                     ready_b ? (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels : 0,
+                     (unsigned long long) wait_ns, wait_calls, fallback_tiles);
     }
     return true;
 }
@@ -354,22 +398,29 @@ bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,
                                  activation_stride, int(k), a + i * 32 * k, sa + i * 32);
         }
         for (size_t n = nt * lane / lanes; n < nt * (lane + 1) / lanes; ++n) {
-            const auto * gate_blocks = gate.tile_ptr_strided(n, 0, blocks);
-            const auto * up_blocks = up.tile_ptr_strided(n, 0, blocks);
-            const bool gate_packed = (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(gate_blocks, b0, blocks));
-            const bool up_packed = (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(up_blocks, b1, blocks));
+            const auto prepare = [&](gemm_weight_view w, int8_t * dst) {
+                prefill_phase_timer timer(phase, phase.b, phase.bc);
+                if (!resident::enabled()) {
+                    return ime2::pack_i4_n32_adj(w.tile_ptr_strided(n, 0, blocks), dst, blocks);
+                }
+                copy_panel(dst, resident::panel(w.data(), n, blocks), panel_bytes);
+                return resident::valid(dst, blocks);
+            };
+            const bool gate_packed = prepare(gate, b0);
+            const bool up_packed = prepare(up, b1);
             for (size_t i = 0; i < count; ++i) {
-                const auto compute = [&](bool packed, const void * weight, const int8_t * panel, float * dst) {
+                const auto compute = [&](bool packed, gemm_weight_view weight, const int8_t * panel, float * dst) {
                     if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc),
                         ime2::i4_hp_m32n32(a + i * 32 * k, panel, blocks, dst, 32 * sizeof(float),
                                           sa + i * 32, reinterpret_cast<const _Float16 *>(panel + 16 * k)))) {
                         gemm_q40_reference(activation.tile_ptr_strided((m + i) * 32, 0, activation_stride),
-                                           activation_stride, weight, k, dst, 32, packed);
+                                           activation_stride, resident::enabled() ? resident::restore(panel, blocks) :
+                                               weight.tile_ptr_strided(n, 0, blocks), k, dst, 32, packed);
                         ++fallback;
                     }
                 };
-                compute(gate_packed, gate_blocks, b0, gate_tile);
-                compute(up_packed, up_blocks, b1, up_tile);
+                compute(gate_packed, gate, b0, gate_tile);
+                compute(up_packed, up, b1, up_tile);
                 const prefill_phase_timer timer(phase, swiglu_ns, swiglu_calls);
                 auto * dst = output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
                 for (size_t r = 0; r < 32; r += 2) {
@@ -477,8 +528,10 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     auto *       sa    = reinterpret_cast<float *>(a + capacity * 16 * k);
     const bool   hit   = shared_pack && ctx.reuse_a;
     ctx.retain_a = shared_pack;
+    const bool legacy_b = fixed_zp_8 && resident::enabled();
     auto pack_panel = [&](size_t n, int8_t * dst) {
-        const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
+        const auto * blocks = legacy_b ? resident::restore(resident::panel(weight.data(), n, k / 32), k / 32) :
+                                       weight.tile_ptr_strided(n, 0, weight_stride);
         return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst));
     };
     panel_state * self    = nullptr;

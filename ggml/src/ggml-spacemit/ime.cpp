@@ -9,6 +9,7 @@
 #include "ggml-cpu.h"
 #include "ime_kernels.h"
 #include "repack.h"
+#include "i4_resident.h"
 #if defined(RISCV64_SPACEMIT_IME2)
 #    include "kernel_dispatch.h"
 #endif
@@ -41,6 +42,9 @@
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
+
+namespace i4b = spacemit_kernels::resident;
+
 // The transpose kernel uses one shared batch stride and writes dense rows.
 // Equal element counts alone do not guarantee either layout property.
 static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
@@ -2571,6 +2575,17 @@ private:
         return true;
     }
 
+    void dequant_panel(const uint8_t * weights, size_t nt, size_t k, size_t k0, size_t kk, void * dst,
+                       bool resident_b, size_t stride) const {
+        if (resident_b) {
+            spacemit_kernels::ime2::resident_f16(i4b::panel(weights, nt, k / KB), k / KB, k0 / KB, kk / KB, dst);
+        } else {
+            ops_.dequantpack_b((void *) (weights + nt * stride + (k0 / KB) * KB_BYTES),
+                               0, int64_t(stride), dst, 0, int64_t(kk / 8) * 512,
+                               1, int64_t(kk / KB), 1, int64_t(kk / 8));
+        }
+    }
+
     // INT4 includes the split SwiGLU in the fused node. FP16 keeps it separate.
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -2695,12 +2710,7 @@ private:
                 const size_t  nt      = task % nt_count;
                 ggml_tensor * dst     = projections[task / nt_count];
                 auto *        weights = static_cast<uint8_t *>(dst->src[0]->data);
-                ops_.dequantpack_b((void *) (weights + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                                   0, static_cast<int64_t>(b_row_stride),
-                                   (void *) b_tile, 0,
-                                   static_cast<int64_t>((kk / 8) * 512),
-                                   1, static_cast<int64_t>(kk / KB),
-                                   1, static_cast<int64_t>(kk / 8));
+                dequant_panel(weights, nt, K, k0, kk, b_tile, i4b::enabled(), b_row_stride);
                 for (size_t mt = 0; mt < mt_count; ++mt) {
                     const size_t m0  = mt * F16_M_TILE;
                     float *      out = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + m0 * dst->nb[1]) +
@@ -2785,13 +2795,13 @@ private:
 
         const gemm_path_f16 & ops = ops_;
         const auto & pack_func   = ops.castpack_a;
-        const auto & q41_func    = ops.dequantpack_b;
         const auto   gemv_func   = ops.dot_gemv;
         const auto & reduce_func = ops.reducesum;
 
         const auto * a_src = reinterpret_cast<const uint8_t *>(src1->data);
         const auto * b_src = reinterpret_cast<const uint8_t *>(src0->data);
         auto *       out   = reinterpret_cast<uint8_t *>(dst->data);
+        const bool resident_b = Mode == q41_zero_point_mode::fixed_8 && i4b::enabled();
 
         if (small_m_fused_supported(M, K) && src1->ne[2] == 1 && src1->ne[3] == 1) {
             constexpr size_t a_blk_len = 32;
@@ -2833,7 +2843,9 @@ private:
             for (int64_t ni = static_cast<int64_t>(ith) * tile_cols; ni < static_cast<int64_t>(N);
                  ni += static_cast<int64_t>(tile_cols) * nth) {
                 const size_t nb_real = std::min(N - static_cast<size_t>(ni), tile_cols);
-                const uint8_t * b_row = b_src + ni * b_row_stride;
+                const uint8_t * b_row = resident_b ?
+                    reinterpret_cast<const uint8_t *>(i4b::restore(i4b::panel(b_src, ni / 32, k_blks), k_blks)) :
+                    b_src + ni * b_row_stride;
                 GGML_ASSERT(out_row_stride % sizeof(float) == 0);
                 const auto fused = Mode == q41_zero_point_mode::fixed_8
                     ? spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40
@@ -2893,7 +2905,10 @@ private:
                     const int64_t nb_real = std::min((int64_t) N - ni, (int64_t) tile_cols);
                     const uint8_t * b_row = b_src + ni * b_row_stride;
                     auto *          c_row = reinterpret_cast<float *>(out) + ni;
-                    if (expanded) {
+                    if (resident_b) {
+                        const auto * panel = reinterpret_cast<const uint8_t *>(i4b::panel(b_src, ni / 32, k_blks));
+                        spacemit_kernels::ime2::gemv_resident(gemv_a, panel, c_row, nb_real, k_blks, expanded);
+                    } else if (expanded) {
                         expanded_gemv(gemv_a, b_row, c_row, (size_t) nb_real, k_blks, expanded);
                     } else {
                         gemv_func(gemv_a, b_row, c_row, (size_t) nb_real, k_blks);
@@ -2953,13 +2968,7 @@ private:
                     for (size_t nt_i = (size_t) ith; nt_i < nt_count; nt_i += (size_t) nth) {
                         const size_t n0 = nt_i * n_tile;
                         const size_t nc = std::min(n_tile, N - n0);
-                        q41_func((void *) (b_src + nt_i * b_row_stride + (k0 / KB) * KB_BYTES),
-                                 0,
-                                 static_cast<int64_t>(b_row_stride),
-                                 (void *) b_tile, 0,
-                                 static_cast<int64_t>(kk / 8) * 512,
-                                 1, static_cast<int64_t>(kk / KB),
-                                 1, static_cast<int64_t>(kk / 8));
+                        dequant_panel(b_src, nt_i, K, k0, kk, b_tile, resident_b, b_row_stride);
                         for (size_t mt = 0; mt < m_tiles; ++mt) {
                             const size_t tm0    = mt * m_tile;
                             float *     c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
@@ -2994,13 +3003,7 @@ private:
                     const size_t nc = std::min(n_tile, N - n0);
                     for (size_t k0 = 0; k0 < K; k0 += kb) {
                         const size_t kk = std::min(kb, K - k0);
-                        q41_func((void *) (b_src + nt_i * b_row_stride + (k0 / KB) * KB_BYTES),
-                                 0,
-                                 static_cast<int64_t>(b_row_stride),
-                                 (void *) b_tile, 0,
-                                 static_cast<int64_t>(kk / 8) * 512,
-                                 1, static_cast<int64_t>(kk / KB),
-                                 1, static_cast<int64_t>(kk / 8));
+                        dequant_panel(b_src, nt_i, K, k0, kk, b_tile, resident_b, b_row_stride);
                         for (size_t m0 = 0; m0 < M; m0 += m_fit) {
                             const size_t m_count = std::min(m_fit, M - m0);
                             const size_t m_tiles = (m_count + m_tile - 1) / m_tile;
@@ -3088,13 +3091,7 @@ private:
                             for (size_t nt = nt_begin; nt < nt_end; ++nt) {
                                 const size_t n0 = nt * n_tile;
                                 const size_t nc = std::min(n_tile, N - n0);
-                                q41_func((void *) (b_src + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                                         0,
-                                         static_cast<int64_t>(b_row_stride),
-                                         (void *) b_tile, 0,
-                                         static_cast<int64_t>(kk / 8) * 512,
-                                         1, static_cast<int64_t>(kk / KB),
-                                         1, static_cast<int64_t>(kk / 8));
+                                dequant_panel(b_src, nt, K, k0, kk, b_tile, resident_b, b_row_stride);
                                 for (size_t mt = 0; mt < m_tiles; ++mt) {
                                     const size_t tm0   = mb + mt * m_tile;
                                     float *       c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
@@ -3207,14 +3204,7 @@ private:
                     if (nt >= nt_count) {
                         return;
                     }
-                    q41_func((void *) (b_src + nt * b_row_stride +
-                                           (slice_k0 / KB) * KB_BYTES),
-                             0,
-                             static_cast<int64_t>(b_row_stride),
-                             (void *) (b_blk + (pos % slots) * b_slot), 0,
-                             static_cast<int64_t>((ks / 8) * 512),
-                             1, static_cast<int64_t>(ks / KB),
-                             1, static_cast<int64_t>(ks / 8));
+                    dequant_panel(b_src, nt, K, slice_k0, ks, (b_blk + (pos % slots) * b_slot), resident_b, b_row_stride);
                 };
 
                 uint64_t seq = 0;   // Monotonic across passes.
@@ -3383,12 +3373,7 @@ private:
                               static_cast<int64_t>(kb * m_tile * sizeof(_Float16)),
                               static_cast<int64_t>(mc), static_cast<int64_t>(kk),
                               1, static_cast<int64_t>(kk / 8));
-                    q41_func((void *) (b_src + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                             0, static_cast<int64_t>(b_row_stride),
-                             (void *) b_tile, 0,
-                             static_cast<int64_t>(kk / 8) * 512,
-                             1, static_cast<int64_t>(kk / KB),
-                             1, static_cast<int64_t>(kk / 8));
+                    dequant_panel(b_src, nt, K, k0, kk, b_tile, resident_b, b_row_stride);
                     spacemit_kernels::ime2::gemm_kernel(
                         mlir::speir::ConstAlignedPackedPtr<
                             _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
@@ -3454,13 +3439,7 @@ private:
                     const size_t nt = (j + skew) % nc_count;
                     const size_t n0 = nt * n_tile;
                     const size_t nc = std::min(n_tile, N - n0);
-                    q41_func((void *) (b_src + nt * b_row_stride + (slice_k0 / KB) * KB_BYTES),
-                             0,
-                             static_cast<int64_t>(b_row_stride),
-                             (void *) b_blk, 0,
-                             static_cast<int64_t>(ks / 8) * 512,
-                             1, static_cast<int64_t>(ks / KB),
-                             1, static_cast<int64_t>(ks / 8));
+                    dequant_panel(b_src, nt, K, slice_k0, ks, b_blk, resident_b, b_row_stride);
                     for (size_t i = 0; i < m_tiles; ++i) {
                         const size_t mt  = (i + skew) % m_tiles;
                         const size_t tm0 = m0 + mt * m_tile;
@@ -3524,6 +3503,9 @@ private:
         GGML_LOG_DEBUG("%s: repack tensor %s (type %s) with q4_0_q41block_f16\n", __func__, t->name, ggml_type_name(t->type));
         switch (t->type) {
             case GGML_TYPE_Q4_0:
+                if (i4b::enabled()) {
+                    return i4b::repack(t, data, data_size);
+                }
                 return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_1:
                 return ggml::cpu::riscv64_spacemit::repack_q4_1_to_q41(t, data, data_size);
@@ -3536,7 +3518,8 @@ private:
 
     void unpack(const ggml_tensor * t, void * data, size_t data_size) const override {
         GGML_LOG_DEBUG("%s: unpack tensor %s from q4_0_q41block_f16\n", __func__, t->name);
-        auto ok = ggml::cpu::riscv64_spacemit::unpack_q41_to_q4_0_common(t, data, data_size);
+        auto ok = t->type == GGML_TYPE_Q4_0 && i4b::enabled() ? i4b::unpack(t, data, data_size) :
+                  ggml::cpu::riscv64_spacemit::unpack_q41_to_q4_0_common(t, data, data_size);
         GGML_ASSERT(ok == 0);
     }
 };
@@ -4056,9 +4039,9 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             }
             break;
         case GGML_TYPE_Q4_0:
-            // Q41Block needs 19 B per row/K32, padded to 32 rows.
+            // Q41 uses 19 bytes per row/K32, native I4I4 uses 20.
             nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
-                         ? remap_block_nbytes(sizeof(block_q4_0), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
+                         ? remap_block_nbytes(sizeof(block_q4_0), (i4b::enabled() ? i4b::block_bytes : sizeof(i4b::block)) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
         case GGML_TYPE_Q4_1:
@@ -4703,7 +4686,7 @@ static bool ffn_projections_eligible(const ggml_tensor * first, const ggml_tenso
         begin[i]           = reinterpret_cast<uintptr_t>(tensors[i]->data);
         const size_t bytes = i < 3 ? ggml_nbytes(tensors[i])
                                    : (size_t(tensors[i]->ne[0]) / 32) * size_t(tensors[i]->ne[1]) *
-                                         sizeof(Q41Block<32, 32, 2>) / 32;
+                                         (i4b::enabled() ? i4b::block_bytes : sizeof(i4b::block)) / 32;
         if (bytes > UINTPTR_MAX - begin[i]) {
             FFN_REJECT("address overflow");
         }
@@ -4721,7 +4704,19 @@ static bool ffn_projections_eligible(const ggml_tensor * first, const ggml_tenso
 }
 
 bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second) {
-    return ffn_projections_eligible(first, second, false);
+    if (!ffn_projections_eligible(first, second, false)) {
+        return false;
+    }
+#if defined(RISCV64_SPACEMIT_IME2)
+    const auto * x = first->src[1];
+    using ggml::cpu::riscv64_spacemit::use_int4_prefill;
+    if (i4b::enabled() &&
+        use_int4_prefill(first->src[0], x->ne[1], first->ne[0], x->ne[0]) &&
+        use_int4_prefill(second->src[0], x->ne[1], second->ne[0], x->ne[0])) {
+        return false;
+    }
+#endif
+    return true;
 }
 
 bool ggml_spacemit_ffn_i4_eligible(const ggml_tensor * first, const ggml_tensor * second) {

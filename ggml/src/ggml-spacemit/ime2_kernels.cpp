@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ime_kernels.h"
 #include "repack.h"
+#include "i4_resident.h"
 #include "rvv_kernels.h"
 #include "spe_kernels_core.h"
 #include "string.h"
@@ -2792,7 +2793,7 @@ void gemm_kernel_i8i4_m1(const uint8_t * quant_a_ptr,
 
 // A stores (dA, -sum(qA), qA); B has a uint8 zero point per row and K32 block.
 // Compute dot(qA,qB) - zpB*sum(qA) in INT32 before applying FP32 scales.
-template <bool fixed_8, bool expanded_a = false>
+template <bool fixed_8, bool expanded_a = false, bool resident_b = false>
 static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
                            float *         c_ptr,
@@ -2805,7 +2806,7 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
     constexpr size_t a_block_bytes = a_data_off + 32 * sizeof(int8_t);
     for (size_t n = 0; n < count_n; n += 32) {
         const size_t nblks = std::min<size_t>(count_n - n, 32);
-        const uint8_t * b = quant_b_data + (n / 32) * k_blks * sizeof(block_type);
+        const uint8_t * b = quant_b_data + (n / 32) * k_blks * (resident_b ? resident::block_bytes : sizeof(block_type));
         float * c = c_ptr + n;
         // clang-format off
         __asm__ volatile(
@@ -2817,6 +2818,9 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "mv s3, %[pExpanded]\n\t"
             ".else\n\t"
             "addi s3, %[pA], %[a_data_off]\n\t"
+            ".endif\n\t"
+            ".if %[resident_b]\n\t"
+            "mv s7, %[pScale]\n\t"
             ".endif\n\t"
             "mv s5, %[pB]\n\t"
             "mv s6, %[pC]\n\t"
@@ -2834,7 +2838,9 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "addi s3, s3, %[a_block_bytes]\n\t"
             ".endif\n\t"
             "flw f0, (s2)\n\t"
+            ".if !%[resident_b]\n\t"
             "lh t2, %[a_sum_off](s2)\n\t"
+            ".endif\n\t"
             "addi s2, s2, %[a_block_bytes]\n\t"
             ".if !%[expanded_a]\n\t"
             "vsetvli t0, x0, e8, m1\n\t"
@@ -2847,23 +2853,41 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             "vxor.vv v18, v18, v18\n\t"
             "vxor.vv v20, v20, v20\n\t"
             "vxor.vv v22, v22, v22\n\t"
+            ".if %[resident_b]\n\t"
+            "vmadot v16, v10, v4, i4\n\t"
+            "vmadot v18, v10, v5, i4\n\t"
+            "vmadot v20, v10, v6, i4\n\t"
+            "vmadot v22, v10, v7, i4\n\t"
+            ".else\n\t"
             "vmadotsu v16, v10, v4, i4\n\t"
             "vmadotsu v18, v10, v5, i4\n\t"
             "vmadotsu v20, v10, v6, i4\n\t"
             "vmadotsu v22, v10, v7, i4\n\t"
+            ".endif\n\t"
             "vsll.vi v16, v16, 4\n\t"
             "vsll.vi v18, v18, 4\n\t"
             "vsll.vi v20, v20, 4\n\t"
             "vsll.vi v22, v22, 4\n\t"
+            ".if %[resident_b]\n\t"
+            "vmadotus v16, v8, v4, i4\n\t"
+            "vmadotus v18, v8, v5, i4\n\t"
+            "vmadotus v20, v8, v6, i4\n\t"
+            "vmadotus v22, v8, v7, i4\n\t"
+            ".else\n\t"
             "vmadotu v16, v8, v4, i4\n\t"
             "vmadotu v18, v8, v5, i4\n\t"
             "vmadotu v20, v8, v6, i4\n\t"
             "vmadotu v22, v8, v7, i4\n\t"
+            ".endif\n\t"
             "vsetvli t0, x0, e16, m1\n\t"
             "vpack.vv v24, v16, v18, 2\n\t"
             "vpack.vv v26, v20, v22, 2\n\t"
             "vpack.vv v16, v24, v26, 3\n\t"
             "vsetvli t0, x0, e16, mf2\n\t"
+            ".if %[resident_b]\n\t"
+            "mv s4, s7\n\t"
+            "addi s7, s7, 128\n\t"
+            ".else\n\t"
             ".if %[fixed_8]\n\t"
             "vmv.v.i v26, 8\n\t"
             ".else\n\t"
@@ -2873,6 +2897,7 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             ".endif\n\t"
             "vwmacc.vx v16, t2, v26\n\t"
             "addi s4, s5, %[b_scale_off]\n\t"
+            ".endif\n\t"
             "vle16.v v30, (s4)\n\t"
             "vfwcvt.f.f.v v22, v30\n\t"
             "vsetvli t0, x0, e32, m1\n\t"
@@ -2887,11 +2912,74 @@ static void gemm_kernel_i8i4_m1_q4(const uint8_t * quant_a_ptr,
             :
             : [BCK] "r"(k_blks), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(b), [pC] "r"(c),
               [expanded_a] "i"(expanded_a), [pExpanded] "r"(expanded),
-              [block_bytes] "i"(sizeof(block_type)), [fixed_8] "i"(fixed_8),
+              [resident_b] "i"(resident_b), [pScale] "r"(resident_b ? b + k_blks * 512 : b),
+              [block_bytes] "i"(resident_b ? 512 : sizeof(block_type)), [fixed_8] "i"(fixed_8),
               [b_scale_off] "i"(offsetof(block_type, scale)), [a_sum_off] "i"(a_sum_off),
               [a_data_off] "i"(a_data_off), [a_block_bytes] "i"(a_block_bytes)
-            : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+            : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6", "s7");
         // clang-format on
+    }
+}
+
+void resident_f16(const int8_t * panel, size_t kblocks, size_t first, int64_t blocks, void * out) {
+    const uint8_t * scales = reinterpret_cast<const uint8_t *>(panel + 512 * kblocks + first * 128);
+    static_assert(sizeof(uint4x2_t) == 1 && sizeof(_spe_fp16_) == 2);
+    if (blocks == 0) {
+        return;
+    }
+    const auto * src = reinterpret_cast<const uint8_t *>(panel) + 512 * first;
+    auto *       dst = reinterpret_cast<uint8_t *>(out);
+
+    // clang-format off
+    __asm__ volatile(
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        "vid.v          v1                                                       \n\t"
+        "li             t0, 31                                                   \n\t"
+        "vmsgtu.vx      v0, v1, t0                                               \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "LOOP_RES_BLOCK%=:                                                       \n\t"
+        "mv             t1, %[scales]                 \n\t"
+        "addi           %[scales], %[scales], 128     \n\t"
+        "vsetvli        t0, zero, e8, m4, ta, ma      \n\t"
+        "vxor.vx        v4, v4, %[sign]               \n\t"
+        "vsetvli        t0, zero, e16, m8, tu, mu                                \n\t"
+        PACK_CAST_UNPACK_U4_F16_M32K32
+        "addi           %[blocks], %[blocks], -1                                 \n\t"
+        "beqz           %[blocks], RES_SCALE_BLOCK%=                             \n\t"
+        "addi           %[in], %[in], %[block_bytes]                             \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "RES_SCALE_BLOCK%=:                                                      \n\t"
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        PACK_CAST_LOAD_SCALE_F16_M16_LO
+        PACK_CAST_SCALE_F16_M16K32_LO
+        PACK_CAST_PACK_F16_M16K32_LO
+        "mv             t2, %[out]                                               \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+
+        PACK_CAST_LOAD_SCALE_F16_M16_HI
+        PACK_CAST_SCALE_F16_M16K32_HI
+        PACK_CAST_PACK_F16_M16K32_HI
+        "addi           t2, %[out], 256                                          \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "bnez           %[blocks], LOOP_RES_BLOCK%=                              \n\t"
+        : [in] "+&r"(src), [out] "+&r"(dst), [blocks] "+&r"(blocks), [scales] "+&r"(scales)
+        : [zero_point] "r"(8), [sign] "r"(0x88), [tile_stride] "i"(32 * 8 * sizeof(_spe_fp16_)),
+          [block_bytes] "i"(512)
+        : "cc", "memory", "t0", "t1", "t2", "t3",
+          "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+          "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7");
+    // clang-format on
+}
+
+void gemv_resident(const uint8_t * a, const uint8_t * b, float * c, size_t n, size_t k, const uint8_t * expanded) {
+    if (expanded) {
+        gemm_kernel_i8i4_m1_q4<true, true, true>(a, b, c, n, k, expanded);
+    } else {
+        gemm_kernel_i8i4_m1_q4<true, false, true>(a, b, c, n, k);
     }
 }
 
