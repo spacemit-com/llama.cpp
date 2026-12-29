@@ -28,6 +28,7 @@ extern "C" {
     typedef void * ggml_backend_graph_plan_t;
     typedef struct ggml_backend_reg * ggml_backend_reg_t;
     typedef struct ggml_backend_device * ggml_backend_dev_t;
+    typedef struct ggml_backend_cache_layout * ggml_backend_cache_layout_t;
 
 
     //
@@ -131,6 +132,62 @@ extern "C" {
     GGML_API void                 ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backend);
     GGML_API void                 ggml_backend_event_synchronize(ggml_backend_event_t event);
     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
+
+    //
+    // Backend cache layout
+    //
+
+    struct ggml_backend_cache_layout_layer {
+        int32_t il;
+        ggml_backend_dev_t dev;
+        struct ggml_tensor * k;
+        struct ggml_tensor * v;
+        uint32_t n_head;
+        uint32_t n_head_kv;
+        uint32_t n_embd_head_k;
+        uint32_t n_embd_head_v;
+        uint32_t n_embd_k_gqa;
+        uint32_t n_embd_v_gqa;
+    };
+
+    struct ggml_backend_cache_layout_params {
+        const char * arch;
+        ggml_backend_dev_t dev;
+        uint32_t n_stream;
+        uint32_t kv_size;
+        enum ggml_type type_k;
+        enum ggml_type type_v;
+        bool v_trans;
+        bool no_alloc;
+        bool offload;
+        bool other;
+        bool reuse;
+        bool share;
+        bool is_indexer;
+        bool swa;
+        uint32_t n_layers;
+        const struct ggml_backend_cache_layout_layer * layers;
+    };
+
+    // Optional backend-owned physical K/V layout. The memory object keeps the
+    // logical dense tensors and delegates layout-specific operations here.
+    GGML_API ggml_backend_cache_layout_t ggml_backend_cache_layout_create(
+            const struct ggml_backend_cache_layout_params * params);
+    GGML_API void ggml_backend_cache_layout_free(ggml_backend_cache_layout_t layout);
+    GGML_API bool ggml_backend_cache_layout_plan_batch(
+            ggml_backend_cache_layout_t layout,
+            const uint32_t * cells,
+            uint32_t n_cells,
+            uint32_t n_tokens,
+            uint32_t * offset);
+    GGML_API void ggml_backend_cache_layout_prepare_dense(ggml_backend_cache_layout_t layout);
+    GGML_API void ggml_backend_cache_layout_clear(ggml_backend_cache_layout_t layout);
+    GGML_API bool ggml_backend_cache_layout_is_native(ggml_backend_cache_layout_t layout);
+    GGML_API struct ggml_tensor * ggml_backend_cache_layout_get_view(
+            ggml_backend_cache_layout_t layout,
+            struct ggml_context * ctx,
+            int32_t il,
+            bool is_k);
 
     //
     // Backend device

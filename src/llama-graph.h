@@ -892,9 +892,9 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     bool                           mctx_initial_prefill = false;
-    bool                           mctx_packed_kv_prefill = false;
-    bool                           mctx_ime2_fa = false;
-    uint32_t                       mctx_packed_kv_offset = 0;
+    bool                           mctx_kv_layout_append = false;
+    bool                           mctx_native_kv_layout = false;
+    uint32_t                       mctx_kv_layout_offset = 0;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
@@ -1002,9 +1002,9 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             mctx_initial_prefill == other.mctx_initial_prefill &&
-            mctx_packed_kv_prefill == other.mctx_packed_kv_prefill &&
-            mctx_ime2_fa == other.mctx_ime2_fa &&
-            mctx_packed_kv_offset == other.mctx_packed_kv_offset &&
+            mctx_kv_layout_append == other.mctx_kv_layout_append &&
+            mctx_native_kv_layout == other.mctx_native_kv_layout &&
+            mctx_kv_layout_offset == other.mctx_kv_layout_offset &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1176,7 +1176,7 @@ struct llm_graph_context {
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
-    const bool                     mctx_ime2_fa;
+    const bool                     mctx_native_kv_layout;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 

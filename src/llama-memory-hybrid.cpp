@@ -290,27 +290,27 @@ bool llama_memory_hybrid_context::is_initial_prefill() const {
     return attn && attn->is_initial_prefill();
 }
 
-bool llama_memory_hybrid_context::is_packed_kv_prefill() const {
+bool llama_memory_hybrid_context::uses_kv_layout_append() const {
     const auto * attn = get_attn();
-    return attn && attn->is_packed_kv_prefill();
+    return attn && attn->uses_kv_layout_append();
 }
 
-bool llama_memory_hybrid_context::is_ime2_fa() const {
+bool llama_memory_hybrid_context::uses_native_kv_layout() const {
     const auto * attn = get_attn();
-    return attn && attn->is_ime2_fa();
+    return attn && attn->uses_native_kv_layout();
 }
 
-uint32_t llama_memory_hybrid_context::get_packed_kv_offset() const {
+uint32_t llama_memory_hybrid_context::get_kv_layout_offset() const {
     const auto * attn = get_attn();
-    return attn ? attn->get_packed_kv_offset() : 0;
+    return attn ? attn->get_kv_layout_offset() : 0;
 }
 
-ggml_tensor * llama_memory_hybrid_context::get_k_packed(ggml_context * ctx, int32_t il) const {
+ggml_tensor * llama_memory_hybrid_context::get_k_layout_view(ggml_context * ctx, int32_t il) const {
     const auto * attn = get_attn();
-    return attn ? attn->get_k_packed(ctx, il) : nullptr;
+    return attn ? attn->get_k_layout_view(ctx, il) : nullptr;
 }
 
-ggml_tensor * llama_memory_hybrid_context::get_v_packed(ggml_context * ctx, int32_t il) const {
+ggml_tensor * llama_memory_hybrid_context::get_v_layout_view(ggml_context * ctx, int32_t il) const {
     const auto * attn = get_attn();
-    return attn ? attn->get_v_packed(ctx, il) : nullptr;
+    return attn ? attn->get_v_layout_view(ctx, il) : nullptr;
 }

@@ -191,6 +191,25 @@ extern "C" {
     };
 
     //
+    // Backend cache layout
+    //
+
+    struct ggml_backend_cache_layout_i {
+        ggml_backend_cache_layout_t (*create)(const struct ggml_backend_cache_layout_params * params);
+        void (*free)(ggml_backend_cache_layout_t layout);
+        bool (*plan_batch)(ggml_backend_cache_layout_t layout, const uint32_t * cells, uint32_t n_cells, uint32_t n_tokens, uint32_t * offset);
+        void (*prepare_dense)(ggml_backend_cache_layout_t layout);
+        void (*clear)(ggml_backend_cache_layout_t layout);
+        bool (*is_native)(ggml_backend_cache_layout_t layout);
+        struct ggml_tensor * (*get_view)(ggml_backend_cache_layout_t layout, struct ggml_context * ctx, int32_t il, bool is_k);
+    };
+
+    struct ggml_backend_cache_layout {
+        const struct ggml_backend_cache_layout_i * iface;
+        void * context;
+    };
+
+    //
     // Backend device
     //
 
@@ -238,6 +257,9 @@ extern "C" {
         ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
         void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
         void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
+
+        // optional backend-owned physical layout for KV caches
+        const struct ggml_backend_cache_layout_i * (*get_cache_layout)(ggml_backend_dev_t dev);
     };
 
     struct ggml_backend_device {

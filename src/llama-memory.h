@@ -100,16 +100,16 @@ struct llama_memory_context_i {
     // whether this ubatch fills an empty cache in contiguous positions from zero
     virtual bool is_initial_prefill() const { return false; }
 
-    // Persistent IME2-packed K/V cache used by the SpacemiT FA path.
-    virtual bool is_packed_kv_prefill() const { return false; }
-    virtual bool is_ime2_fa() const { return false; }
-    virtual uint32_t get_packed_kv_offset() const { return 0; }
-    virtual ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const {
+    // Backend-owned KV cache layout for the current ubatch.
+    virtual bool uses_kv_layout_append() const { return false; }
+    virtual bool uses_native_kv_layout() const { return false; }
+    virtual uint32_t get_kv_layout_offset() const { return 0; }
+    virtual ggml_tensor * get_k_layout_view(ggml_context * ctx, int32_t il) const {
         GGML_UNUSED(ctx);
         GGML_UNUSED(il);
         return nullptr;
     }
-    virtual ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const {
+    virtual ggml_tensor * get_v_layout_view(ggml_context * ctx, int32_t il) const {
         GGML_UNUSED(ctx);
         GGML_UNUSED(il);
         return nullptr;

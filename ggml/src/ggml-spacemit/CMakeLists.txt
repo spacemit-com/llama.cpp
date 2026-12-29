@@ -67,6 +67,8 @@ ggml_add_backend_library(${TARGET_NAME}
     spacemit-context.h
     spacemit-fused.cpp
     spacemit-fused.h
+    spacemit-kv-cache.cpp
+    spacemit-kv-cache.h
     spacemit-env.h
     spine_mem_pool.cpp
     ../../include/ggml-spacemit.h)

@@ -103,7 +103,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
             const float kq_scale = hparams.f_attention_scale == 0.0f ?
                 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-            const bool use_ime2_fa = mctx && mctx->is_ime2_fa() && !cparams.training;
+            const bool use_ime2_fa = mctx && mctx->uses_native_kv_layout() && !cparams.training;
             if (use_ime2_fa) {
                 // The IME2 prefill path writes Q directly in its K8 layout and
                 // fuses K/V normalization, RoPE and optional packed-cache writes.
@@ -154,7 +154,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                        hparams.rope_sections.data(), sizeof(int32_t) * 4);
                 Qcur = q_packed;
 
-                const bool use_packed_cache = mctx->is_packed_kv_prefill();
+                const bool use_packed_cache = mctx->uses_kv_layout_append();
                 const bool produce_packed = mctx->is_initial_prefill() || use_packed_cache;
                 Kcur = build_fa_packed_k(Kcur, model.layers[il].attn_k_norm, inp_pos,
                         q_rope, hparams.f_norm_rms_eps, il, produce_packed, use_packed_cache);

@@ -336,7 +336,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // actually using the packed KV cache. Every other path keeps dense KV and
     // standard Q/K normalization + RoPE.
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
-    const bool use_ime2_fa = inp && inp->mctx && inp->mctx->is_ime2_fa() && !cparams.training;
+    const bool use_ime2_fa = inp && inp->mctx && inp->mctx->uses_native_kv_layout() && !cparams.training;
     if (use_ime2_fa) {
         const llama_rope_params q_rope = model.get_rope_params(cparams, il);
         const float q_fa_scale = hparams.attn_soft_cap ?
@@ -383,7 +383,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
                hparams.rope_sections.data(), sizeof(int32_t) * 4);
         Qcur = q_packed;
 
-        const bool use_packed_cache = inp->mctx->is_packed_kv_prefill();
+        const bool use_packed_cache = inp->mctx->uses_kv_layout_append();
         const bool produce_packed = inp->mctx->is_initial_prefill() || use_packed_cache;
         Kcur = build_fa_packed_k(Kcur, model.layers[il].attn_k_norm, inp_pos,
                 q_rope, hparams.f_norm_rms_eps, il, produce_packed, use_packed_cache);

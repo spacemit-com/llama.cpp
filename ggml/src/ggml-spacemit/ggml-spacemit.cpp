@@ -24,6 +24,7 @@
 #include "spacemit-kernels.h"
 #include "spacemit-opnode.h"
 #include "spacemit-context.h"
+#include "spacemit-kv-cache.h"
 
 #include "ime.h"
 #include "repack.h"
@@ -955,6 +956,9 @@ static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buf
                                                          size_t                offset,
                                                          size_t                size) {
     GGML_ASSERT(tensor);
+    if (ggml_spacemit_kv_cache_memset_tensor(tensor, value, offset, size)) {
+        return;
+    }
     memset((char *) tensor->data + offset, value, size);
 
     GGML_UNUSED(buffer);
@@ -973,6 +977,10 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                       const void *          data,
                                                       size_t                offset,
                                                       size_t                size) {
+    if (ggml_spacemit_kv_cache_set_tensor(tensor, data, offset, size)) {
+        return;
+    }
+
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
     if (!tensor->extra && (tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_F32) &&
@@ -1000,6 +1008,9 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
                                                      void *                data,
                                                      size_t                offset,
                                                      size_t                size) {
+    if (ggml_spacemit_kv_cache_get_tensor(tensor, data, offset, size)) {
+        return;
+    }
     const size_t logical_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
     // A view carries a logical F32 byte offset. Read that range after
@@ -1023,6 +1034,13 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
     GGML_UNUSED(buffer);
 }
 
+static bool ggml_backend_spacemit_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
+                                                   const ggml_tensor *   src,
+                                                   ggml_tensor *         dst) {
+    GGML_UNUSED(buffer);
+    return ggml_spacemit_kv_cache_copy_tensor(src, dst);
+}
+
 static const ggml_backend_buffer_i ggml_backend_spacemit_buffer_i = {
     /* .free_buffer     = */ ggml_backend_spacemit_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_spacemit_buffer_get_base,
@@ -1032,7 +1050,7 @@ static const ggml_backend_buffer_i ggml_backend_spacemit_buffer_i = {
     /* .get_tensor      = */ ggml_backend_spacemit_buffer_get_tensor,
     /* .set_tensor_2d   = */ nullptr,
     /* .get_tensor_2d   = */ nullptr,
-    /* .cpy_tensor      = */ nullptr,
+    /* .cpy_tensor      = */ ggml_backend_spacemit_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_spacemit_buffer_clear,
     /* .reset           = */ nullptr,
 };
@@ -1535,6 +1553,11 @@ static bool ggml_backend_spacemit_device_supports_buft(ggml_backend_dev_t dev, g
     GGML_UNUSED(dev);
 }
 
+static const struct ggml_backend_cache_layout_i * ggml_backend_spacemit_device_get_cache_layout(ggml_backend_dev_t dev) {
+    GGML_UNUSED(dev);
+    return ggml_spacemit_kv_cache_layout_i();
+}
+
 static const struct ggml_backend_device_i ggml_backend_spacemit_device_i = {
     /* .get_name             = */ ggml_backend_spacemit_device_get_name,
     /* .get_description      = */ ggml_backend_spacemit_device_get_description,
@@ -1551,6 +1574,7 @@ static const struct ggml_backend_device_i ggml_backend_spacemit_device_i = {
     /* .event_new            = */ NULL,
     /* .event_free           = */ NULL,
     /* .event_synchronize    = */ NULL,
+    /* .get_cache_layout     = */ ggml_backend_spacemit_device_get_cache_layout,
 };
 
 //** backend registry

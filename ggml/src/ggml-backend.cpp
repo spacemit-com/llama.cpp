@@ -1063,6 +1063,68 @@ bool ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_te
     return false;
 }
 
+// Backend cache layout
+
+ggml_backend_cache_layout_t ggml_backend_cache_layout_create(
+        const struct ggml_backend_cache_layout_params * params) {
+    if (!params || !params->dev || !params->dev->iface.get_cache_layout) {
+        return nullptr;
+    }
+    const ggml_backend_cache_layout_i * iface = params->dev->iface.get_cache_layout(params->dev);
+    if (!iface || !iface->create) {
+        return nullptr;
+    }
+    return iface->create(params);
+}
+
+void ggml_backend_cache_layout_free(ggml_backend_cache_layout_t layout) {
+    if (layout && layout->iface && layout->iface->free) {
+        layout->iface->free(layout);
+    }
+}
+
+bool ggml_backend_cache_layout_plan_batch(
+        ggml_backend_cache_layout_t layout,
+        const uint32_t * cells,
+        uint32_t n_cells,
+        uint32_t n_tokens,
+        uint32_t * offset) {
+    if (!layout || !layout->iface || !layout->iface->plan_batch) {
+        return false;
+    }
+    return layout->iface->plan_batch(layout, cells, n_cells, n_tokens, offset);
+}
+
+void ggml_backend_cache_layout_prepare_dense(ggml_backend_cache_layout_t layout) {
+    if (layout && layout->iface && layout->iface->prepare_dense) {
+        layout->iface->prepare_dense(layout);
+    }
+}
+
+void ggml_backend_cache_layout_clear(ggml_backend_cache_layout_t layout) {
+    if (layout && layout->iface && layout->iface->clear) {
+        layout->iface->clear(layout);
+    }
+}
+
+bool ggml_backend_cache_layout_is_native(ggml_backend_cache_layout_t layout) {
+    if (!layout || !layout->iface || !layout->iface->is_native) {
+        return false;
+    }
+    return layout->iface->is_native(layout);
+}
+
+struct ggml_tensor * ggml_backend_cache_layout_get_view(
+        ggml_backend_cache_layout_t layout,
+        struct ggml_context * ctx,
+        int32_t il,
+        bool is_k) {
+    if (!layout || !layout->iface || !layout->iface->get_view) {
+        return nullptr;
+    }
+    return layout->iface->get_view(layout, ctx, il, is_k);
+}
+
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {

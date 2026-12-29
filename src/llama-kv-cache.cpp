@@ -5,10 +5,6 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
-#if defined(GGML_USE_SPACEMIT)
-#include "ggml-spacemit.h"
-#endif
-
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -16,9 +12,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -120,7 +114,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(4u*(3 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -167,58 +161,6 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
-
-    const uint32_t packed_kv_size = (kv_size + 63) / 64 * 64;
-
-    bool ime2_available = false;
-#if defined(GGML_USE_SPACEMIT)
-    ime2_available = ggml_backend_spacemit_ime2_enabled();
-#endif
-    ime2_fa_enabled = ime2_available &&
-        (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_MINICPM5_MOE) &&
-        !is_mla && !v_trans && n_stream == 1 && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16;
-
-    // Packed-only storage is restricted to the IME2 prefill path. Every other
-    // backend and model configuration keeps the dense-only allocation.
-    bool packed_kv_ok = ime2_fa_enabled && !no_alloc && offload && !other && !reuse && !share &&
-        !is_indexer && swa_type == LLAMA_SWA_TYPE_NONE && kv_size >= 64 && (kv_size & 63) == 0;
-    ggml_backend_dev_t packed_dev = packed_kv_ok ? ggml_backend_dev_by_name("SPACEMIT0") : nullptr;
-    if (!packed_dev) {
-        packed_kv_ok = false;
-    }
-    if (packed_kv_ok) {
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            if (!hparams.has_kv(il) || (filter && !filter(il))) {
-                continue;
-            }
-            const uint32_t n_head_kv_il    = hparams.n_head_kv(il);
-            const uint32_t n_embd_head_k_il = hparams.n_embd_head_k(il);
-            const uint32_t n_embd_head_v_il = hparams.n_embd_head_v(il);
-            // The IME2 tiled FA consumes the packed cache only through the shared
-            // prepack path, which requires DK == DV <= 256 and evenly divisible
-            // GQA head groups. Anything else must stay dense-only.
-            packed_kv_ok = packed_kv_ok &&
-                model.dev_layer(il) == packed_dev &&
-                n_head_kv_il > 0 && n_embd_head_k_il > 0 && n_embd_head_k_il <= 256 &&
-                (n_embd_head_k_il % 8) == 0 &&
-                n_embd_head_v_il == n_embd_head_k_il &&
-                (n_embd_head_v_il % 32) == 0 &&
-                hparams.n_head(il) > 0 && (hparams.n_head(il) % n_head_kv_il) == 0 &&
-                hparams.n_embd_k_gqa(il) == n_head_kv_il * n_embd_head_k_il &&
-                hparams.n_embd_v_gqa(il) == n_head_kv_il * n_embd_head_v_il;
-        }
-    }
-    if (!packed_kv_ok) {
-        ime2_fa_enabled = false;
-    }
-    if (packed_kv_ok) {
-        LLAMA_LOG_INFO("%s: IME2 packed-only KV cache enabled (kv_size = %u, type_k = %s, type_v = %s)\n",
-                __func__, kv_size, ggml_type_name(type_k), ggml_type_name(type_v));
-    } else {
-        LLAMA_LOG_DEBUG("%s: dense-only KV cache (ime2_available=%d, ime2_enabled=%d, offload=%d, kv_size=%u, n_stream=%u, type_k=%s, type_v=%s)\n",
-                __func__, (int) ime2_available, (int) ime2_fa_enabled, (int) offload,
-                kv_size, n_stream, ggml_type_name(type_k), ggml_type_name(type_v));
-    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -288,48 +230,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        const uint32_t n_head_kv_il    = hparams.n_head_kv(il);
-        const uint32_t n_embd_head_k_il = hparams.n_embd_head_k(il);
-        const uint32_t n_embd_head_v_il = hparams.n_embd_head_v(il);
-        const bool layer_packed_ok = packed_kv_ok && has_k && has_v;
-
-        ggml_tensor * k_storage = nullptr;
-        ggml_tensor * v_storage = nullptr;
-        ggml_tensor * k = nullptr;
-        ggml_tensor * v = nullptr;
-        ggml_tensor * k_packed = nullptr;
-        ggml_tensor * v_packed = nullptr;
-
-        if (layer_packed_ok) {
-            const size_t k_dense_elems = (size_t) n_embd_k_gqa * kv_size * n_stream;
-            const size_t v_dense_elems = (size_t) n_embd_v_gqa * kv_size * n_stream;
-            const size_t k_packed_elems = (size_t) n_embd_head_k_il * packed_kv_size * n_head_kv_il;
-            const size_t v_packed_elems = (size_t) n_embd_head_v_il * packed_kv_size * n_head_kv_il;
-
-            k_storage = ggml_new_tensor_1d(ctx, type_k, std::max(k_dense_elems, k_packed_elems));
-            v_storage = ggml_new_tensor_1d(ctx, type_v, std::max(v_dense_elems, v_packed_elems));
-            ggml_format_name(k_storage, "cache_%sk_storage_l%d", name_tag, il);
-            ggml_format_name(v_storage, "cache_%sv_storage_l%d", name_tag, il);
-
-            const size_t k_gqa_row = ggml_row_size(type_k, n_embd_k_gqa);
-            const size_t v_gqa_row = ggml_row_size(type_v, n_embd_v_gqa);
-            k = ggml_view_3d(ctx, k_storage, n_embd_k_gqa, kv_size, n_stream,
-                    k_gqa_row, k_gqa_row * kv_size, 0);
-            v = ggml_view_3d(ctx, v_storage, n_embd_v_gqa, kv_size, n_stream,
-                    v_gqa_row, v_gqa_row * kv_size, 0);
-
-            const size_t k_head_row = ggml_row_size(type_k, n_embd_head_k_il);
-            const size_t v_head_row = ggml_row_size(type_v, n_embd_head_v_il);
-            k_packed = ggml_view_3d(ctx, k_storage, n_embd_head_k_il, packed_kv_size, n_head_kv_il,
-                    k_head_row, k_head_row * packed_kv_size, 0);
-            v_packed = ggml_view_3d(ctx, v_storage, n_embd_head_v_il, packed_kv_size, n_head_kv_il,
-                    v_head_row, v_head_row * packed_kv_size, 0);
-            ggml_format_name(k_packed, "cache_%sk_packed_l%d", name_tag, il);
-            ggml_format_name(v_packed, "cache_%sv_packed_l%d", name_tag, il);
-        } else {
-            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
-        }
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -345,14 +247,8 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
-        layers.back().k_storage = k_storage;
-        layers.back().v_storage = v_storage;
-        layers.back().k_packed = k_packed;
-        layers.back().v_packed = v_packed;
     }
 
-    packed_kv_enabled = packed_kv_ok;
-    packed_kv_layout = packed_kv_ok;
     if (reuse) {
         LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
 
@@ -391,6 +287,53 @@ llama_kv_cache::llama_kv_cache(
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+    }
+
+    if (!other && offload && !layers.empty()) {
+        ggml_backend_dev_t layout_dev = model.dev_layer(layers.front().il);
+        bool same_dev = layout_dev != nullptr;
+        for (const auto & layer : layers) {
+            if (model.dev_layer(layer.il) != layout_dev) {
+                same_dev = false;
+                break;
+            }
+        }
+        if (same_dev) {
+            std::vector<ggml_backend_cache_layout_layer> layout_layers;
+            layout_layers.reserve(layers.size());
+            for (const auto & layer : layers) {
+                ggml_backend_cache_layout_layer info = {};
+                info.il = (int32_t) layer.il;
+                info.dev = model.dev_layer(layer.il);
+                info.k = layer.k;
+                info.v = layer.v;
+                info.n_head = hparams.n_head(layer.il);
+                info.n_head_kv = hparams.n_head_kv(layer.il);
+                info.n_embd_head_k = hparams.n_embd_head_k(layer.il);
+                info.n_embd_head_v = hparams.n_embd_head_v(layer.il);
+                info.n_embd_k_gqa = hparams.n_embd_k_gqa(layer.il);
+                info.n_embd_v_gqa = hparams.n_embd_v_gqa(layer.il);
+                layout_layers.push_back(info);
+            }
+            ggml_backend_cache_layout_params layout_params = {};
+            layout_params.arch = llm_arch_name(model.arch);
+            layout_params.dev = layout_dev;
+            layout_params.n_stream = n_stream;
+            layout_params.kv_size = kv_size;
+            layout_params.type_k = type_k;
+            layout_params.type_v = type_v;
+            layout_params.v_trans = v_trans;
+            layout_params.no_alloc = no_alloc;
+            layout_params.offload = offload;
+            layout_params.other = other != nullptr;
+            layout_params.reuse = static_cast<bool>(reuse);
+            layout_params.share = static_cast<bool>(share);
+            layout_params.is_indexer = is_indexer;
+            layout_params.swa = swa_type != LLAMA_SWA_TYPE_NONE;
+            layout_params.n_layers = (uint32_t) layout_layers.size();
+            layout_params.layers = layout_layers.data();
+            cache_layout = ggml_backend_cache_layout_create(&layout_params);
+        }
     }
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -476,6 +419,10 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    ggml_backend_cache_layout_free(cache_layout);
+}
+
 void llama_kv_cache::init_rotation(const char * name_tag) {
     if (!(n_rot_k || n_rot_v) || layers.empty()) {
         return;
@@ -524,135 +471,55 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
-void llama_kv_cache::convert_packed_kv_to_dense() {
-    if (!packed_kv_enabled || !packed_kv_layout) {
+void llama_kv_cache::prepare_dense_kv_layout() {
+    if (!cache_layout || !ggml_backend_cache_layout_is_native(cache_layout)) {
         return;
     }
-
-    // The packed cache is written asynchronously by the backend. Complete any
-    // pending graph work before reading it from the host for conversion.
     if (lctx) {
         llama_synchronize(lctx);
     }
+    ggml_backend_cache_layout_prepare_dense(cache_layout);
+}
 
-    const uint32_t valid_tokens = std::min<uint32_t>(packed_kv_valid_tokens, get_size());
-    if (valid_tokens > 0) {
-        for (const auto & layer : layers) {
-            if (layer.k_storage && layer.v_storage &&
-                (!layer.k_packed || !layer.v_packed ||
-                 !layer.k_packed->data || !layer.v_packed->data ||
-                 !layer.k->data || !layer.v->data)) {
-                // no-alloc caches have no storage to convert
-                packed_kv_layout = false;
-                packed_kv_prefix_valid = false;
-                packed_kv_valid_tokens = 0;
-                return;
-            }
-        }
-        const uint32_t packed_size = (get_size() + 63) / 64 * 64;
-        const uint32_t valid_pad64 = (valid_tokens + 63) / 64 * 64;
-        const uint32_t valid_pad32 = (valid_tokens + 31) / 32 * 32;
+bool llama_kv_cache::has_native_kv_layout() const {
+    return cache_layout && ggml_backend_cache_layout_is_native(cache_layout);
+}
 
-        size_t max_k_elems = 0;
-        size_t max_v_elems = 0;
-        for (const auto & layer : layers) {
-            if (!layer.k_storage || !layer.v_storage) {
-                continue;
-            }
-            const uint32_t n_head = hparams.n_head_kv(layer.il);
-            max_k_elems = std::max(max_k_elems, (size_t) n_head * valid_pad64 * hparams.n_embd_head_k(layer.il));
-            max_v_elems = std::max(max_v_elems, (size_t) n_head * valid_pad64 * hparams.n_embd_head_v(layer.il));
-        }
-
-        std::unique_ptr<ggml_fp16_t[]> k_tmp(new ggml_fp16_t[max_k_elems]);
-        std::unique_ptr<ggml_fp16_t[]> v_tmp(new ggml_fp16_t[max_v_elems]);
-        std::unordered_set<const ggml_tensor *> converted;
-
-        for (const auto & layer : layers) {
-            if (!layer.k_storage || !layer.v_storage ||
-                !converted.insert(layer.k_storage).second) {
-                continue;
-            }
-
-            const uint32_t il     = layer.il;
-            const uint32_t n_head = hparams.n_head_kv(il);
-            const uint32_t dk     = hparams.n_embd_head_k(il);
-            const uint32_t dv     = hparams.n_embd_head_v(il);
-            const size_t k_head_elems = (size_t) valid_pad64 * dk;
-            const size_t v_head_elems = (size_t) valid_pad64 * dv;
-
-            const auto * packed_k = reinterpret_cast<const ggml_fp16_t *>(layer.k_packed->data);
-            const auto * packed_v = reinterpret_cast<const ggml_fp16_t *>(layer.v_packed->data);
-            for (uint32_t h = 0; h < n_head; ++h) {
-                memcpy(k_tmp.get() + (size_t) h * k_head_elems,
-                       packed_k + (size_t) h * packed_size * dk,
-                       (size_t) valid_pad32 * dk * sizeof(ggml_fp16_t));
-                memcpy(v_tmp.get() + (size_t) h * v_head_elems,
-                       packed_v + (size_t) h * packed_size * dv,
-                       (size_t) valid_pad64 * dv * sizeof(ggml_fp16_t));
-            }
-
-            auto * dense_k = reinterpret_cast<ggml_fp16_t *>(layer.k->data);
-            auto * dense_v = reinterpret_cast<ggml_fp16_t *>(layer.v->data);
-            const size_t k_token_elems = (size_t) n_head * dk;
-            const size_t v_token_elems = (size_t) n_head * dv;
-
-            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-            const unsigned n_threads = std::min<unsigned>({ hw, 8u, n_head });
-            auto convert_heads = [&](unsigned tid) {
-                for (uint32_t h = tid; h < n_head; h += n_threads) {
-                    const ggml_fp16_t * src_k = k_tmp.get() + (size_t) h * k_head_elems;
-                    for (uint32_t t = 0; t < valid_tokens; ++t) {
-                        ggml_fp16_t * dst = dense_k + (size_t) t * k_token_elems + (size_t) h * dk;
-                        const ggml_fp16_t * src = src_k + (size_t) (t / 32) * 32 * dk + (size_t) (t % 32) * 8;
-                        for (uint32_t d = 0; d < dk; d += 8) {
-                            memcpy(dst + d, src + (size_t) (d / 8) * 32 * 8,
-                                   8 * sizeof(ggml_fp16_t));
-                        }
-                    }
-
-                    const ggml_fp16_t * src_v = v_tmp.get() + (size_t) h * v_head_elems;
-                    for (uint32_t t = 0; t < valid_tokens; ++t) {
-                        ggml_fp16_t * dst = dense_v + (size_t) t * v_token_elems + (size_t) h * dv;
-                        const uint32_t t64 = t % 64;
-                        const ggml_fp16_t * block = src_v + (size_t) (t / 64) * 64 * dv;
-                        for (uint32_t d = 0; d < dv; d += 32) {
-                            const ggml_fp16_t * panel = block + (size_t) (d / 32) * 64 * 32 +
-                                (size_t) (t64 / 8) * 8 * 32 + (t64 % 8);
-                            for (uint32_t lane = 0; lane < 32; ++lane) {
-                                dst[d + lane] = panel[(size_t) lane * 8];
-                            }
-                        }
-                    }
-                }
-            };
-
-            if (n_threads == 1) {
-                convert_heads(0);
-            } else {
-                std::vector<std::thread> workers;
-                workers.reserve(n_threads - 1);
-                for (unsigned tid = 1; tid < n_threads; ++tid) {
-                    workers.emplace_back(convert_heads, tid);
-                }
-                convert_heads(0);
-                for (auto & worker : workers) {
-                    worker.join();
-                }
-            }
-        }
+bool llama_kv_cache::plan_kv_layout_batch(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t & offset) {
+    if (!cache_layout || ubatch.n_tokens <= 0) {
+        return false;
     }
+    if (sinfo.n_stream() != 1 || sinfo.idxs.size() != 1) {
+        return false;
+    }
+    const auto & idxs = sinfo.idxs[0];
+    if (idxs.size() != (size_t) ubatch.n_tokens) {
+        return false;
+    }
+    return ggml_backend_cache_layout_plan_batch(
+            cache_layout, idxs.data(), (uint32_t) idxs.size(), (uint32_t) ubatch.n_tokens, &offset);
+}
 
-    packed_kv_layout = false;
-    packed_kv_prefix_valid = false;
-    packed_kv_valid_tokens = 0;
-    LLAMA_LOG_INFO("%s: converted %u packed KV tokens to dense layout\n", __func__, valid_tokens);
+ggml_tensor * llama_kv_cache::get_k_layout_view(ggml_context * ctx, int32_t il) const {
+    if (!cache_layout) {
+        return nullptr;
+    }
+    const int32_t ikv = map_layer_ids.at(il);
+    return ggml_backend_cache_layout_get_view(cache_layout, ctx, (int32_t) layers[ikv].il, true);
+}
+
+ggml_tensor * llama_kv_cache::get_v_layout_view(ggml_context * ctx, int32_t il) const {
+    if (!cache_layout) {
+        return nullptr;
+    }
+    const int32_t ikv = map_layer_ids.at(il);
+    return ggml_backend_cache_layout_get_view(cache_layout, ctx, (int32_t) layers[ikv].il, false);
 }
 
 void llama_kv_cache::clear(bool data) {
-    packed_kv_layout = packed_kv_enabled;
-    packed_kv_prefix_valid = true;
-    packed_kv_valid_tokens = 0;
+    if (cache_layout) {
+        ggml_backend_cache_layout_clear(cache_layout);
+    }
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -666,7 +533,7 @@ void llama_kv_cache::clear(bool data) {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    convert_packed_kv_to_dense();
+    prepare_dense_kv_layout();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -724,7 +591,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    convert_packed_kv_to_dense();
+    prepare_dense_kv_layout();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -817,7 +684,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
-    convert_packed_kv_to_dense();
+    prepare_dense_kv_layout();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -845,7 +712,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-    convert_packed_kv_to_dense();
+    prepare_dense_kv_layout();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -896,7 +763,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-    convert_packed_kv_to_dense();
+    prepare_dense_kv_layout();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1091,7 +958,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift || !sc_info.empty()) {
-        convert_packed_kv_to_dense();
+        prepare_dense_kv_layout();
     }
 
     bool updated = false;
@@ -1528,10 +1395,6 @@ void llama_kv_cache::set_context(llama_context * lctx) {
     this->lctx = lctx;
 }
 
-bool llama_kv_cache::is_ime2_fa_enabled() const {
-    return ime2_fa_enabled && packed_kv_layout;
-}
-
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     std::vector<uint32_t> res;
     res.reserve(layers.size());
@@ -1547,53 +1410,6 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
-}
-
-ggml_tensor * llama_kv_cache::get_k_packed(ggml_context * ctx, int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
-    ggml_tensor * kp = layers[ikv].k_packed;
-    if (!kp) {
-        return nullptr;
-    }
-    return ggml_view_3d(ctx, kp, kp->ne[0], kp->ne[1], kp->ne[2], kp->nb[1], kp->nb[2], 0);
-}
-
-ggml_tensor * llama_kv_cache::get_v_packed(ggml_context * ctx, int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
-    ggml_tensor * vp = layers[ikv].v_packed;
-    if (!vp) {
-        return nullptr;
-    }
-    return ggml_view_3d(ctx, vp, vp->ne[0], vp->ne[1], vp->ne[2], vp->nb[1], vp->nb[2], 0);
-}
-
-bool llama_kv_cache::prepare_packed_kv(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t & offset) {
-    if (!packed_kv_enabled || !packed_kv_layout || !packed_kv_prefix_valid) {
-        return false;
-    }
-    if (ubatch.n_tokens <= 0 || (ubatch.n_tokens & 63) != 0) {
-        return false;
-    }
-    if (sinfo.n_stream() != 1 || sinfo.idxs.size() != 1) {
-        return false;
-    }
-    const auto & idxs = sinfo.idxs[0];
-    const uint32_t start = idxs.empty() ? UINT32_MAX : idxs[0];
-    if (idxs.size() != (size_t) ubatch.n_tokens || (start & 63) != 0 ||
-        start != packed_kv_valid_tokens) {
-        return false;
-    }
-    if ((uint64_t) start + ubatch.n_tokens > (uint64_t) get_size()) {
-        return false;
-    }
-    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        if (idxs[i] != start + i) {
-            return false;
-        }
-    }
-    offset = start;
-    packed_kv_valid_tokens = start + ubatch.n_tokens;
-    return true;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -2563,7 +2379,9 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k_storage ? layer.k_storage : layer.k);
+        if (layer.k) {
+            size_k_bytes += ggml_nbytes(layer.k);
+        }
     }
 
     return size_k_bytes;
@@ -2573,9 +2391,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        if (layer.v_storage) {
-            size_v_bytes += ggml_nbytes(layer.v_storage);
-        } else if (layer.v) {
+        if (layer.v) {
             size_v_bytes += ggml_nbytes(layer.v);
         }
     }
@@ -2703,7 +2519,9 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    const_cast<llama_kv_cache *>(this)->convert_packed_kv_to_dense();
+    if (cache_layout && lctx && ggml_backend_cache_layout_is_native(cache_layout)) {
+        llama_synchronize(lctx);
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2785,7 +2603,9 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
-    convert_packed_kv_to_dense();
+    if (cache_layout && lctx && ggml_backend_cache_layout_is_native(cache_layout)) {
+        llama_synchronize(lctx);
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2816,11 +2636,7 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
-        // the serialized state is dense, so keep the restored cache dense
-        packed_kv_layout = false;
     }
-    packed_kv_prefix_valid = false;
-    packed_kv_valid_tokens = 0;
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
@@ -3455,7 +3271,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
-    ime2_fa = kv->is_ime2_fa_enabled();
+    native_kv_layout = kv->has_native_kv_layout();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3478,7 +3294,7 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_context * lctx,
         bool do_shift,
         stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
-    ime2_fa = kv->is_ime2_fa_enabled();
+    native_kv_layout = kv->has_native_kv_layout();
     if (!do_shift && this->sc_info.empty()) {
         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
@@ -3488,7 +3304,7 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_kv_cache::slot_info_vec_t sinfos,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
-    ime2_fa = kv->is_ime2_fa_enabled();
+    native_kv_layout = kv->has_native_kv_layout();
 }
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;
@@ -3514,15 +3330,15 @@ bool llama_kv_cache_context::apply() {
     }
 
     initial_prefill = kv->is_initial_prefill(sinfos[i_cur], ubatches[i_cur]);
-    uint32_t pk_offset = 0;
-    packed_kv_prefill = kv->prepare_packed_kv(sinfos[i_cur], ubatches[i_cur], pk_offset);
-    if (!packed_kv_prefill) {
-        kv->convert_packed_kv_to_dense();
+    uint32_t layout_offset = 0;
+    kv_layout_append = kv->plan_kv_layout_batch(sinfos[i_cur], ubatches[i_cur], layout_offset);
+    if (!kv_layout_append) {
+        kv->prepare_dense_kv_layout();
     }
-    // true only when this ubatch actually uses the packed IME2 path; any other
-    // path runs on the dense layout with the default FA dispatch
-    ime2_fa = kv->is_ime2_fa_enabled();
-    packed_kv_offset = packed_kv_prefill ? pk_offset : 0;
+    // true only when this ubatch actually uses the backend-owned KV layout;
+    // any other path runs on the dense layout with the default FA dispatch
+    native_kv_layout = kv->has_native_kv_layout();
+    kv_layout_offset = kv_layout_append ? layout_offset : 0;
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -3548,16 +3364,16 @@ bool llama_kv_cache_context::is_initial_prefill() const {
     return initial_prefill;
 }
 
-bool llama_kv_cache_context::is_packed_kv_prefill() const {
-    return packed_kv_prefill;
+bool llama_kv_cache_context::uses_kv_layout_append() const {
+    return kv_layout_append;
 }
 
-bool llama_kv_cache_context::is_ime2_fa() const {
-    return ime2_fa;
+bool llama_kv_cache_context::uses_native_kv_layout() const {
+    return native_kv_layout;
 }
 
-uint32_t llama_kv_cache_context::get_packed_kv_offset() const {
-    return packed_kv_offset;
+uint32_t llama_kv_cache_context::get_kv_layout_offset() const {
+    return kv_layout_offset;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
@@ -3580,12 +3396,12 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
-ggml_tensor * llama_kv_cache_context::get_k_packed(ggml_context * ctx, int32_t il) const {
-    return packed_kv_prefill ? kv->get_k_packed(ctx, il) : nullptr;
+ggml_tensor * llama_kv_cache_context::get_k_layout_view(ggml_context * ctx, int32_t il) const {
+    return kv_layout_append ? kv->get_k_layout_view(ctx, il) : nullptr;
 }
 
-ggml_tensor * llama_kv_cache_context::get_v_packed(ggml_context * ctx, int32_t il) const {
-    return packed_kv_prefill ? kv->get_v_packed(ctx, il) : nullptr;
+ggml_tensor * llama_kv_cache_context::get_v_layout_view(ggml_context * ctx, int32_t il) const {
+    return kv_layout_append ? kv->get_v_layout_view(ctx, il) : nullptr;
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

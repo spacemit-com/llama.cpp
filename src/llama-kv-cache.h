@@ -118,7 +118,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -168,15 +168,15 @@ public:
     ggml_type type_k() const;
     ggml_type type_v() const;
 
-    bool is_ime2_fa_enabled() const;
+    bool has_native_kv_layout() const;
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
-    ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const;
-    bool prepare_packed_kv(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t & offset);
-    void convert_packed_kv_to_dense();
+    ggml_tensor * get_k_layout_view(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_layout_view(ggml_context * ctx, int32_t il) const;
+    bool plan_kv_layout_batch(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t & offset);
+    void prepare_dense_kv_layout();
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -304,12 +304,6 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
-
-        ggml_tensor * k_storage = nullptr;
-        ggml_tensor * v_storage = nullptr;
-
-        ggml_tensor * k_packed = nullptr;
-        ggml_tensor * v_packed = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -369,15 +363,8 @@ private:
 
     std::vector<kv_layer> layers;
 
-    // Packed-capable KV caches use one backing allocation. It starts in the
-    // packed layout and switches to dense when a non-IME2 path is requested.
-    // After a full clear the empty backing can be used as packed again.
-    // Other caches allocate only dense storage.
-    bool ime2_fa_enabled = false;
-    bool packed_kv_enabled = false;
-    bool packed_kv_layout = false;
-    bool packed_kv_prefix_valid = true;
-    uint32_t packed_kv_valid_tokens = 0;
+    // Optional backend-owned physical layout for the logical dense tensors above.
+    ggml_backend_cache_layout_t cache_layout = nullptr;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -466,11 +453,11 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
     bool     is_initial_prefill() const override;
-    bool     is_packed_kv_prefill() const override;
-    bool     is_ime2_fa() const override;
-    uint32_t get_packed_kv_offset() const override;
-    ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const override;
-    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const override;
+    bool     uses_kv_layout_append() const override;
+    bool     uses_native_kv_layout() const override;
+    uint32_t get_kv_layout_offset() const override;
+    ggml_tensor * get_k_layout_view(ggml_context * ctx, int32_t il) const override;
+    ggml_tensor * get_v_layout_view(ggml_context * ctx, int32_t il) const override;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -550,12 +537,12 @@ private:
     uint32_t n_kv_rows = 0;
 
     // True only when the current ubatch fills the cache from empty with
-    // consecutively indexed cells. Fused K/V packing may only be consumed
+    // consecutively indexed cells. Fused K/V producers may only be consumed
     // directly under this layout.
     bool initial_prefill = false;
-    bool ime2_fa = false;
+    bool native_kv_layout = false;
 
-    // Current ubatch writes/reads the persistent packed K/V sidecar.
-    bool packed_kv_prefill = false;
-    uint32_t packed_kv_offset = 0;
+    // Current ubatch appends directly to the backend-owned KV layout.
+    bool kv_layout_append = false;
+    uint32_t kv_layout_offset = 0;
 };

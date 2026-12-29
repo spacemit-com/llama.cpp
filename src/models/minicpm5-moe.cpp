@@ -120,7 +120,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             cb(gate, "attn_gate_proj", il);
 
             const llama_rope_params q_rope = model.get_rope_params(cparams, il);
-            const bool use_ime2_fa = mctx && mctx->is_ime2_fa() && !cparams.training;
+            const bool use_ime2_fa = mctx && mctx->uses_native_kv_layout() && !cparams.training;
             if (use_ime2_fa) {
                 // MiniCPM5 has no Q/K RMSNorm: rotate the projections directly
                 // and fuse the F16 conversion, K8/8x8 packing and optional
@@ -130,7 +130,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                 Qcur = build_fa_packed_q(Qcur, nullptr, inp_pos, q_rope,
                         q_fa_scale, hparams.f_norm_rms_eps, il);
 
-                const bool use_packed_cache = mctx->is_packed_kv_prefill();
+                const bool use_packed_cache = mctx->uses_kv_layout_append();
                 const bool produce_packed = mctx->is_initial_prefill() || use_packed_cache;
                 Kcur = build_fa_packed_k(Kcur, nullptr, inp_pos, q_rope,
                         hparams.f_norm_rms_eps, il, produce_packed, use_packed_cache);
