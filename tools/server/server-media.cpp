@@ -419,16 +419,13 @@ static server_media_embd_chunk server_media_encode_smt_image(
         throw std::runtime_error("SMT vision backend is not initialized");
     }
 
-    std::vector<uint8_t> smt_input = data;
     auto preproc = smt_vision_preprocess_if_image(
             data,
             impl.architecture,
             impl.smt_vision->input_width(),
             impl.smt_vision->input_height(),
             &impl.smt_vision->preprocess_config());
-    if (preproc.was_image) {
-        smt_input = std::move(preproc.tensor_bytes);
-    }
+    const auto & smt_input = preproc.was_image ? preproc.tensor_bytes : data;
 
     server_media_embd_chunk out;
     out.type = server_media_chunk_type::image;
@@ -438,7 +435,7 @@ static server_media_embd_chunk server_media_encode_smt_image(
     out.tokens_end = impl.tok_img_end;
 
     const int64_t t0 = ggml_time_us();
-    out.embd = impl.smt_vision->encode_image_mem(smt_input.data(), smt_input.size());
+    out.embd = impl.smt_vision->encode_image_mem(smt_input.data(), smt_input.size(), preproc.target_w, preproc.target_h);
     out.t_encode_ms = (ggml_time_us() - t0) / 1e3;
 
     if (impl.hidden_size <= 0 || out.embd.empty() || out.embd.size() % (size_t) impl.hidden_size != 0) {
@@ -446,7 +443,16 @@ static server_media_embd_chunk server_media_encode_smt_image(
     }
 
     const int32_t n_image_tokens = (int32_t) (out.embd.size() / (size_t) impl.hidden_size);
-    auto grid = server_media_infer_image_grid_xy(n_image_tokens);
+    std::pair<int32_t, int32_t> grid;
+    const int stride = impl.smt_vision->preprocess_config().image_stride;
+    if (stride > 0) {
+        grid = {preproc.target_w / stride, preproc.target_h / stride};
+        if ((int64_t) grid.first * grid.second != n_image_tokens) {
+            throw std::runtime_error("Image grid does not match the number of vision tokens");
+        }
+    } else {
+        grid = server_media_infer_image_grid_xy(n_image_tokens);
+    }
 
     const int32_t n_pos_img = impl.use_mrope_pos ? std::max(grid.first, grid.second) : n_image_tokens;
     out.n_tokens = (int32_t) out.tokens_begin.size() + n_image_tokens + (int32_t) out.tokens_end.size();
@@ -745,7 +751,8 @@ std::unique_ptr<server_media_context> server_media_context::init(
         if (modalities.wants_vision) {
             try {
                 ctx->pimpl->smt_vision = ctx->pimpl->worker->invoke("smt_vision_init", [&]() {
-                    return smt_vision_context::create(config_dir, params.warmup, params.mmproj.path);
+                    return smt_vision_context::create(config_dir, params.warmup, params.mmproj.path,
+                                                      params.image_min_tokens, params.image_max_tokens);
                 });
                 ctx->pimpl->hidden_size = (int32_t) ctx->pimpl->smt_vision->hidden_size();
                 primary_architecture = ctx->pimpl->smt_vision->architecture();

@@ -18,13 +18,14 @@ struct smt_vision_context {
 
     // Use mmproj_path only when config_dir is empty.
     static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true,
-                                                      const std::string & mmproj_path = {});
+                                                      const std::string & mmproj_path = {},
+                                                      int32_t image_min_tokens = -1, int32_t image_max_tokens = -1);
 
     // Encode a preprocessed image binary file using ONNX vision engine
     // Returns image embedding vector (n_tokens * hidden_size floats)
     std::vector<float> encode_image(const std::string & binary_path);
 
-    std::vector<float> encode_image_mem(const uint8_t * data, size_t len);
+    std::vector<float> encode_image_mem(const uint8_t * data, size_t len, int32_t width = 0, int32_t height = 0);
 
     // Get the hidden size (embedding dimension)
     int64_t hidden_size() const;
@@ -38,7 +39,7 @@ struct smt_vision_context {
     // Get the model architecture name
     const std::string & architecture() const;
 
-    // Get the fixed ONNX input size expected by the SMT vision model.
+    // Fixed input size or zero for a per-image grid.
     int32_t input_width() const;
     int32_t input_height() const;
 

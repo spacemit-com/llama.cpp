@@ -17,6 +17,9 @@ struct smt_vision_preprocess_config {
     float image_mean[3]        = { 0.0f, 0.0f, 0.0f };
     float image_std[3]         = { 1.0f, 1.0f, 1.0f };
     bool  has_normalize_config = false;
+    int32_t image_stride       = 0;
+    int32_t image_min_tokens   = 0;
+    int32_t image_max_tokens   = 0;
 };
 
 struct smt_lingbot_map_preprocess_result {
@@ -27,8 +30,7 @@ struct smt_lingbot_map_preprocess_result {
     std::vector<int32_t> resized_heights;
 };
 
-// If input bytes decode as image (jpg/png/webp/...), preprocess them into
-// float32 NCHW bytes for SMT vision ONNX input. Otherwise returns was_image=false.
+// Imported graphs consume resized RGB bytes. File-based ONNX models keep their original input layout.
 smt_vision_preprocess_result smt_vision_preprocess_if_image(const std::vector<uint8_t> &         input,
                                                             const std::string &                  architecture,
                                                             int32_t                              input_width  = 0,
