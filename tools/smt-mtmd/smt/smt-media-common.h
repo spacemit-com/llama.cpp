@@ -26,7 +26,8 @@ bool needs_spacemit_warmup(const std::unordered_map<std::string, std::string> & 
 Ort::Session create_spacemit_session(Ort::Env &                                           env,
                                       const std::string &                                  model_path,
                                       Ort::SessionOptions &                                options,
-                                      const std::unordered_map<std::string, std::string> & provider_options);
+                                      const std::unordered_map<std::string, std::string> & provider_options,
+                                      const Ort::Model *                                   model = nullptr);
 
 std::vector<const char *> make_name_ptrs(const std::vector<std::string> & names);
 

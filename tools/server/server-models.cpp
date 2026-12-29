@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-media.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -359,6 +360,11 @@ void server_model_meta::update_caps(const common_params & base) {
     params.model = base.model;
     // --no-mmproj applies to child models and blocks auto-attached projectors
     params.no_mmproj = base.no_mmproj;
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    params.media_backend  = base.media_backend;
+    params.smt_config_dir = base.smt_config_dir;
+    params.smt_multi_asr  = base.smt_multi_asr;
+#endif
     try {
         preset.apply_to_params(params, {
             "LLAMA_ARG_MODEL",
@@ -366,6 +372,11 @@ void server_model_meta::update_caps(const common_params & base) {
             "LLAMA_ARG_MMPROJ",
             "LLAMA_ARG_MMPROJ_URL",
             "LLAMA_ARG_MMPROJ_AUTO",
+#if defined(LLAMA_SERVER_SMT_MTMD)
+            "LLAMA_ARG_MEDIA_BACKEND",
+            "LLAMA_ARG_SMT_CONFIG_DIR",
+            "LLAMA_ARG_SMT_MULTI_ASR",
+#endif
             "LLAMA_ARG_HF_REPO",
             "LLAMA_ARG_HF_FILE",
         });
@@ -381,12 +392,10 @@ void server_model_meta::update_caps(const common_params & base) {
     bool inp_audio = false;
     bool gen_audio = false;
     try {
-        if (!params.no_mmproj && !params.mmproj.path.empty()) {
-            mtmd_caps caps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
-            inp_image = caps.inp_vision;
-            inp_audio = caps.inp_audio;
-            gen_audio = caps.gen_audio;
-        }
+        const auto caps = server_media_offline_caps(params);
+        inp_image = caps.inp_vision;
+        inp_audio = caps.inp_audio;
+        gen_audio = caps.gen_audio;
     } catch (const std::exception & e) {
         LOG_WRN("failed to read the multimodal capabilities of '%s': %s\n", name.c_str(), e.what());
         // keep the output modalities from the GGUF metadata

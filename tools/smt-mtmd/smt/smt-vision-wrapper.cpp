@@ -2,9 +2,12 @@
 
 #include "smt-vision-wrapper.h"
 
+#include "smt-gguf-importer.h"
 #include "smt-media-common.h"
 #include "smt-profile.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -25,7 +28,6 @@ using smt_media::get_ep_thread_num;
 using smt_media::get_io_names;
 using smt_media::has_spacemit_ep_affinity;
 using smt_media::make_name_ptrs;
-using smt_media::make_tensor_f32;
 using smt_media::normalize_path;
 using smt_media::read_file_to_string;
 using smt_media::trim_ascii;
@@ -40,7 +42,11 @@ class smt_ort_vision_engine {
         arch_name_(std::move(arch_name)),
         env_(ORT_LOGGING_LEVEL_WARNING, "smt-vision") {}
 
-    Ort::Session & create_session() {
+    Ort::Session & create_session(const Ort::Model * model, std::unique_ptr<smt_media::vision_positions> positions,
+                                  const smt_vision_preprocess_config & config) {
+        positions_    = std::move(positions);
+        image_stride_ = config.image_stride;
+        max_tokens_   = config.image_max_tokens;
         session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
         provider_options_ = smt_media::make_provider_options(ep_config_, 1, 1);
@@ -55,7 +61,10 @@ class smt_ort_vision_engine {
                       << " to avoid conflicting with EP-managed affinity\n";
         }
 
-        session_ = smt_media::create_spacemit_session(env_, model_path_, session_options_, provider_options_);
+        if (model) {
+            input_type_ = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+        }
+        session_ = smt_media::create_spacemit_session(env_, model_path_, session_options_, provider_options_, model);
         std::cerr << "[SMT][vision] Spacemit EP enabled (";
         for (const auto & pair : provider_options_) {
             std::cerr << ", " << pair.first << "=" << pair.second;
@@ -67,23 +76,37 @@ class smt_ort_vision_engine {
         input_names_raw_  = make_name_ptrs(input_names_);
         output_names_raw_ = make_name_ptrs(output_names_);
 
-        if (input_names_raw_.size() != 1 || output_names_raw_.empty()) {
+        const size_t expected_inputs = positions_ ? positions_->input_count() : 1;
+        if (input_names_raw_.size() != expected_inputs || output_names_raw_.empty()) {
             throw std::runtime_error("Unexpected SMT vision ONNX IO signature");
         }
 
         return session_;
     }
 
-    void query_input_layout(std::vector<int64_t> & input_shape, size_t & expected_bytes) {
+    void query_input_layout(std::vector<int64_t> & input_shape, size_t & expected_bytes,
+                            int32_t width = 0, int32_t height = 0) {
         auto type_info   = session_.GetInputTypeInfo(0);
         auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
         input_shape      = tensor_info.GetShape();
 
-        if (tensor_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-            throw std::runtime_error("SMT vision expects float32 input tensor");
+        if (tensor_info.GetElementType() != input_type_) {
+            throw std::runtime_error("Unexpected SMT vision input tensor type");
         }
 
-        size_t input_size = 1;
+        if (image_stride_ > 0) {
+            const int stride = image_stride_;
+            if (width <= 0 || height <= 0) {
+                throw std::runtime_error("Vision GGUF requires an encoded image or explicit width and height");
+            }
+            if (width % stride || height % stride ||
+                (int64_t) (width / stride) * (height / stride) > max_tokens_) {
+                throw std::runtime_error("Invalid image dimensions or token budget: " +
+                                         std::to_string(width) + "x" + std::to_string(height));
+            }
+            input_shape = {1, height, width, 3};
+        }
+        size_t input_size = input_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ? 1 : sizeof(float);
         for (const int64_t dim : input_shape) {
             if (dim <= 0) {
                 throw std::runtime_error("SMT vision input tensor must have static positive shape");
@@ -94,31 +117,30 @@ class smt_ort_vision_engine {
             input_size *= static_cast<size_t>(dim);
         }
 
-        if (input_size > std::numeric_limits<size_t>::max() / sizeof(float)) {
-            throw std::runtime_error("SMT vision input tensor is too large");
-        }
-
-        expected_bytes = input_size * sizeof(float);
+        expected_bytes = input_size;
     }
 
-    Ort::Value & set_input_tensor_from_memory(const uint8_t * data, size_t len) {
+    Ort::Value set_input_tensor_from_memory(const uint8_t * data, size_t len, int32_t width, int32_t height) {
         std::vector<int64_t> input_shape;
         size_t               expected_bytes = 0;
-        query_input_layout(input_shape, expected_bytes);
+        query_input_layout(input_shape, expected_bytes, width, height);
 
         if (data == nullptr || len != expected_bytes) {
             throw std::runtime_error("SMT vision input size mismatch: expected " + std::to_string(expected_bytes) +
                                      ", actual " + std::to_string(len));
         }
 
+        if (input_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+            // Run is synchronous and ORT's non-owning input tensor API requires a mutable pointer.
+            auto cpu = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            return Ort::Value::CreateTensor<uint8_t>(cpu, const_cast<uint8_t *>(data), len, input_shape.data(), input_shape.size());
+        }
         input_data_.resize(expected_bytes / sizeof(float));
         std::memcpy(input_data_.data(), data, expected_bytes);
-
-        input_tensor_ = make_tensor_f32(input_shape, input_data_);
-        return input_tensor_;
+        return smt_media::make_tensor_f32(input_shape, input_data_);
     }
 
-    Ort::Value & set_input_tensor(const std::string & input_binary_path) {
+    Ort::Value set_input_tensor(const std::string & input_binary_path) {
         std::vector<int64_t> input_shape;
         size_t               expected_bytes = 0;
         query_input_layout(input_shape, expected_bytes);
@@ -135,39 +157,25 @@ class smt_ort_vision_engine {
                                      std::to_string(actual_bytes < 0 ? 0 : static_cast<size_t>(actual_bytes)));
         }
 
-        input_data_.resize(expected_bytes / sizeof(float));
+        Ort::AllocatorWithDefaultOptions allocator;
+        auto tensor = Ort::Value::CreateTensor(allocator, input_shape.data(), input_shape.size(), input_type_);
         file.seekg(0, std::ios::beg);
-        file.read(reinterpret_cast<char *>(input_data_.data()), static_cast<std::streamsize>(expected_bytes));
+        file.read(static_cast<char *>(tensor.GetTensorMutableRawData()), static_cast<std::streamsize>(expected_bytes));
         if (!file) {
             throw std::runtime_error("failed to read SMT vision input binary: " + input_binary_path);
         }
-
-        input_tensor_ = make_tensor_f32(input_shape, input_data_);
-        return input_tensor_;
+        return tensor;
     }
 
     Ort::Value make_zero_input_tensor() {
-        auto                       type_info   = session_.GetInputTypeInfo(0);
-        auto                       tensor_info = type_info.GetTensorTypeAndShapeInfo();
-        const std::vector<int64_t> input_shape = tensor_info.GetShape();
-
-        if (tensor_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-            throw std::runtime_error("SMT vision warmup expects float32 input tensor");
-        }
-
-        size_t input_size = 1;
-        for (const int64_t dim : input_shape) {
-            if (dim <= 0) {
-                throw std::runtime_error("SMT vision warmup requires a static positive input shape");
-            }
-            if (input_size > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim)) {
-                throw std::runtime_error("SMT vision warmup input tensor is too large");
-            }
-            input_size *= static_cast<size_t>(dim);
-        }
-
-        warmup_data_.assign(input_size, 0.0f);
-        return make_tensor_f32(input_shape, warmup_data_);
+        std::vector<int64_t> input_shape;
+        size_t expected_bytes = 0;
+        const int side = image_stride_ * std::min(12, (int) std::sqrt(max_tokens_));
+        query_input_layout(input_shape, expected_bytes, side, side);
+        Ort::AllocatorWithDefaultOptions allocator;
+        auto tensor = Ort::Value::CreateTensor(allocator, input_shape.data(), input_shape.size(), input_type_);
+        std::memset(tensor.GetTensorMutableRawData(), 0, expected_bytes);
+        return tensor;
     }
 
     static std::vector<int64_t> normalize_output_shape(std::vector<int64_t> shape) {
@@ -192,9 +200,22 @@ class smt_ort_vision_engine {
     }
 
     std::vector<float> run_session(Ort::Value & input_tensor) {
-        std::vector<Ort::Value> output_tensors =
-            session_.Run(Ort::RunOptions{ nullptr }, input_names_raw_.data(), &input_tensor, input_names_raw_.size(),
-                         output_names_raw_.data(), output_names_raw_.size());
+        Ort::Value * inputs = &input_tensor;
+        if (positions_) {
+            const auto shape = input_tensor.GetTensorTypeAndShapeInfo().GetShape();
+            if (cached_width_ != shape[2] || cached_height_ != shape[1]) {
+                cached_inputs_ = positions_->make_inputs((int32_t) shape[2], (int32_t) shape[1]);
+                cached_width_  = (int32_t) shape[2];
+                cached_height_ = (int32_t) shape[1];
+            }
+            cached_inputs_[0] = std::move(input_tensor);
+            inputs = cached_inputs_.data();
+        }
+        auto output_tensors = session_.Run(Ort::RunOptions{ nullptr }, input_names_raw_.data(), inputs,
+                                           input_names_raw_.size(), output_names_raw_.data(), output_names_raw_.size());
+        if (positions_) {
+            input_tensor = std::move(cached_inputs_[0]);
+        }
 
         if (output_tensors.empty()) {
             throw std::runtime_error("SMT vision ONNX returned no outputs");
@@ -263,8 +284,13 @@ class smt_ort_vision_engine {
     std::vector<const char *>                    input_names_raw_;
     std::vector<const char *>                    output_names_raw_;
     std::vector<float>                           input_data_;
-    std::vector<float>                           warmup_data_;
-    Ort::Value                                   input_tensor_{ nullptr };
+    std::unique_ptr<smt_media::vision_positions> positions_;
+    std::vector<Ort::Value>                       cached_inputs_;
+    int32_t                                      cached_width_  = 0;
+    int32_t                                      cached_height_ = 0;
+    int32_t                                      image_stride_ = 0;
+    int32_t                                      max_tokens_   = 0;
+    ONNXTensorElementDataType                    input_type_ = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
 };
 
 struct smt_vision_config {
@@ -277,9 +303,13 @@ struct smt_vision_config {
     smt_vision_preprocess_config                 preprocess_config;
 };
 
+static bool is_gguf_path(const std::string & path) {
+    return path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0;
+}
+
 static std::string canonicalize_vision_architecture(std::string arch) {
     const std::string trimmed = trim_ascii(arch);
-    if (trimmed == "Qwen3_5ForConditionalGeneration") {
+    if (trimmed == "Qwen3_5ForConditionalGeneration" || trimmed == "Qwen3VLMoeForConditionalGeneration") {
         return "Qwen3VL";
     }
     return trimmed;
@@ -350,9 +380,17 @@ static bool load_smt_vision_config(const std::string & config_dir, smt_vision_co
     config.vision_model_path = normalize_path(config_dir, extract_string_value(vision_block, "model_path"));
     config.hidden_size       = extract_int64_value(text_block, "hidden_size", 0);
     config.architectures     = extract_string_array(content, "architectures");
-    const int64_t input_size = extract_int64_value(vision_block, "input_size", 0);
-    config.input_width       = (int32_t) extract_int64_value(vision_block, "input_width", input_size);
-    config.input_height      = (int32_t) extract_int64_value(vision_block, "input_height", input_size);
+    if (!is_gguf_path(config.vision_model_path)) {
+        const int64_t input_size = extract_int64_value(vision_block, "input_size", 0);
+        const int64_t width      = extract_int64_value(vision_block, "input_width", input_size);
+        const int64_t height     = extract_int64_value(vision_block, "input_height", input_size);
+        if (width < 0 || height < 0 || width > INT32_MAX || height > INT32_MAX || (width == 0) != (height == 0)) {
+            std::cerr << "Error: vision_model.input_width/input_height must both be set and positive.\n";
+            return false;
+        }
+        config.input_width       = static_cast<int32_t>(width);
+        config.input_height      = static_cast<int32_t>(height);
+    }
     config.ep_config         = extract_string_map(vision_block, "ep_config");
     if (!preprocess_block.empty()) {
         config.preprocess_config.rescale_factor = (float) extract_double_value(preprocess_block, "rescale_factor", 1.0);
@@ -389,12 +427,6 @@ static bool load_smt_vision_config(const std::string & config_dir, smt_vision_co
         std::cerr << "Error: Missing required key 'architectures'.\n";
         return false;
     }
-    if ((config.input_width < 0 || config.input_height < 0) ||
-        ((config.input_width == 0) != (config.input_height == 0))) {
-        std::cerr << "Error: vision_model.input_width/input_height must both be set and positive.\n";
-        return false;
-    }
-
     return true;
 }
 
@@ -423,13 +455,16 @@ static void warmup_vision_engine(smt_ort_vision_engine & vision_engine, const st
 
 smt_vision_context::~smt_vision_context() = default;
 
-std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string & config_dir, bool warmup) {
+std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string & config_dir, bool warmup,
+                                                               const std::string & mmproj_path,
+                                                               int32_t image_min_tokens, int32_t image_max_tokens) {
     auto ctx    = std::unique_ptr<smt_vision_context>(new smt_vision_context());
     ctx->pimpl_ = std::make_unique<impl>();
     auto & d    = *ctx->pimpl_;
 
-    // 1. Load config from directory
-    if (!load_smt_vision_config(config_dir, d.config)) {
+    if (config_dir.empty()) {
+        d.config.vision_model_path = mmproj_path;
+    } else if (!load_smt_vision_config(config_dir, d.config)) {
         throw std::runtime_error("Failed to load SMT config from: " + config_dir);
     }
 
@@ -437,10 +472,40 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
         d.arch_name = canonicalize_vision_architecture(d.config.architectures[0]);
     }
 
-    // 2. Create vision engine and session
-    d.vision_engine =
-        std::make_unique<smt_ort_vision_engine>(d.config.vision_model_path, d.config.ep_config, d.arch_name);
-    (void) d.vision_engine->create_session();
+    const auto & path = d.config.vision_model_path;
+    if (path.empty()) {
+        throw std::runtime_error("SMT vision requires a model path");
+    }
+    Ort::Model imported{nullptr};
+    std::unique_ptr<smt_media::vision_positions> positions;
+    if (config_dir.empty() || is_gguf_path(path)) {
+        auto vision = smt_media::import_vision_gguf(path);
+        const bool fastvlm_alias = d.arch_name == "FastVLM" && vision.architecture == "LlavaQwen2ForCausalLM";
+        if (!d.arch_name.empty() && d.arch_name != vision.architecture && !fastvlm_alias) {
+            throw std::runtime_error("SMT config architecture does not match the vision GGUF: " + d.arch_name);
+        }
+        if (d.config.hidden_size && d.config.hidden_size != vision.hidden_size) {
+            throw std::runtime_error("SMT config dimensions do not match the vision GGUF");
+        }
+        d.config.ep_config.try_emplace("SPACEMIT_EP_INTRA_THREAD_NUM", "4");
+        if (vision.architecture == "LlavaQwen2ForCausalLM") {
+            d.config.ep_config.try_emplace("SPACEMIT_EP_DISABLE_QUICK_GELU", "1");
+        }
+        auto & cfg = d.config.preprocess_config;
+        cfg.image_stride     = vision.image_stride;
+        cfg.image_max_tokens = image_max_tokens > 0 ? image_max_tokens : vision.default_max_tokens;
+        cfg.image_min_tokens = image_min_tokens > 0 ? image_min_tokens : std::min(8, cfg.image_max_tokens);
+        if (cfg.image_min_tokens > cfg.image_max_tokens || cfg.image_max_tokens > INT32_MAX / cfg.image_stride / cfg.image_stride) {
+            throw std::runtime_error("Invalid vision image token limits");
+        }
+        positions             = std::move(vision.positions);
+        d.arch_name           = vision.architecture;
+        d.config.hidden_size  = vision.hidden_size;
+        imported              = std::move(vision.model);
+        std::cerr << "[SMT][vision] imported GGUF " << path << " as in-memory ONNX for " << d.arch_name << "\n";
+    }
+    d.vision_engine = std::make_unique<smt_ort_vision_engine>(path, d.config.ep_config, d.arch_name);
+    (void) d.vision_engine->create_session(imported ? &imported : nullptr, std::move(positions), d.config.preprocess_config);
     if (warmup && smt_media::needs_spacemit_warmup(d.config.ep_config)) {
         warmup_vision_engine(*d.vision_engine, d.arch_name);
     }
@@ -454,7 +519,7 @@ std::vector<float> smt_vision_context::encode_image(const std::string & binary_p
     ggml_trace_log_begin("encode_image", "Vision", NULL);
 
     ggml_trace_log_begin("set_input_tensor", "Vision", NULL);
-    Ort::Value & input_tensor = d.vision_engine->set_input_tensor(binary_path);
+    Ort::Value input_tensor = d.vision_engine->set_input_tensor(binary_path);
     ggml_trace_log_end("set_input_tensor", "Vision", NULL);
 
     ggml_trace_log_begin("vision_session_run", "Vision", NULL);
@@ -466,13 +531,13 @@ std::vector<float> smt_vision_context::encode_image(const std::string & binary_p
     return result;
 }
 
-std::vector<float> smt_vision_context::encode_image_mem(const uint8_t * data, size_t len) {
+std::vector<float> smt_vision_context::encode_image_mem(const uint8_t * data, size_t len, int32_t width, int32_t height) {
     auto & d = *pimpl_;
 
     ggml_trace_log_begin("encode_image", "Vision", NULL);
 
     ggml_trace_log_begin("set_input_tensor", "Vision", NULL);
-    Ort::Value & input_tensor = d.vision_engine->set_input_tensor_from_memory(data, len);
+    Ort::Value input_tensor = d.vision_engine->set_input_tensor_from_memory(data, len, width, height);
     ggml_trace_log_end("set_input_tensor", "Vision", NULL);
 
     ggml_trace_log_begin("vision_session_run", "Vision", NULL);

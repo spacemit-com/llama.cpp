@@ -30,6 +30,14 @@ enum class server_media_backend {
     smt,
 };
 
+struct server_media_selection {
+    server_media_backend backend;
+    bool from_config;
+};
+
+server_media_selection server_media_select(const common_params & params);
+mtmd_caps server_media_offline_caps(const common_params & params);
+
 struct server_media_context {
     server_media_context(const server_media_context &) = delete;
     server_media_context & operator=(const server_media_context &) = delete;
