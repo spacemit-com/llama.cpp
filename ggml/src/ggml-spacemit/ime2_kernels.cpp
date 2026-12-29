@@ -7192,6 +7192,8 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
         _Float16 * K_f16  = (_Float16 *) ((char *) V_f16 + v_bytes);
 
         rvv_zero_f32(VKQ32, Q_TILE_SZ * DV);
+        auto * P_ime2 = reinterpret_cast<_Float16 *>(mask32);
+        memset(P_ime2, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(_Float16));
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -7213,26 +7215,31 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
 
+            const char * mask_tile = nullptr;
+            int64_t      mask_tile_stride = 0;
+
             // skip the tile entirely if all the masks are -inf
             if (mask) {
                 const ggml_fp16_t * mp_row =
                     (const ggml_fp16_t *) ((const char *) mask->data + iq1 * mask->nb[1] +
                                            (iq2 % mask->ne[2]) * mask->nb[2] + (iq3 % mask->ne[3]) * mask->nb[3]);
-                rvv_pack_scaled_f16_as_f32(mask32, KV_TILE_SZ * sizeof(float), mp_row + ic, mask->nb[1], tile_rows,
-                                           kv_tile, slope);
+                mask_tile = reinterpret_cast<const char *>(mp_row + ic);
+                mask_tile_stride = mask->nb[1];
 
                 max_active_kv = 0;
-                for (int tq = 0; tq < tile_rows; tq++) {
-                    int tk = kv_tile;
-                    if (mask32[tq * KV_TILE_SZ + tk - 1] == -INFINITY) {
-                        const size_t vl = __riscv_vsetvl_e32m2(tk);
-                        const auto values = __riscv_vle32_v_f32m2(mask32 + tq * KV_TILE_SZ, vl);
-                        const auto valid = __riscv_vmfne_vf_f32m2_b16(values, -INFINITY, vl);
-                        const auto indices = __riscv_vadd_vx_u32m2(__riscv_vid_v_u32m2(vl), 1, vl);
-                        const auto selected = __riscv_vmerge_vvm_u32m2(__riscv_vmv_v_x_u32m2(0, vl), indices, valid, vl);
-                        const auto last = __riscv_vredmaxu_vs_u32m2_u32m1(selected, __riscv_vmv_v_x_u32m1(0, 1), vl);
-                        tk = __riscv_vmv_x_s_u32m1_u32(last);
-                    }
+                int tq = 0;
+                for (; tq + 3 < tile_rows; tq += 4) {
+                    const auto * mask_row = reinterpret_cast<const uint16_t *>(mask_tile + tq * mask_tile_stride);
+                    rvv_fa_mask_active_f16_x4(active_kv + tq, mask_row, mask_tile_stride, kv_tile, slope);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 0]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 1]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 2]);
+                    max_active_kv = std::max(max_active_kv, active_kv[tq + 3]);
+                }
+                for (; tq < tile_rows; ++tq) {
+                    const _Float16 * mask_row =
+                        reinterpret_cast<const _Float16 *>(mask_tile + tq * mask_tile_stride);
+                    const int tk = rvv_fa_mask_active_f16(mask_row, kv_tile, slope);
                     active_kv[tq] = tk;
                     max_active_kv = std::max(max_active_kv, tk);
                 }
@@ -7269,33 +7276,10 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
                 }
             }
 
-            bool skip[Q_TILE_SZ] = {};
+            fa_update_softmax_pack_k8(KQ, mask_tile, mask_tile_stride, slope, mask != nullptr,
+                                       logit_softcap, active_kv, nullptr, P_ime2, tile_rows,
+                                       KV_TILE_SZ, DV, M, S, VKQ32);
 
-            fa_update_softmax(KQ, mask32, mask != nullptr, logit_softcap, active_kv, skip,
-                              tile_rows, KV_TILE_SZ, DV, M, S, VKQ32);
-
-            // Softmax remains F32. Only the IME2 PV operands are rounded to F16.
-            // mask32 is dead here and can hold the packed probability tile.
-            auto * P_ime2 = reinterpret_cast<_Float16 *>(mask32);
-            memset(P_ime2, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(_Float16));
-            // Gather K8 word pairs and store eight groups with a segmented stride.
-            const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
-            const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
-            for (int tq = 0; tq < tile_rows; ++tq) {
-                if (skip[tq]) continue;
-                auto * row = P_ime2 + (tq / 16) * 16 * KV_TILE_SZ + (tq % 16) * 8;
-                {
-                    // Tail-undisturbed load zero-pads past row_active without reading stale logits.
-                    const auto zero = __riscv_vfmv_v_f_f32m2(0.0f, KV_TILE_SZ);
-                    const auto p32 = __riscv_vle32_v_f32m2_tu(zero, KQ + tq * KV_TILE_SZ, active_kv[tq]);
-                    const auto p16 = __riscv_vfncvt_f_f_w_f16m1(p32, KV_TILE_SZ);
-                    const auto words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(p16));
-                    vuint64m1x2_t packed;
-                    packed = __riscv_vset_v_u64m1_u64m1x2(packed, 0, __riscv_vrgather_vv_u64m1(words, even, 8));
-                    packed = __riscv_vset_v_u64m1_u64m1x2(packed, 1, __riscv_vrgather_vv_u64m1(words, odd, 8));
-                    __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<uint64_t *>(row), 16 * 8 * sizeof(_Float16), packed, 8);
-                }
-            }
             if (use_shared_kv) {
                 const int64_t tile = iv2 * kv_tiles + ic / KV_TILE_SZ;
                 rvv::memcpy1d(V_f16, packed_v + tile * KV_TILE_SZ * DV, KV_TILE_SZ * DV * sizeof(_Float16));
