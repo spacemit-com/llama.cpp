@@ -284,3 +284,33 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
 const llama_memory_recurrent_context * llama_memory_hybrid_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
 }
+
+bool llama_memory_hybrid_context::is_initial_prefill() const {
+    const auto * attn = get_attn();
+    return attn && attn->is_initial_prefill();
+}
+
+bool llama_memory_hybrid_context::is_packed_kv_prefill() const {
+    const auto * attn = get_attn();
+    return attn && attn->is_packed_kv_prefill();
+}
+
+bool llama_memory_hybrid_context::is_ime2_fa() const {
+    const auto * attn = get_attn();
+    return attn && attn->is_ime2_fa();
+}
+
+uint32_t llama_memory_hybrid_context::get_packed_kv_offset() const {
+    const auto * attn = get_attn();
+    return attn ? attn->get_packed_kv_offset() : 0;
+}
+
+ggml_tensor * llama_memory_hybrid_context::get_k_packed(ggml_context * ctx, int32_t il) const {
+    const auto * attn = get_attn();
+    return attn ? attn->get_k_packed(ctx, il) : nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_context::get_v_packed(ggml_context * ctx, int32_t il) const {
+    const auto * attn = get_attn();
+    return attn ? attn->get_v_packed(ctx, il) : nullptr;
+}

@@ -120,6 +120,12 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool is_initial_prefill() const override;
+    bool is_packed_kv_prefill() const override;
+    bool is_ime2_fa() const override;
+    uint32_t get_packed_kv_offset() const override;
+    ggml_tensor * get_k_packed(ggml_context * ctx, int32_t il) const override;
+    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il) const override;
 
     //
     // llama_memory_hybrid_context

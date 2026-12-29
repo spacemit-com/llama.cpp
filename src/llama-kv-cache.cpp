@@ -174,8 +174,9 @@ llama_kv_cache::llama_kv_cache(
 #if defined(GGML_USE_SPACEMIT)
     ime2_available = ggml_backend_spacemit_ime2_enabled();
 #endif
-    ime2_fa_enabled = ime2_available && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_MINICPM5_MOE) && !is_mla && !v_trans &&
-        n_stream == 1 && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16;
+    ime2_fa_enabled = ime2_available &&
+        (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_MINICPM5_MOE) &&
+        !is_mla && !v_trans && n_stream == 1 && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16;
 
     // Packed-only storage is restricted to the IME2 prefill path. Every other
     // backend and model configuration keeps the dense-only allocation.
