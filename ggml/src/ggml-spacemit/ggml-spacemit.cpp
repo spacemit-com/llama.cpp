@@ -1424,19 +1424,37 @@ static ggml_backend_buffer_type_t ggml_backend_spacemit_device_get_buffer_type(g
     return ggml_backend_spacemit_buffer_type(dev);
 }
 
+static bool ggml_backend_spacemit_is_fa_packed_q(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_PARAM) == GGML_SPACEMIT_FA_PACKED_Q_MAGIC;
+}
+
+static bool ggml_backend_spacemit_is_fa_packed_k(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_PARAM) == GGML_SPACEMIT_FA_PACKED_K_MAGIC;
+}
+
+static bool ggml_backend_spacemit_is_fa_packed_v(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_V_PARAM) == GGML_SPACEMIT_FA_PACKED_V_MAGIC;
+}
+
 static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    // all srcs and dst must be on our buffer type
-    auto check_buf = [&](const ggml_tensor * t) -> bool {
-        if (!t || !t->buffer) return true;  // unallocated is OK
+    const bool packed_q = ggml_backend_spacemit_is_fa_packed_q(op);
+    const bool packed_k = ggml_backend_spacemit_is_fa_packed_k(op);
+    const bool packed_v = ggml_backend_spacemit_is_fa_packed_v(op);
+    const bool packed_rot = packed_q || packed_k;
+    auto check_buf = [&](const ggml_tensor * t, int index) -> bool {
+        if (!t || !t->buffer) return true;
         return ggml_backend_buffer_is_spacemit(t->buffer);
     };
 
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && !check_buf(op->src[i])) {
+        if (op->src[i] && !check_buf(op->src[i], i) && !(packed_rot && i >= 2 && i <= 4)) {
             return false;
         }
     }
-    if (!check_buf(op)) {
+    if (!check_buf(op, -1)) {
         return false;
     }
 
@@ -1501,6 +1519,13 @@ static bool ggml_backend_spacemit_device_supports_op(ggml_backend_dev_t dev, con
     GGML_UNUSED(dev);
 }
 
+static bool ggml_backend_spacemit_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    return ggml_backend_spacemit_is_fa_packed_q(op) ||
+           ggml_backend_spacemit_is_fa_packed_k(op) ||
+           ggml_backend_spacemit_is_fa_packed_v(op);
+}
+
 static bool ggml_backend_spacemit_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_spacemit_buffer_type_get_name;
     GGML_UNUSED(dev);
@@ -1518,7 +1543,7 @@ static const struct ggml_backend_device_i ggml_backend_spacemit_device_i = {
     /* .buffer_from_host_ptr = */ NULL,
     /* .supports_op          = */ ggml_backend_spacemit_device_supports_op,
     /* .supports_buft        = */ ggml_backend_spacemit_device_supports_buft,
-    /* .offload_op           = */ NULL,
+    /* .offload_op           = */ ggml_backend_spacemit_device_offload_op,
     /* .event_new            = */ NULL,
     /* .event_free           = */ NULL,
     /* .event_synchronize    = */ NULL,

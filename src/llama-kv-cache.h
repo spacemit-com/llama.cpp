@@ -193,6 +193,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    bool     is_initial_prefill(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -437,6 +438,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool     is_initial_prefill() const override;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -514,4 +516,9 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // True only when the current ubatch fills the cache from empty with
+    // consecutively indexed cells. Fused K/V packing may only be consumed
+    // directly under this layout.
+    bool initial_prefill = false;
 };

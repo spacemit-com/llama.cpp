@@ -21,6 +21,7 @@ struct llama_cparams;
 struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
+struct llama_rope_params;
 struct llama_hadamard;
 
 class llama_moe_cache;
@@ -890,6 +891,7 @@ struct llm_graph_params {
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
+    bool                           mctx_initial_prefill = false;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
@@ -996,6 +998,7 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
+            mctx_initial_prefill == other.mctx_initial_prefill &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1269,6 +1272,21 @@ struct llm_graph_context {
                       int   il,
                      bool   reshape = true) const;
 
+    // Produce dense F16 plus IME2 FA-packed K/V tails on SpacemiT.
+    ggml_tensor * build_fa_packed_k(
+              ggml_tensor * cur,
+              ggml_tensor * norm,
+              ggml_tensor * pos,
+        const llama_rope_params & rope,
+                    float   eps,
+                      int   il,
+                     bool   produce_packed) const;
+
+    ggml_tensor * build_fa_packed_v(
+              ggml_tensor * cur,
+                      int   il,
+                     bool   produce_packed) const;
+
     ggml_tensor * build_ffn(
              ggml_tensor * cur,
              ggml_tensor * up,
@@ -1375,7 +1393,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * k_packed = nullptr,
+            ggml_tensor * v_packed = nullptr,
+                   bool direct_fused_kv = false) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

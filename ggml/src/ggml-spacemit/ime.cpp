@@ -40,6 +40,738 @@
 #include <vector>
 // The transpose kernel uses one shared batch stride and writes dense rows.
 // Equal element counts alone do not guarantee either layout property.
+
+static bool spacemit_cpy_is_fa_packed_q(const ggml_tensor * op);
+static bool spacemit_cpy_is_fa_packed_k(const ggml_tensor * op);
+static bool spacemit_cpy_is_fa_packed_v(const ggml_tensor * op);
+
+static const ggml_tensor * spacemit_find_fa_packed_q(const ggml_tensor * q) {
+    for (int depth = 0; q && depth < 8; ++depth) {
+        if (spacemit_cpy_is_fa_packed_q(q)) {
+            return q;
+        }
+        // After graph allocation, a view/permute alias may be represented with
+        // op == GGML_OP_NONE while retaining the original producer in view_src.
+        // Follow that alias before giving up, otherwise the packed-Q CPY is
+        // invisible at FA dispatch time.
+        // ggml flattens view_src to the backing root.  The producer is
+        // therefore retained in src[0] of VIEW/PERMUTE, not necessarily in
+        // view_src; follow the graph edge first and use view_src as fallback.
+        switch (q->op) {
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_TRANSPOSE:
+                if (q->src[0] && q->src[0] != q) {
+                    q = q->src[0];
+                    continue;
+                }
+                break;
+            default:
+                break;
+        }
+        if (q->view_src && q->view_src != q) {
+            q = q->view_src;
+            continue;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static bool spacemit_cpy_is_fa_packed_q(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_PARAM) == GGML_SPACEMIT_FA_PACKED_Q_MAGIC;
+}
+
+static bool spacemit_cpy_is_fa_packed_k(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_PARAM) == GGML_SPACEMIT_FA_PACKED_K_MAGIC;
+}
+
+static bool spacemit_cpy_is_fa_packed_v(const ggml_tensor * op) {
+    return op && op->op == GGML_OP_CPY &&
+           ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_V_PARAM) == GGML_SPACEMIT_FA_PACKED_V_MAGIC;
+}
+
+static float spacemit_fa_q_param_f32(const ggml_tensor * op, int index) {
+    float value;
+    memcpy(&value, op->op_params + index, sizeof(value));
+    return value;
+}
+
+static float spacemit_fa_k_param_f32(const ggml_tensor * op, int index) {
+    float value;
+    memcpy(&value, op->op_params + index, sizeof(value));
+    return value;
+}
+
+#if defined(__riscv)
+struct spacemit_fa_q_rot_plan {
+    const int32_t * pos;
+    const float * factors;
+    int64_t tokens;
+    int n_dims;
+    int mode;
+    int sections[4];
+    int sect_dims;
+    int sec_w;
+    int sec_e;
+    bool mrope_used;
+    bool is_imrope;
+    float theta_scale;
+    float freq_scale;
+    float ext_factor;
+    float mscale;
+    float corr_dims[2];
+};
+
+static spacemit_fa_q_rot_plan spacemit_make_fa_q_rot_plan(
+        const int32_t * pos,
+        const float * factors,
+        int64_t tokens,
+        int n_dims,
+        int mode,
+        int n_ctx_orig,
+        float freq_base,
+        float freq_scale,
+        float ext_factor,
+        float attn_factor,
+        float beta_fast,
+        float beta_slow,
+        const int sections[4]) {
+    spacemit_fa_q_rot_plan p{};
+    p.pos = pos;
+    p.factors = factors;
+    p.tokens = tokens;
+    p.n_dims = n_dims;
+    p.mode = mode;
+    memcpy(p.sections, sections, sizeof(p.sections));
+    p.mrope_used = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    p.is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    p.sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    p.sec_w = sections[0] + sections[1];
+    p.sec_e = p.sec_w + sections[2];
+    p.theta_scale = n_dims > 0 ? powf(freq_base, -2.0f / n_dims) : 1.0f;
+    p.freq_scale = freq_scale;
+    p.ext_factor = ext_factor;
+    p.mscale = attn_factor;
+    p.corr_dims[0] = 0.0f;
+    p.corr_dims[1] = 0.0f;
+    if (ext_factor != 0.0f && n_dims > 0) {
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast,
+                                 beta_slow, true, p.corr_dims);
+        p.mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    return p;
+}
+
+static void spacemit_prepare_fa_q_rot_token(
+        const spacemit_fa_q_rot_plan & p,
+        int64_t token,
+        float * row_rot) {
+    if (p.n_dims <= 0) {
+        return;
+    }
+    const int64_t tokens = p.tokens;
+    float theta = p.mrope_used ? 0.0f : (float) p.pos[token];
+    float theta_t = p.mrope_used ? (float) p.pos[token] : 0.0f;
+    float theta_h = p.mrope_used ? (float) p.pos[token + tokens] : 0.0f;
+    float theta_w = p.mrope_used ? (float) p.pos[token + tokens * 2] : 0.0f;
+    float theta_e = p.mrope_used ? (float) p.pos[token + tokens * 3] : 0.0f;
+
+    for (int i0 = 0; i0 < p.n_dims; i0 += 2) {
+        const float ff = p.factors ? p.factors[i0 / 2] : 1.0f;
+        float selected = theta;
+        if (p.mrope_used) {
+            const int sector = p.sect_dims > 0 ? (i0 / 2) % p.sect_dims : 0;
+            if (p.is_imrope) {
+                if      (sector % 3 == 0 && sector < 3 * p.sections[0]) selected = theta_t;
+                else if (sector % 3 == 1 && sector < 3 * p.sections[1]) selected = theta_h;
+                else if (sector % 3 == 2 && sector < 3 * p.sections[2]) selected = theta_w;
+                else                                                    selected = theta_e;
+            } else {
+                if      (sector < p.sections[0]) selected = theta_t;
+                else if (sector < p.sec_w)       selected = theta_h;
+                else if (sector < p.sec_e)       selected = theta_w;
+                else                             selected = theta_e;
+            }
+        }
+        const float theta_extrap = selected / ff;
+        const float theta_interp = p.freq_scale * theta_extrap;
+        float t = theta_interp;
+        if (p.ext_factor != 0.0f) {
+            const float y = ((i0 / 2) - p.corr_dims[0]) /
+                fmaxf(0.001f, p.corr_dims[1] - p.corr_dims[0]);
+            const float ramp_mix =
+                (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p.ext_factor;
+            t = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        }
+        // Keep cosine and sine halves contiguous for unit-stride RVV loads.
+        const int64_t pair = i0 / 2;
+        row_rot[pair] = cosf(t) * p.mscale;
+        row_rot[p.n_dims / 2 + pair] = sinf(t) * p.mscale;
+
+        if (!p.mrope_used) {
+            theta *= p.theta_scale;
+        } else {
+            theta_t *= p.theta_scale;
+            theta_h *= p.theta_scale;
+            theta_w *= p.theta_scale;
+            theta_e *= p.theta_scale;
+        }
+    }
+}
+
+static void forward_cpy_f32_to_fa_packed_k_rvv(
+        const spacemit_fa_q_rot_plan & plan,
+        const float * src,
+        const float * norm,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        float eps,
+        bool produce_packed,
+        int64_t ith,
+        int64_t nth);
+
+static void forward_cpy_f32_to_fa_packed_v_rvv(
+        const float * src,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        bool produce_packed,
+        int64_t ith,
+        int64_t nth);
+
+static void forward_cpy_f32_to_fa_packed_q_rvv(
+        const spacemit_fa_q_rot_plan & plan,
+        const float * src,
+        const float * norm,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        float packed_scale,
+        float eps,
+        int64_t ith,
+        int64_t nth);
+#endif
+
+static void forward_cpy_f32_to_fa_packed_q_scalar(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * norm = op->src[2];
+    const ggml_tensor * pos_tensor = op->src[3];
+    const ggml_tensor * factors_tensor = op->src[4];
+    GGML_ASSERT(src && norm && pos_tensor && src->type == GGML_TYPE_F32 &&
+                norm->type == GGML_TYPE_F32 && pos_tensor->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16);
+    GGML_ASSERT(src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+                src->ne[2] == op->ne[2] && src->ne[3] == 1);
+    GGML_ASSERT(src->nb[0] == sizeof(float) && op->nb[0] == sizeof(ggml_fp16_t));
+
+    const int64_t depth = src->ne[0];
+    const int64_t heads = src->ne[1];
+    const int64_t tokens = src->ne[2];
+    GGML_ASSERT(depth % 8 == 0 && norm->ne[0] >= depth);
+    const int64_t padded_tokens = (tokens + 15) / 16 * 16;
+    ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(op->data);
+    ggml_fp16_t * packed = dense + depth * heads * tokens;
+    const int64_t rows = heads * tokens;
+
+    const float packed_scale = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_SCALE_PARAM);
+    const float eps = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_EPS_PARAM);
+    const int n_dims = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_N_DIMS_PARAM);
+    const int mode = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_MODE_PARAM);
+    const int n_ctx_orig = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_N_CTX_ORIG_PARAM);
+    const float freq_base = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_FREQ_BASE_PARAM);
+    const float freq_scale = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_FREQ_SCALE_PARAM);
+    const float ext_factor = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_EXT_FACTOR_PARAM);
+    const float attn_factor = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_ATTN_FACTOR_PARAM);
+    const float beta_fast = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_BETA_FAST_PARAM);
+    const float beta_slow = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_BETA_SLOW_PARAM);
+    int sections[4];
+    memcpy(sections, op->op_params + GGML_SPACEMIT_FA_PACKED_Q_SECTIONS_PARAM, sizeof(sections));
+
+    const int32_t * pos = static_cast<const int32_t *>(pos_tensor->data);
+    const float * factors = factors_tensor ? static_cast<const float *>(factors_tensor->data) : nullptr;
+    const bool mrope_used = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    const int sec_w = sections[0] + sections[1];
+    const int sec_e = sec_w + sections[2];
+    const float theta_scale = n_dims > 0 ? powf(freq_base, -2.0f / n_dims) : 1.0f;
+    float corr_dims[2] = { 0.0f, 0.0f };
+    float mscale = attn_factor;
+    if (ext_factor != 0.0f && n_dims > 0) {
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, true, corr_dims);
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    std::vector<float> row((size_t) depth);
+
+    for (int64_t r = ctx.ith; r < rows; r += ctx.nth) {
+        const int64_t head = r % heads;
+        const int64_t token = r / heads;
+        const float * x = reinterpret_cast<const float *>(
+            static_cast<const char *>(src->data) + head * src->nb[1] + token * src->nb[2]);
+        float sum = 0.0f;
+        for (int64_t d = 0; d < depth; ++d) {
+            sum += x[d] * x[d];
+        }
+        const float inv_rms = 1.0f / sqrtf(sum / depth + eps);
+        const float * w = static_cast<const float *>(norm->data);
+        for (int64_t d = 0; d < depth; ++d) {
+            row[d] = x[d] * inv_rms * w[d];
+        }
+
+        if (n_dims > 0) {
+            const int64_t pbase = token;
+            float theta = mrope_used ? 0.0f : (float) pos[pbase];
+            float theta_t = mrope_used ? (float) pos[pbase] : 0.0f;
+            float theta_h = mrope_used ? (float) pos[pbase + tokens] : 0.0f;
+            float theta_w = mrope_used ? (float) pos[pbase + tokens * 2] : 0.0f;
+            float theta_e = mrope_used ? (float) pos[pbase + tokens * 3] : 0.0f;
+            for (int i0 = 0; i0 < n_dims; i0 += 2) {
+                const float ff = factors ? factors[i0 / 2] : 1.0f;
+                float selected = theta;
+                if (mrope_used) {
+                    const int sector = sect_dims > 0 ? (i0 / 2) % sect_dims : 0;
+                    if (is_imrope) {
+                        if      (sector % 3 == 0 && sector < 3 * sections[0]) selected = theta_t;
+                        else if (sector % 3 == 1 && sector < 3 * sections[1]) selected = theta_h;
+                        else if (sector % 3 == 2 && sector < 3 * sections[2]) selected = theta_w;
+                        else                                                    selected = theta_e;
+                    } else {
+                        if      (sector < sections[0]) selected = theta_t;
+                        else if (sector < sec_w)        selected = theta_h;
+                        else if (sector < sec_e)        selected = theta_w;
+                        else                            selected = theta_e;
+                    }
+                }
+                const float theta_extrap = selected / ff;
+                const float theta_interp = freq_scale * theta_extrap;
+                float t = theta_interp;
+                if (ext_factor != 0.0f) {
+                    const float y = ((i0 / 2) - corr_dims[0]) / fmaxf(0.001f, corr_dims[1] - corr_dims[0]);
+                    const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * ext_factor;
+                    t = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+                }
+                const float c = cosf(t) * mscale;
+                const float ss = sinf(t) * mscale;
+                // Qwen3 uses NEOX RoPE: pair the first and second
+                // halves of the rotated dimensions, not adjacent values.
+                const int i0_pair = mode == GGML_ROPE_TYPE_NORMAL ? i0 : i0 / 2;
+                const int i1_pair = mode == GGML_ROPE_TYPE_NORMAL ? i0 + 1 : i0_pair + n_dims / 2;
+                const float x0 = row[i0_pair];
+                const float x1 = row[i1_pair];
+                row[i0_pair] = x0 * c - x1 * ss;
+                row[i1_pair] = x0 * ss + x1 * c;
+                if (!mrope_used) theta *= theta_scale;
+                else { theta_t *= theta_scale; theta_h *= theta_scale; theta_w *= theta_scale; theta_e *= theta_scale; }
+            }
+        }
+
+        _Float16 * dense_row = reinterpret_cast<_Float16 *>(
+            static_cast<char *>(op->data) + head * op->nb[1] + token * op->nb[2]);
+        _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) + head * padded_tokens * depth +
+                                (token / 16) * 16 * depth + (token % 16) * 8;
+        for (int64_t d = 0; d < depth; ++d) {
+            dense_row[d] = (_Float16) row[d];
+            packed_row[(d / 8) * 16 * 8 + d % 8] = (_Float16) (row[d] * packed_scale);
+        }
+    }
+}
+
+
+static void forward_cpy_f32_to_fa_packed_k_scalar(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * norm = op->src[2];
+    const ggml_tensor * pos_tensor = op->src[3];
+    const ggml_tensor * factors_tensor = op->src[4];
+    GGML_ASSERT(src && norm && pos_tensor && src->type == GGML_TYPE_F32 &&
+                norm->type == GGML_TYPE_F32 && pos_tensor->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16);
+    GGML_ASSERT(src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+                src->ne[2] == op->ne[2] && src->ne[3] == 1);
+    GGML_ASSERT(src->nb[0] == sizeof(float) && op->nb[0] == sizeof(ggml_fp16_t));
+
+    const int64_t depth = src->ne[0];
+    const int64_t heads = src->ne[1];
+    const int64_t tokens = src->ne[2];
+    GGML_ASSERT(depth % 8 == 0 && norm->ne[0] >= depth);
+    const int64_t padded_tokens = (tokens + 63) / 64 * 64;
+    const bool produce_packed = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_PACKED_PARAM) != 0;
+    ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(op->data);
+    ggml_fp16_t * packed = dense + depth * heads * tokens;
+    const int64_t rows = heads * tokens;
+
+    const float eps = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_EPS_PARAM);
+    const int n_dims = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_N_DIMS_PARAM);
+    const int mode = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_MODE_PARAM);
+    const int n_ctx_orig = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_N_CTX_ORIG_PARAM);
+    const float freq_base = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_FREQ_BASE_PARAM);
+    const float freq_scale = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_FREQ_SCALE_PARAM);
+    const float ext_factor = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_EXT_FACTOR_PARAM);
+    const float attn_factor = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_ATTN_FACTOR_PARAM);
+    const float beta_fast = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_BETA_FAST_PARAM);
+    const float beta_slow = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_BETA_SLOW_PARAM);
+    int sections[4];
+    memcpy(sections, op->op_params + GGML_SPACEMIT_FA_PACKED_K_SECTIONS_PARAM, sizeof(sections));
+
+    const int32_t * pos = static_cast<const int32_t *>(pos_tensor->data);
+    const float * factors = factors_tensor ? static_cast<const float *>(factors_tensor->data) : nullptr;
+    const bool mrope_used = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    const int sec_w = sections[0] + sections[1];
+    const int sec_e = sec_w + sections[2];
+    const float theta_scale = n_dims > 0 ? powf(freq_base, -2.0f / n_dims) : 1.0f;
+    float corr_dims[2] = { 0.0f, 0.0f };
+    float mscale = attn_factor;
+    if (ext_factor != 0.0f && n_dims > 0) {
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, true, corr_dims);
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    std::vector<float> row((size_t) depth);
+
+    for (int64_t r = ctx.ith; r < rows; r += ctx.nth) {
+        const int64_t head = r % heads;
+        const int64_t token = r / heads;
+        const float * x = reinterpret_cast<const float *>(
+            static_cast<const char *>(src->data) + head * src->nb[1] + token * src->nb[2]);
+        float sum = 0.0f;
+        for (int64_t d = 0; d < depth; ++d) sum += x[d] * x[d];
+        const float inv_rms = 1.0f / sqrtf(sum / depth + eps);
+        const float * w = static_cast<const float *>(norm->data);
+        for (int64_t d = 0; d < depth; ++d) row[d] = x[d] * inv_rms * w[d];
+
+        if (n_dims > 0) {
+            const int64_t pbase = token;
+            float theta = mrope_used ? 0.0f : (float) pos[pbase];
+            float theta_t = mrope_used ? (float) pos[pbase] : 0.0f;
+            float theta_h = mrope_used ? (float) pos[pbase + tokens] : 0.0f;
+            float theta_w = mrope_used ? (float) pos[pbase + tokens * 2] : 0.0f;
+            float theta_e = mrope_used ? (float) pos[pbase + tokens * 3] : 0.0f;
+            for (int i0 = 0; i0 < n_dims; i0 += 2) {
+                const float ff = factors ? factors[i0 / 2] : 1.0f;
+                float selected = theta;
+                if (mrope_used) {
+                    const int sector = sect_dims > 0 ? (i0 / 2) % sect_dims : 0;
+                    if (is_imrope) {
+                        if      (sector % 3 == 0 && sector < 3 * sections[0]) selected = theta_t;
+                        else if (sector % 3 == 1 && sector < 3 * sections[1]) selected = theta_h;
+                        else if (sector % 3 == 2 && sector < 3 * sections[2]) selected = theta_w;
+                        else                                                    selected = theta_e;
+                    } else {
+                        if      (sector < sections[0]) selected = theta_t;
+                        else if (sector < sec_w)        selected = theta_h;
+                        else if (sector < sec_e)        selected = theta_w;
+                        else                            selected = theta_e;
+                    }
+                }
+                const float theta_extrap = selected / ff;
+                const float theta_interp = freq_scale * theta_extrap;
+                float t = theta_interp;
+                if (ext_factor != 0.0f) {
+                    const float y = ((i0 / 2) - corr_dims[0]) / fmaxf(0.001f, corr_dims[1] - corr_dims[0]);
+                    const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * ext_factor;
+                    t = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+                }
+                const float c = cosf(t) * mscale;
+                const float ss = sinf(t) * mscale;
+                const int i0_pair = mode == GGML_ROPE_TYPE_NORMAL ? i0 : i0 / 2;
+                const int i1_pair = mode == GGML_ROPE_TYPE_NORMAL ? i0 + 1 : i0_pair + n_dims / 2;
+                const float x0 = row[i0_pair];
+                const float x1 = row[i1_pair];
+                row[i0_pair] = x0 * c - x1 * ss;
+                row[i1_pair] = x0 * ss + x1 * c;
+                if (!mrope_used) theta *= theta_scale;
+                else { theta_t *= theta_scale; theta_h *= theta_scale; theta_w *= theta_scale; theta_e *= theta_scale; }
+            }
+        }
+
+        _Float16 * dense_row = reinterpret_cast<_Float16 *>(
+            static_cast<char *>(op->data) + head * op->nb[1] + token * op->nb[2]);
+        if (produce_packed) {
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) + head * padded_tokens * depth +
+                                    (token / 64) * 64 * depth +
+                                    (tile_token / 32) * 32 * depth +
+                                    (tile_token % 32) * 8;
+            for (int64_t d = 0; d < depth; ++d) {
+                const _Float16 h = (_Float16) row[d];
+                dense_row[d] = h;
+                packed_row[(d / 8) * 32 * 8 + d % 8] = h;
+            }
+        } else {
+            for (int64_t d = 0; d < depth; ++d) {
+                dense_row[d] = (_Float16) row[d];
+            }
+        }
+    }
+
+    const int64_t pad_tokens = padded_tokens - tokens;
+    if (produce_packed && pad_tokens > 0) {
+        const int64_t pad_rows = heads * pad_tokens;
+        for (int64_t pr = ctx.ith; pr < pad_rows; pr += ctx.nth) {
+            const int64_t head = pr / pad_tokens;
+            const int64_t token = tokens + pr % pad_tokens;
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) + head * padded_tokens * depth +
+                                    (token / 64) * 64 * depth +
+                                    (tile_token / 32) * 32 * depth +
+                                    (tile_token % 32) * 8;
+            for (int64_t d = 0; d < depth; d += 8) {
+                _Float16 * p = packed_row + (d / 8) * 32 * 8;
+                for (int i = 0; i < 8; ++i) p[i] = 0;
+            }
+        }
+    }
+}
+
+static void forward_cpy_f32_to_fa_packed_v_scalar(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    GGML_ASSERT(src && src->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16);
+    GGML_ASSERT(src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+                src->ne[2] == op->ne[2] && src->ne[3] == 1);
+    GGML_ASSERT(src->nb[0] == sizeof(float) && op->nb[0] == sizeof(ggml_fp16_t));
+    const int64_t depth = src->ne[0];
+    const int64_t heads = src->ne[1];
+    const int64_t tokens = src->ne[2];
+    GGML_ASSERT(depth % 32 == 0);
+    const int64_t padded_tokens = (tokens + 63) / 64 * 64;
+    const bool produce_packed = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_V_PACKED_PARAM) != 0;
+    _Float16 * dense = static_cast<_Float16 *>(op->data);
+    _Float16 * packed = dense + depth * heads * tokens;
+    const int64_t rows = heads * tokens;
+    for (int64_t r = ctx.ith; r < rows; r += ctx.nth) {
+        const int64_t head = r % heads;
+        const int64_t token = r / heads;
+        const float * x = reinterpret_cast<const float *>(
+            static_cast<const char *>(src->data) + head * src->nb[1] + token * src->nb[2]);
+        _Float16 * dense_row = reinterpret_cast<_Float16 *>(
+            static_cast<char *>(op->data) + head * op->nb[1] + token * op->nb[2]);
+        if (produce_packed) {
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = packed + head * padded_tokens * depth +
+                                    (token / 64) * 64 * depth;
+            for (int64_t d = 0; d < depth; ++d) {
+                const _Float16 h = (_Float16) x[d];
+                dense_row[d] = h;
+                const int64_t block = d / 32;
+                const int64_t lane = d % 32;
+                packed_row[block * 64 * 32 + (tile_token / 8) * 8 * 32 + lane * 8 + (tile_token % 8)] = h;
+            }
+        } else {
+            for (int64_t d = 0; d < depth; ++d) {
+                dense_row[d] = (_Float16) x[d];
+            }
+        }
+    }
+    const int64_t pad_tokens = padded_tokens - tokens;
+    if (produce_packed && pad_tokens > 0) {
+        const int64_t pad_rows = heads * pad_tokens;
+        for (int64_t pr = ctx.ith; pr < pad_rows; pr += ctx.nth) {
+            const int64_t head = pr / pad_tokens;
+            const int64_t token = tokens + pr % pad_tokens;
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = packed + head * padded_tokens * depth +
+                                    (token / 64) * 64 * depth;
+            for (int64_t d = 0; d < depth; d += 32) {
+                const int64_t block = d / 32;
+                for (int64_t lane = 0; lane < 32; ++lane) {
+                    packed_row[block * 64 * 32 + (tile_token / 8) * 8 * 32 +
+                               lane * 8 + (tile_token % 8)] = 0;
+                }
+            }
+        }
+    }
+}
+
+static void forward_cpy_f32_to_fa_packed_q(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * norm = op->src[2];
+    const ggml_tensor * pos_tensor = op->src[3];
+    const ggml_tensor * factors_tensor = op->src[4];
+    const int64_t depth = src ? src->ne[0] : 0;
+    const int64_t heads = src ? src->ne[1] : 0;
+    const int64_t tokens = src ? src->ne[2] : 0;
+    const int n_dims = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_N_DIMS_PARAM);
+    const int mode = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_MODE_PARAM);
+
+    const bool fast_layout = src && norm && pos_tensor &&
+        src->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+        pos_tensor->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16 &&
+        depth > 0 && depth <= 512 && depth % 8 == 0 && heads > 0 && tokens > 0 &&
+        src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+        src->ne[2] == op->ne[2] && src->ne[3] == 1 && op->ne[3] == 1 &&
+        norm->ne[0] >= depth &&
+        n_dims >= 0 && n_dims <= depth && (n_dims & 1) == 0 &&
+        src->nb[0] == sizeof(float) && norm->nb[0] == sizeof(float) &&
+        pos_tensor->nb[0] == sizeof(int32_t) &&
+        op->nb[0] == sizeof(ggml_fp16_t) &&
+        op->nb[1] == (size_t) depth * sizeof(ggml_fp16_t) &&
+        op->nb[2] == (size_t) heads * depth * sizeof(ggml_fp16_t) &&
+        (!factors_tensor || (factors_tensor->type == GGML_TYPE_F32 && factors_tensor->nb[0] == sizeof(float)));
+
+    if (!fast_layout) {
+        forward_cpy_f32_to_fa_packed_q_scalar(ctx, op);
+        return;
+    }
+
+    const float packed_scale = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_SCALE_PARAM);
+    const float eps = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_EPS_PARAM);
+    const int n_ctx_orig = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_Q_N_CTX_ORIG_PARAM);
+    const float freq_base = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_FREQ_BASE_PARAM);
+    const float freq_scale = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_FREQ_SCALE_PARAM);
+    const float ext_factor = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_EXT_FACTOR_PARAM);
+    const float attn_factor = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_ATTN_FACTOR_PARAM);
+    const float beta_fast = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_BETA_FAST_PARAM);
+    const float beta_slow = spacemit_fa_q_param_f32(op, GGML_SPACEMIT_FA_PACKED_Q_BETA_SLOW_PARAM);
+    int sections[4];
+    memcpy(sections, op->op_params + GGML_SPACEMIT_FA_PACKED_Q_SECTIONS_PARAM, sizeof(sections));
+
+#if defined(__riscv)
+    const spacemit_fa_q_rot_plan plan = spacemit_make_fa_q_rot_plan(
+        static_cast<const int32_t *>(pos_tensor->data),
+        factors_tensor ? static_cast<const float *>(factors_tensor->data) : nullptr,
+        tokens, n_dims, mode, n_ctx_orig, freq_base, freq_scale,
+        ext_factor, attn_factor, beta_fast, beta_slow, sections);
+
+    const int64_t rows = heads * tokens;
+    ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(op->data);
+    ggml_fp16_t * packed = dense + depth * rows;
+    forward_cpy_f32_to_fa_packed_q_rvv(
+        plan,
+        static_cast<const float *>(src->data),
+        static_cast<const float *>(norm->data),
+        dense, packed, depth, heads, tokens,
+        static_cast<int64_t>(src->nb[1]),
+        static_cast<int64_t>(src->nb[2]),
+        packed_scale, eps,
+        static_cast<int64_t>(ctx.ith),
+        static_cast<int64_t>(ctx.nth));
+#else
+    forward_cpy_f32_to_fa_packed_q_scalar(ctx, op);
+#endif
+}
+
+static void forward_cpy_f32_to_fa_packed_k(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * norm = op->src[2];
+    const ggml_tensor * pos_tensor = op->src[3];
+    const ggml_tensor * factors_tensor = op->src[4];
+    const int64_t depth = src ? src->ne[0] : 0;
+    const int64_t heads = src ? src->ne[1] : 0;
+    const int64_t tokens = src ? src->ne[2] : 0;
+    const bool produce_packed = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_PACKED_PARAM) != 0;
+    const int n_dims = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_N_DIMS_PARAM);
+
+    const bool fast_layout = src && norm && pos_tensor &&
+        src->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+        pos_tensor->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16 &&
+        depth > 0 && depth <= 512 && depth % 8 == 0 && heads > 0 && tokens > 0 &&
+        src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+        src->ne[2] == op->ne[2] && src->ne[3] == 1 && op->ne[3] == 1 &&
+        norm->ne[0] >= depth &&
+        n_dims >= 0 && n_dims <= depth && (n_dims & 1) == 0 &&
+        src->nb[0] == sizeof(float) && norm->nb[0] == sizeof(float) &&
+        pos_tensor->nb[0] == sizeof(int32_t) &&
+        op->nb[0] == sizeof(ggml_fp16_t) &&
+        op->nb[1] == (size_t) depth * sizeof(ggml_fp16_t) &&
+        op->nb[2] == (size_t) heads * depth * sizeof(ggml_fp16_t) &&
+        (!factors_tensor || (factors_tensor->type == GGML_TYPE_F32 && factors_tensor->nb[0] == sizeof(float)));
+
+    if (!fast_layout) {
+        forward_cpy_f32_to_fa_packed_k_scalar(ctx, op);
+        return;
+    }
+
+    const float eps = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_EPS_PARAM);
+    const int mode = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_MODE_PARAM);
+    const int n_ctx_orig = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_K_N_CTX_ORIG_PARAM);
+    const float freq_base = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_FREQ_BASE_PARAM);
+    const float freq_scale = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_FREQ_SCALE_PARAM);
+    const float ext_factor = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_EXT_FACTOR_PARAM);
+    const float attn_factor = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_ATTN_FACTOR_PARAM);
+    const float beta_fast = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_BETA_FAST_PARAM);
+    const float beta_slow = spacemit_fa_k_param_f32(op, GGML_SPACEMIT_FA_PACKED_K_BETA_SLOW_PARAM);
+    int sections[4];
+    memcpy(sections, op->op_params + GGML_SPACEMIT_FA_PACKED_K_SECTIONS_PARAM, sizeof(sections));
+
+#if defined(__riscv)
+    const spacemit_fa_q_rot_plan plan = spacemit_make_fa_q_rot_plan(
+        static_cast<const int32_t *>(pos_tensor->data),
+        factors_tensor ? static_cast<const float *>(factors_tensor->data) : nullptr,
+        tokens, n_dims, mode, n_ctx_orig, freq_base, freq_scale,
+        ext_factor, attn_factor, beta_fast, beta_slow, sections);
+
+    const int64_t rows = heads * tokens;
+    ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(op->data);
+    ggml_fp16_t * packed = dense + depth * rows;
+    forward_cpy_f32_to_fa_packed_k_rvv(
+        plan,
+        static_cast<const float *>(src->data),
+        static_cast<const float *>(norm->data),
+        dense, packed, depth, heads, tokens,
+        static_cast<int64_t>(src->nb[1]),
+        static_cast<int64_t>(src->nb[2]),
+        eps,
+        produce_packed,
+        static_cast<int64_t>(ctx.ith),
+        static_cast<int64_t>(ctx.nth));
+#else
+    forward_cpy_f32_to_fa_packed_k_scalar(ctx, op);
+#endif
+}
+
+static void forward_cpy_f32_to_fa_packed_v(ggml::spacemit::context & ctx, ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const int64_t depth = src ? src->ne[0] : 0;
+    const int64_t heads = src ? src->ne[1] : 0;
+    const int64_t tokens = src ? src->ne[2] : 0;
+    const bool produce_packed = ggml_get_op_params_i32(op, GGML_SPACEMIT_FA_PACKED_V_PACKED_PARAM) != 0;
+    const bool fast_layout = src &&
+        src->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16 &&
+        depth > 0 && depth <= 512 && depth % 32 == 0 && heads > 0 && tokens > 0 &&
+        src->ne[0] == op->ne[0] && src->ne[1] == op->ne[1] &&
+        src->ne[2] == op->ne[2] && src->ne[3] == 1 && op->ne[3] == 1 &&
+        src->nb[0] == sizeof(float) &&
+        op->nb[0] == sizeof(ggml_fp16_t) &&
+        op->nb[1] == (size_t) depth * sizeof(ggml_fp16_t) &&
+        op->nb[2] == (size_t) heads * depth * sizeof(ggml_fp16_t);
+
+    if (!fast_layout) {
+        forward_cpy_f32_to_fa_packed_v_scalar(ctx, op);
+        return;
+    }
+
+#if defined(__riscv)
+    const int64_t rows = heads * tokens;
+    ggml_fp16_t * dense = static_cast<ggml_fp16_t *>(op->data);
+    ggml_fp16_t * packed = dense + depth * rows;
+    forward_cpy_f32_to_fa_packed_v_rvv(
+        static_cast<const float *>(src->data),
+        dense, packed, depth, heads, tokens,
+        static_cast<int64_t>(src->nb[1]),
+        static_cast<int64_t>(src->nb[2]),
+        produce_packed,
+        static_cast<int64_t>(ctx.ith),
+        static_cast<int64_t>(ctx.nth));
+#else
+    forward_cpy_f32_to_fa_packed_v_scalar(ctx, op);
+#endif
+}
+
 static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
     const ggml_tensor * src = op->src[0];
     if (!src || op->type != src->type || !ggml_are_same_shape(op, src) || !ggml_is_contiguous(op)) {
@@ -89,6 +821,690 @@ static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
 
 #error "riscv not enabled in this build"
 
+#endif
+
+#if defined(__riscv)
+static inline void spacemit_norm_rope_row_rvv(
+        const spacemit_fa_q_rot_plan & plan,
+        const float * x_row,
+        const float * norm,
+        float * row,
+        const float * token_rot,
+        int64_t depth,
+        float eps,
+        size_t vlmax8) {
+    const int64_t pairs = plan.n_dims / 2;
+    const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+
+    // Match forward_rms_norm_mul_f32: accumulate in m8 vectors and reduce
+    // once with an m8 ordered reduction.
+    vfloat32m8_t sum_sq = __riscv_vfmv_v_f_f32m8(0.0f, vlmax8);
+    for (int64_t off = 0; off < depth; off += (int64_t) vlmax8) {
+        const size_t vl = __riscv_vsetvl_e32m8(depth - off);
+        const vfloat32m8_t x = __riscv_vle32_v_f32m8(x_row + off, vl);
+        sum_sq = __riscv_vfmacc_vv_f32m8_tu(sum_sq, x, x, vl);
+    }
+    const vfloat32m1_t sum_v =
+        __riscv_vfredusum_vs_f32m8_f32m1(sum_sq, zero, vlmax8);
+    const float inv_rms =
+        1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum_v) / (float) depth + eps);
+
+    for (int64_t off = 0; off < depth; off += (int64_t) vlmax8) {
+        const size_t vl = __riscv_vsetvl_e32m8(depth - off);
+        const vfloat32m8_t x = __riscv_vle32_v_f32m8(x_row + off, vl);
+        const vfloat32m8_t w = __riscv_vle32_v_f32m8(norm + off, vl);
+        const vfloat32m8_t y = __riscv_vfmul_vv_f32m8(
+            __riscv_vfmul_vf_f32m8(x, inv_rms, vl), w, vl);
+        __riscv_vse32_v_f32m8(row + off, y, vl);
+    }
+
+    if (plan.n_dims > 0) {
+        if (plan.mode == GGML_ROPE_TYPE_NORMAL) {
+            for (int64_t i = 0; i < plan.n_dims; i += 2) {
+                const float c = token_rot[i / 2];
+                const float s = token_rot[pairs + i / 2];
+                const float x0 = row[i];
+                const float x1 = row[i + 1];
+                row[i]     = x0 * c - x1 * s;
+                row[i + 1] = x0 * s + x1 * c;
+            }
+        } else {
+            for (int64_t j = 0; j < pairs; ) {
+                const size_t vl = __riscv_vsetvl_e32m4(pairs - j);
+                const vfloat32m4_t x0 = __riscv_vle32_v_f32m4(row + j, vl);
+                const vfloat32m4_t x1 = __riscv_vle32_v_f32m4(row + j + pairs, vl);
+                const vfloat32m4_t c =
+                    __riscv_vle32_v_f32m4(token_rot + j, vl);
+                const vfloat32m4_t s =
+                    __riscv_vle32_v_f32m4(token_rot + pairs + j, vl);
+                const vfloat32m4_t y0 = __riscv_vfsub_vv_f32m4(
+                    __riscv_vfmul_vv_f32m4(x0, c, vl),
+                    __riscv_vfmul_vv_f32m4(x1, s, vl), vl);
+                const vfloat32m4_t y1 = __riscv_vfadd_vv_f32m4(
+                    __riscv_vfmul_vv_f32m4(x0, s, vl),
+                    __riscv_vfmul_vv_f32m4(x1, c, vl), vl);
+                __riscv_vse32_v_f32m4(row + j, y0, vl);
+                __riscv_vse32_v_f32m4(row + j + pairs, y1, vl);
+                j += (int64_t) vl;
+            }
+        }
+    }
+}
+
+static inline void spacemit_store_f16_rvv(
+        _Float16 * dst,
+        const float * src,
+        int64_t n) {
+    for (int64_t off = 0; off < n; ) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - off);
+        const vfloat32m2_t x = __riscv_vle32_v_f32m2(src + off, vl);
+        const vfloat16m1_t h = __riscv_vfncvt_f_f_w_f16m1(x, vl);
+        __riscv_vse16_v_f16m1(dst + off, h, vl);
+        off += (int64_t) vl;
+    }
+}
+
+#if defined(RISCV64_SPACEMIT_IME2)
+static inline void spacemit_store_f16_vpack8_rvv(
+        _Float16 * dense_dst,
+        _Float16 * packed_dst,
+        const float * src,
+        int64_t depth,
+        int64_t heads,
+        int64_t src_nb2) {
+    uintptr_t src_addr    = reinterpret_cast<uintptr_t>(src);
+    uintptr_t dense_addr  = reinterpret_cast<uintptr_t>(dense_dst);
+    uintptr_t packed_addr = reinterpret_cast<uintptr_t>(packed_dst);
+    uintptr_t count       = (uintptr_t) (depth / 64);
+    const uintptr_t src_stride   = (uintptr_t) src_nb2;
+    const uintptr_t dense_stride = (uintptr_t) heads * (uintptr_t) depth * sizeof(_Float16);
+    asm volatile(
+        "vsetvli t0, zero, e16, m1, ta, ma\n\t"
+        "1:\n\t"
+        // Convert eight 64-element token rows and keep each converted row in
+        // registers while writing its dense F16 row.
+        "mv t1, %[src]\n\t"
+        "mv t2, %[dense]\n\t"
+        "vle32.v v2, (t1)\n\t"  "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v2, v2\n\t"  "vse16.v v2, (t2)\n\t"  "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v4, (t1)\n\t"  "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v4, v4\n\t"  "vse16.v v4, (t2)\n\t"  "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v6, (t1)\n\t"  "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v6, v6\n\t"  "vse16.v v6, (t2)\n\t"  "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v8, (t1)\n\t"  "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v8, v8\n\t"  "vse16.v v8, (t2)\n\t"  "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v10, (t1)\n\t" "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v10, v10\n\t" "vse16.v v10, (t2)\n\t" "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v12, (t1)\n\t" "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v12, v12\n\t" "vse16.v v12, (t2)\n\t" "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v14, (t1)\n\t" "add t1, t1, %[src_stride]\n\t"
+        "vfncvt.f.f.w v14, v14\n\t" "vse16.v v14, (t2)\n\t" "add t2, t2, %[dense_stride]\n\t"
+        "vle32.v v16, (t1)\n\t"
+        "vfncvt.f.f.w v16, v16\n\t" "vse16.v v16, (t2)\n\t"
+        // Transpose 8 token rows x 64 dimensions to [d/8][8 tokens][8].
+        // Stage 1: adjacent token pairs (16-bit interleave), low/high halves.
+        "vpack.vv v18, v2, v4, 0\n\t"
+        "vpack.vv v20, v6, v8, 0\n\t"
+        "vpack.vv v22, v10, v12, 0\n\t"
+        "vpack.vv v24, v14, v16, 0\n\t"
+        // Stage 2: pairs -> four-token groups (32-bit interleave).
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        "vpack.vv v26, v18, v20, 0\n\t"
+        "vpack.vv v28, v22, v24, 0\n\t"
+        "vpack.vv v10, v19, v21, 0\n\t"
+        "vpack.vv v12, v23, v25, 0\n\t"
+        // Stage 3: four-token groups -> eight-token groups (64-bit interleave).
+        "vsetvli t0, zero, e64, m1, ta, ma\n\t"
+        "vpack.vv v22, v26, v28, 0\n\t"
+        "vpack.vv v24, v27, v29, 0\n\t"
+        "vpack.vv v26, v10, v12, 0\n\t"
+        "vpack.vv v28, v11, v13, 0\n\t"
+        // Store the two completed 8x32 packed blocks contiguously.
+        "vsetvli t0, zero, e16, m1, ta, ma\n\t"
+        "mv t1, %[packed]\n\t"
+        "vse16.v v22, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v23, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v24, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v25, (t1)\n\t"
+        "mv t1, %[packed]\n\t"
+        "li t2, 4096\n\t"
+        "add t1, t1, t2\n\t"
+        "vse16.v v26, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v27, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v28, (t1)\n\t"  "addi t1, t1, 128\n\t"
+        "vse16.v v29, (t1)\n\t"
+        "addi %[src], %[src], 256\n\t"
+        "addi %[dense], %[dense], 128\n\t"
+        "li t1, 8192\n\t"
+        "add %[packed], %[packed], t1\n\t"
+        "addi %[count], %[count], -1\n\t"
+        "bnez %[count], 1b\n\t"
+        : [src] "+&r"(src_addr), [dense] "+&r"(dense_addr),
+          [packed] "+&r"(packed_addr), [count] "+&r"(count)
+        : [src_stride] "r"(src_stride), [dense_stride] "r"(dense_stride)
+        : "t0", "t1", "t2", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+          "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",
+          "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "memory");
+}
+#endif
+static inline void spacemit_store_q_f16_rvv(
+        _Float16 * dense_dst,
+        _Float16 * scaled_dst,
+        const float * src,
+        int64_t n,
+        float packed_scale) {
+    for (int64_t off = 0; off < n; ) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - off);
+        const vfloat32m2_t x = __riscv_vle32_v_f32m2(src + off, vl);
+        const vfloat16m1_t h = __riscv_vfncvt_f_f_w_f16m1(x, vl);
+        __riscv_vse16_v_f16m1(dense_dst + off, h, vl);
+        const vfloat32m2_t scaled = __riscv_vfmul_vf_f32m2(x, packed_scale, vl);
+        const vfloat16m1_t hs = __riscv_vfncvt_f_f_w_f16m1(scaled, vl);
+        __riscv_vse16_v_f16m1(scaled_dst + off, hs, vl);
+        off += (int64_t) vl;
+    }
+}
+
+static inline void spacemit_pack_f16_rows_to_k8_rvv(
+        _Float16 * dst,
+        const char * src,
+        size_t row_bytes,
+        int rows,
+        int depth,
+        int panel_rows) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    // A100 only accepts LMUL=1 for vpack. Load 64 F16 values from each of
+    // 16 rows, transpose 128-bit K8 blocks in registers, then write the
+    // completed panel with contiguous stores. Q uses a full 16-row panel;
+    // K fills the active 16 rows of a 32-row panel.
+    if (depth >= 128 && (depth % 64) == 0 && rows == 16 &&
+        (panel_rows == 16 || panel_rows == 32)) {
+        uintptr_t src_addr = reinterpret_cast<uintptr_t>(src);
+        uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst);
+        uintptr_t count    = (uintptr_t) (depth / 64);
+        const uintptr_t stride = row_bytes;
+        const uintptr_t panel  = (uintptr_t) panel_rows;
+        asm volatile(
+            "vsetvli t0, zero, e64, m1, ta, ma\n\t"
+            "1:\n\t"
+            "mv t1, %[src]\n\t"
+            "vle64.v v0, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v1, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v2, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v3, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v4, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v5, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v6, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v7, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v8, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v9, (t1)\n\t"  "add t1, t1, %[stride]\n\t"
+            "vle64.v v10, (t1)\n\t" "add t1, t1, %[stride]\n\t"
+            "vle64.v v11, (t1)\n\t" "add t1, t1, %[stride]\n\t"
+            "vle64.v v12, (t1)\n\t" "add t1, t1, %[stride]\n\t"
+            "vle64.v v13, (t1)\n\t" "add t1, t1, %[stride]\n\t"
+            "vle64.v v14, (t1)\n\t" "add t1, t1, %[stride]\n\t"
+            "vle64.v v15, (t1)\n\t"
+            // Stage 1: interleave rows r and r+8 at 128-bit granularity.
+            "vpack.vv v16, v0, v8, 1\n\t"
+            "vpack.vv v18, v1, v9, 1\n\t"
+            "vpack.vv v20, v2, v10, 1\n\t"
+            "vpack.vv v22, v3, v11, 1\n\t"
+            "vpack.vv v24, v4, v12, 1\n\t"
+            "vpack.vv v26, v5, v13, 1\n\t"
+            "vpack.vv v28, v6, v14, 1\n\t"
+            "vpack.vv v30, v7, v15, 1\n\t"
+            // Stage 2: interleave row-pair groups r and r+4.
+            "vpack.vv v0, v16, v24, 1\n\t"
+            "vpack.vv v2, v18, v26, 1\n\t"
+            "vpack.vv v4, v20, v28, 1\n\t"
+            "vpack.vv v6, v22, v30, 1\n\t"
+            "vpack.vv v8, v17, v25, 1\n\t"
+            "vpack.vv v10, v19, v27, 1\n\t"
+            "vpack.vv v12, v21, v29, 1\n\t"
+            "vpack.vv v14, v23, v31, 1\n\t"
+            // Stage 3: interleave groups r and r+2 and split columns.
+            "vpack.vv v16, v0, v4, 1\n\t"
+            "vpack.vv v18, v2, v6, 1\n\t"
+            "vpack.vv v20, v1, v5, 1\n\t"
+            "vpack.vv v22, v3, v7, 1\n\t"
+            "vpack.vv v24, v8, v12, 1\n\t"
+            "vpack.vv v26, v10, v14, 1\n\t"
+            "vpack.vv v28, v9, v13, 1\n\t"
+            "vpack.vv v30, v11, v15, 1\n\t"
+            // Stage 4: finish the eight K8 blocks in v0..v15.
+            "vpack.vv v0, v16, v18, 1\n\t"
+            "vpack.vv v2, v17, v19, 1\n\t"
+            "vpack.vv v4, v20, v22, 1\n\t"
+            "vpack.vv v6, v21, v23, 1\n\t"
+            "vpack.vv v8, v24, v26, 1\n\t"
+            "vpack.vv v10, v25, v27, 1\n\t"
+            "vpack.vv v12, v28, v30, 1\n\t"
+            "vpack.vv v14, v29, v31, 1\n\t"
+            "addi t1, zero, 32\n\t"
+            "bne %[panel], t1, 2f\n\t"
+            // K panel: each 16-row K8 block is 256 bytes at a 512-byte stride.
+            "vsetvli t0, zero, e64, m2, ta, ma\n\t"
+            "vse64.v v0, (%[dst])\n\t"  "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v2, (%[dst])\n\t"  "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v4, (%[dst])\n\t"  "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v6, (%[dst])\n\t"  "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v8, (%[dst])\n\t"  "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v10, (%[dst])\n\t" "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v12, (%[dst])\n\t" "addi %[dst], %[dst], 512\n\t"
+            "vse64.v v14, (%[dst])\n\t" "addi %[dst], %[dst], 512\n\t"
+            "j 3f\n\t"
+            "2:\n\t"
+            // Q panel: eight 16-row K8 blocks are contiguous.
+            "vsetvli t0, zero, e64, m8, ta, ma\n\t"
+            "vse64.v v0, (%[dst])\n\t"
+            "addi %[dst], %[dst], 1024\n\t"
+            "vse64.v v8, (%[dst])\n\t"
+            "addi %[dst], %[dst], 1024\n\t"
+            "3:\n\t"
+            "vsetvli t0, zero, e64, m1, ta, ma\n\t"
+            "addi %[src], %[src], 128\n\t"
+            "addi %[count], %[count], -1\n\t"
+            "bnez %[count], 1b\n\t"
+            : [src] "+&r"(src_addr), [dst] "+&r"(dst_addr), [count] "+&r"(count)
+            : [stride] "r"(stride), [panel] "r"(panel)
+            : "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16",
+              "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+              "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+        return;
+    }
+#endif
+    if (depth >= 128) {
+        // Load one complete K8 panel with two strided 64-bit fields and store
+        // it contiguously in the IME2 [K/8][panel rows][8] layout.
+        for (int r = 0; r < rows; r += panel_rows) {
+            const int count = std::min(panel_rows, rows - r);
+            for (int k = 0; k < depth; k += 8) {
+                const auto x = __riscv_vlsseg2e64_v_u64m2x2(
+                    reinterpret_cast<const uint64_t *>(
+                        src + r * row_bytes + k * sizeof(_Float16)),
+                    row_bytes, count);
+                __riscv_vsseg2e64_v_u64m2x2(
+                    reinterpret_cast<uint64_t *>(
+                        dst + r * depth + (k / 8) * panel_rows * 8),
+                    x, count);
+            }
+        }
+        return;
+    }
+
+    // Short rows are uncommon here; keep the scalar-word fallback identical
+    // to fa_pack_f16_k8 so every supported depth/8 remains valid.
+    const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+    const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
+    for (int r = 0; r < rows; ++r) {
+        const auto * row =
+            reinterpret_cast<const uint64_t *>(src + r * row_bytes);
+        auto * out = dst + (r / panel_rows) * panel_rows * depth +
+                     (r % panel_rows) * 8;
+        for (int k = 0; k < depth; k += 64) {
+            const int count = std::min(64, depth - k) / 8;
+            const auto words = __riscv_vle64_v_u64m1(row + k / 4, count * 2);
+            vuint64m1x2_t packed;
+            packed = __riscv_vset_v_u64m1_u64m1x2(
+                packed, 0, __riscv_vrgather_vv_u64m1(words, even, count));
+            packed = __riscv_vset_v_u64m1_u64m1x2(
+                packed, 1, __riscv_vrgather_vv_u64m1(words, odd, count));
+            __riscv_vssseg2e64_v_u64m1x2(
+                reinterpret_cast<uint64_t *>(out + k * panel_rows),
+                panel_rows * 8 * sizeof(_Float16), packed, count);
+        }
+    }
+}
+
+struct alignas(64) spacemit_fa_panel_scratch {
+    float token_rot[16][512];
+    _Float16 scaled_rows[16 * 512];
+    float row[512];
+};
+
+// Spert workers use small stacks. Keep the reusable 16-token panel buffers
+// per worker instead of placing them in the kernel stack frame.
+static thread_local spacemit_fa_panel_scratch spacemit_fa_panel_scratch_buf;
+static_assert(sizeof(spacemit_fa_panel_scratch_buf) < 64 * 1024, "panel scratch is unexpectedly large");
+
+static void forward_cpy_f32_to_fa_packed_q_rvv(
+        const spacemit_fa_q_rot_plan & plan,
+        const float * src,
+        const float * norm,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        float packed_scale,
+        float eps,
+        int64_t ith,
+        int64_t nth) {
+    const int64_t rows = heads * tokens;
+    const int64_t per_thread = (rows + nth - 1) / nth;
+    const int64_t row_begin = std::min(rows, per_thread * ith);
+    const int64_t row_end = std::min(rows, row_begin + per_thread);
+    const int64_t padded_tokens = (tokens + 15) / 16 * 16;
+    const size_t vlmax8 = __riscv_vsetvlmax_e32m8();
+    const size_t vl8 = __riscv_vsetvl_e32m2(8);
+    float * const row = spacemit_fa_panel_scratch_buf.row;
+    GGML_ASSERT(depth <= (int64_t) (sizeof(spacemit_fa_panel_scratch_buf.row) / sizeof(row[0])));
+
+    const int64_t token_groups = (tokens + 15) / 16;
+    if (token_groups >= nth) {
+        float (* const token_rot)[512] = spacemit_fa_panel_scratch_buf.token_rot;
+        _Float16 * const scaled_rows = spacemit_fa_panel_scratch_buf.scaled_rows;
+        GGML_ASSERT(plan.n_dims <= (int) (sizeof(token_rot[0]) / sizeof(token_rot[0][0])));
+
+        for (int64_t group = ith; group < token_groups; group += nth) {
+            const int64_t token0 = group * 16;
+            const int64_t valid = std::min<int64_t>(16, tokens - token0);
+            if (plan.n_dims > 0) {
+                for (int64_t t = 0; t < valid; ++t) {
+                    spacemit_prepare_fa_q_rot_token(plan, token0 + t, token_rot[t]);
+                }
+            }
+
+            for (int64_t head = 0; head < heads; ++head) {
+                for (int64_t t = 0; t < valid; ++t) {
+                    const int64_t token = token0 + t;
+                    const int64_t r = token * heads + head;
+                    const float * x_row = reinterpret_cast<const float *>(
+                        reinterpret_cast<const char *>(src) +
+                        head * src_nb1 + token * src_nb2);
+                    spacemit_norm_rope_row_rvv(
+                        plan, x_row, norm, row, token_rot[t], depth, eps, vlmax8);
+                    spacemit_store_q_f16_rvv(
+                        reinterpret_cast<_Float16 *>(dense) + r * depth,
+                        scaled_rows + t * depth, row, depth, packed_scale);
+                }
+                _Float16 * packed_panel = reinterpret_cast<_Float16 *>(packed) +
+                    head * padded_tokens * depth +
+                    (token0 / 16) * 16 * depth;
+                spacemit_pack_f16_rows_to_k8_rvv(
+                    packed_panel,
+                    reinterpret_cast<const char *>(scaled_rows),
+                    depth * sizeof(_Float16),
+                    (int) valid, (int) depth, 16);
+            }
+        }
+    } else {
+        if (row_begin >= row_end) {
+            return;
+        }
+        float * const token_rot = spacemit_fa_panel_scratch_buf.token_rot[0];
+        GGML_ASSERT(plan.n_dims <= (int) (sizeof(spacemit_fa_panel_scratch_buf.token_rot[0]) / sizeof(token_rot[0])));
+        int64_t last_token = -1;
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const int64_t head = r % heads;
+            const int64_t token = r / heads;
+            if (token != last_token) {
+                spacemit_prepare_fa_q_rot_token(plan, token, token_rot);
+                last_token = token;
+            }
+            const float * x_row = reinterpret_cast<const float *>(
+                reinterpret_cast<const char *>(src) +
+                head * src_nb1 + token * src_nb2);
+            spacemit_norm_rope_row_rvv(
+                plan, x_row, norm, row, token_rot, depth, eps, vlmax8);
+
+            _Float16 * dense_row = reinterpret_cast<_Float16 *>(dense) + r * depth;
+            _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) +
+                head * padded_tokens * depth +
+                (token / 16) * 16 * depth +
+                (token % 16) * 8;
+            for (int64_t d = 0; d < depth; d += 8) {
+                const vfloat32m2_t v = __riscv_vle32_v_f32m2(row + d, vl8);
+                const vfloat16m1_t h = __riscv_vfncvt_f_f_w_f16m1(v, vl8);
+                __riscv_vse16_v_f16m1(dense_row + d, h, vl8);
+                const vfloat32m2_t scaled =
+                    __riscv_vfmul_vf_f32m2(v, packed_scale, vl8);
+                const vfloat16m1_t hs =
+                    __riscv_vfncvt_f_f_w_f16m1(scaled, vl8);
+                __riscv_vse16_v_f16m1(packed_row + (d / 8) * 16 * 8, hs, vl8);
+            }
+        }
+    }
+}
+
+static void forward_cpy_f32_to_fa_packed_k_rvv(
+        const spacemit_fa_q_rot_plan & plan,
+        const float * src,
+        const float * norm,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        float eps,
+        bool produce_packed,
+        int64_t ith,
+        int64_t nth) {
+    const int64_t rows = heads * tokens;
+    const int64_t per_thread = (rows + nth - 1) / nth;
+    const int64_t row_begin = std::min(rows, per_thread * ith);
+    const int64_t row_end = std::min(rows, row_begin + per_thread);
+    const int64_t padded_tokens = (tokens + 63) / 64 * 64;
+    const size_t vlmax8 = __riscv_vsetvlmax_e32m8();
+    const size_t vl8 = __riscv_vsetvl_e32m2(8);
+    float * const row = spacemit_fa_panel_scratch_buf.row;
+    GGML_ASSERT(depth <= (int64_t) (sizeof(spacemit_fa_panel_scratch_buf.row) / sizeof(row[0])));
+
+    const int64_t token_groups = (tokens + 15) / 16;
+    if (produce_packed && token_groups >= nth) {
+        float (* const token_rot)[512] = spacemit_fa_panel_scratch_buf.token_rot;
+        GGML_ASSERT(plan.n_dims <= (int) (sizeof(token_rot[0]) / sizeof(token_rot[0][0])));
+
+        for (int64_t group = ith; group < token_groups; group += nth) {
+            const int64_t token0 = group * 16;
+            const int64_t valid = std::min<int64_t>(16, tokens - token0);
+            if (plan.n_dims > 0) {
+                for (int64_t t = 0; t < valid; ++t) {
+                    spacemit_prepare_fa_q_rot_token(plan, token0 + t, token_rot[t]);
+                }
+            }
+
+            for (int64_t head = 0; head < heads; ++head) {
+                for (int64_t t = 0; t < valid; ++t) {
+                    const int64_t token = token0 + t;
+                    const int64_t r = token * heads + head;
+                    const float * x_row = reinterpret_cast<const float *>(
+                        reinterpret_cast<const char *>(src) +
+                        head * src_nb1 + token * src_nb2);
+                    spacemit_norm_rope_row_rvv(
+                        plan, x_row, norm, row, token_rot[t], depth, eps, vlmax8);
+                    spacemit_store_f16_rvv(
+                        reinterpret_cast<_Float16 *>(dense) + r * depth,
+                        row, depth);
+                }
+                _Float16 * packed_panel = reinterpret_cast<_Float16 *>(packed) +
+                    head * padded_tokens * depth +
+                    (token0 / 32) * 32 * depth +
+                    (token0 % 32) * 8;
+                const _Float16 * dense_rows = reinterpret_cast<const _Float16 *>(dense) +
+                    (token0 * heads + head) * depth;
+                spacemit_pack_f16_rows_to_k8_rvv(
+                    packed_panel,
+                    reinterpret_cast<const char *>(dense_rows),
+                    (size_t) heads * depth * sizeof(_Float16),
+                    (int) valid, (int) depth, 32);
+            }
+        }
+    } else {
+        if (row_begin >= row_end) {
+            return;
+        }
+        float * const token_rot = spacemit_fa_panel_scratch_buf.token_rot[0];
+        GGML_ASSERT(plan.n_dims <= (int) (sizeof(spacemit_fa_panel_scratch_buf.token_rot[0]) / sizeof(token_rot[0])));
+        int64_t last_token = -1;
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const int64_t head = r % heads;
+            const int64_t token = r / heads;
+            if (token != last_token) {
+                spacemit_prepare_fa_q_rot_token(plan, token, token_rot);
+                last_token = token;
+            }
+            const float * x_row = reinterpret_cast<const float *>(
+                reinterpret_cast<const char *>(src) +
+                head * src_nb1 + token * src_nb2);
+            spacemit_norm_rope_row_rvv(
+                plan, x_row, norm, row, token_rot, depth, eps, vlmax8);
+
+            _Float16 * dense_row = reinterpret_cast<_Float16 *>(dense) + r * depth;
+            if (produce_packed) {
+                const int64_t tile_token = token % 64;
+                _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) +
+                    head * padded_tokens * depth +
+                    (token / 64) * 64 * depth +
+                    (tile_token / 32) * 32 * depth +
+                    (tile_token % 32) * 8;
+                for (int64_t d = 0; d < depth; d += 8) {
+                    const vfloat32m2_t v = __riscv_vle32_v_f32m2(row + d, vl8);
+                    const vfloat16m1_t h = __riscv_vfncvt_f_f_w_f16m1(v, vl8);
+                    __riscv_vse16_v_f16m1(dense_row + d, h, vl8);
+                    __riscv_vse16_v_f16m1(packed_row + (d / 8) * 32 * 8, h, vl8);
+                }
+            } else {
+                spacemit_store_f16_rvv(dense_row, row, depth);
+            }
+        }
+    }
+
+    const int64_t pad_tokens = padded_tokens - tokens;
+    if (produce_packed && pad_tokens > 0) {
+        const size_t vl16 = __riscv_vsetvl_e16m1(8);
+        const vfloat16m1_t zero16 = __riscv_vfmv_v_f_f16m1((_Float16) 0.0f, vl16);
+        const int64_t pad_rows = heads * pad_tokens;
+        for (int64_t pr = ith; pr < pad_rows; pr += nth) {
+            const int64_t head = pr / pad_tokens;
+            const int64_t token = tokens + pr % pad_tokens;
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) +
+                head * padded_tokens * depth +
+                (token / 64) * 64 * depth +
+                (tile_token / 32) * 32 * depth +
+                (tile_token % 32) * 8;
+            for (int64_t d = 0; d < depth; d += 8) {
+                __riscv_vse16_v_f16m1(packed_row + (d / 8) * 32 * 8, zero16, vl16);
+            }
+        }
+    }
+}
+
+static void forward_cpy_f32_to_fa_packed_v_rvv(
+        const float * src,
+        ggml_fp16_t * dense,
+        ggml_fp16_t * packed,
+        int64_t depth,
+        int64_t heads,
+        int64_t tokens,
+        int64_t src_nb1,
+        int64_t src_nb2,
+        bool produce_packed,
+        int64_t ith,
+        int64_t nth) {
+    const int64_t padded_tokens = (tokens + 63) / 64 * 64;
+    const int64_t token_groups = (tokens + 7) / 8;
+    const int64_t tasks = heads * token_groups;
+
+    for (int64_t task = ith; task < tasks; task += nth) {
+        const int64_t head = task / token_groups;
+        const int64_t group = task % token_groups;
+        const int64_t token0 = group * 8;
+        const int64_t valid = std::min<int64_t>(8, tokens - token0);
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (produce_packed && valid == 8 && depth >= 64 && (depth % 64) == 0) {
+            const float * const src0 = reinterpret_cast<const float *>(
+                reinterpret_cast<const char *>(src) +
+                head * src_nb1 + token0 * src_nb2);
+            _Float16 * const dense0 = reinterpret_cast<_Float16 *>(dense) +
+                (token0 * heads + head) * depth;
+            _Float16 * const packed0 = reinterpret_cast<_Float16 *>(packed) +
+                head * padded_tokens * depth +
+                (token0 / 64) * 64 * depth +
+                ((token0 % 64) / 8) * 8 * 32;
+            spacemit_store_f16_vpack8_rvv(
+                dense0, packed0, src0, depth, heads, src_nb2);
+            continue;
+        }
+#endif
+        for (int64_t t = 0; t < valid; ++t) {
+            const int64_t token = token0 + t;
+            const int64_t r = token * heads + head;
+            const float * x_row = reinterpret_cast<const float *>(
+                reinterpret_cast<const char *>(src) +
+                head * src_nb1 + token * src_nb2);
+            spacemit_store_f16_rvv(
+                reinterpret_cast<_Float16 *>(dense) + r * depth, x_row, depth);
+        }
+
+        if (produce_packed) {
+            _Float16 * const packed_head = reinterpret_cast<_Float16 *>(packed) +
+                head * padded_tokens * depth + (token0 / 64) * 64 * depth;
+            const size_t vl_zero = __riscv_vsetvl_e16m1(32);
+            const vfloat16m1_t zero16 = __riscv_vfmv_v_f_f16m1((_Float16) 0.0f, vl_zero);
+            const _Float16 * const dense_head =
+                reinterpret_cast<const _Float16 *>(dense) +
+                (token0 * heads + head) * depth;
+            for (int64_t d = 0; d < depth; d += 32) {
+                const size_t vl = __riscv_vsetvl_e16m1(std::min<int64_t>(32, depth - d));
+                const vfloat16m1_t r0 = __riscv_vle16_v_f16m1(
+                    dense_head + (0 * heads) * depth + d, vl);
+                const vfloat16m1_t r1 = 1 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (1 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r2 = 2 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (2 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r3 = 3 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (3 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r4 = 4 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (4 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r5 = 5 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (5 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r6 = 6 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (6 * heads) * depth + d, vl) : zero16;
+                const vfloat16m1_t r7 = 7 < valid ? __riscv_vle16_v_f16m1(
+                    dense_head + (7 * heads) * depth + d, vl) : zero16;
+                vfloat16m1x8_t rows;
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 0, r0);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 1, r1);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 2, r2);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 3, r3);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 4, r4);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 5, r5);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 6, r6);
+                rows = __riscv_vset_v_f16m1_f16m1x8(rows, 7, r7);
+                _Float16 * const dst = packed_head + (d / 32) * 64 * 32 +
+                    ((token0 % 64) / 8) * 8 * 32;
+                __riscv_vsseg8e16_v_f16m1x8(dst, rows, vl);
+            }
+        }
+    }
+
+    const int64_t pad_tokens = padded_tokens - tokens;
+    if (produce_packed && pad_tokens > 0) {
+        const int64_t pad_rows = heads * pad_tokens;
+        for (int64_t pr = ith; pr < pad_rows; pr += nth) {
+            const int64_t head = pr / pad_tokens;
+            const int64_t token = tokens + pr % pad_tokens;
+            const int64_t tile_token = token % 64;
+            _Float16 * packed_row = reinterpret_cast<_Float16 *>(packed) +
+                head * padded_tokens * depth +
+                (token / 64) * 64 * depth;
+            for (int64_t d = 0; d < depth; d += 32) {
+                const int64_t block = d / 32;
+                for (int64_t lane = 0; lane < 32; ++lane) {
+                    packed_row[block * 64 * 32 + (tile_token / 8) * 8 * 32 +
+                               lane * 8 + (tile_token % 8)] = 0;
+                }
+            }
+        }
+    }
+}
 #endif
 
 #if defined(__GNUC__)
@@ -2095,6 +3511,13 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                     // split-KV decode partials (up to 4 query tokens, FA_SPLIT_KV_MAX_Q)
                     const size_t n_q = (size_t) std::min<int64_t>(op->src[0]->ne[1], 4);
                     decode = MAX(decode, sizeof(float) * (n_q * neq2 * n_chunks * (2 + DV) + n_tasks * (DK + 2 * DV)));
+                    if (op->src[0]->type == GGML_TYPE_F16 &&
+                        op->src[0]->ne[1] < ggml_fa_tile_config::Q &&
+                        spacemit_find_fa_packed_q(op->src[0]) != nullptr) {
+                        const size_t q_f32_bytes = (size_t) op->src[0]->ne[0] * op->src[0]->ne[1] *
+                            op->src[0]->ne[2] * op->src[0]->ne[3] * sizeof(float);
+                        decode = GGML_PAD(decode, 64) + GGML_PAD(q_f32_bytes, 64);
+                    }
 
                     size = MAX(prefill, decode);
                 }
@@ -2316,6 +3739,18 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             case GGML_OP_CPY:
                 {
                     const ggml_tensor * src0 = op->src[0];
+                    if (spacemit_cpy_is_fa_packed_q(op)) {
+                        forward_cpy_f32_to_fa_packed_q(ctx, op);
+                        return true;
+                    }
+                    if (spacemit_cpy_is_fa_packed_k(op)) {
+                        forward_cpy_f32_to_fa_packed_k(ctx, op);
+                        return true;
+                    }
+                    if (spacemit_cpy_is_fa_packed_v(op)) {
+                        forward_cpy_f32_to_fa_packed_v(ctx, op);
+                        return true;
+                    }
                     if (ggml_nelements(op) == 0) {
                         return true;
                     }
@@ -2541,14 +3976,67 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         const int64_t DV = nev0;
 
         const bool supported_prec  = (dst->op_params[3] == GGML_PREC_F32 || dst->op_params[3] == GGML_PREC_UNDEFINED);
-        const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
         const bool supported_shape = (DK > 0 && DK <= 512 && DV > 0 && DV <= 512);
         const size_t vlenb = __riscv_vlenb();
         const bool use_tiled = neq1 >= ggml_fa_tile_config::Q;
+        const bool packed_q = spacemit_find_fa_packed_q(q) != nullptr;
+        bool packed_q_supported = false;
+#if defined(RISCV64_SPACEMIT_IME2)
+        packed_q_supported = packed_q && q->type == GGML_TYPE_F16 && q->ne[3] == 1 &&
+                             DK % 8 == 0 &&
+                             k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                             vlenb == 128 &&
+                             (!use_tiled || flash_attn_ext_f16_tiled_use_ime2(DK, DV));
+#endif
+        const bool supported_types =
+            (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+            packed_q_supported;
         const bool supported_vlen = vlenb == 128 || (vlenb == 32 && use_tiled);
-
         if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
             return false;
+        }
+
+        // Narrow decode paths consume dense F32 Q rows. Packed Q keeps an F16
+        // dense prefix, so widen that prefix into workspace once per thread
+        // group before running the existing RVV decode kernels.
+        ggml_tensor q_f32_tensor{};
+        const ggml_tensor * q_exec = q;
+        size_t fa_workspace_offset = 0;
+        const bool packed_q_f16_decode = packed_q && q->type == GGML_TYPE_F16 && !use_tiled;
+        if (packed_q_f16_decode) {
+            const size_t q_f32_bytes = GGML_PAD(
+                (size_t) neq0 * neq1 * neq2 * neq3 * sizeof(float), 64);
+            float * q_f32 = (float *) ctx.workspace;
+            const int64_t q_rows = neq1 * neq2 * neq3;
+            for (int64_t row = ctx.ith; row < q_rows; row += ctx.nth) {
+                const int64_t i2 = row % neq2;
+                const int64_t i1 = (row / neq2) % neq1;
+                const int64_t i3 = row / (neq2 * neq1);
+                const _Float16 * src = (const _Float16 *) (
+                    (const char *) q->data + i1 * nbq1 + i2 * nbq2 + i3 * nbq3);
+                float * dst = q_f32 + ((size_t) i3 * neq2 * neq1 +
+                                       (size_t) i2 * neq1 + (size_t) i1) * (size_t) neq0;
+                for (int64_t d = 0; d < neq0; ++d) {
+                    dst[d] = (float) src[d];
+                }
+            }
+            ctx.sync();
+            q_f32_tensor = *q;
+            q_f32_tensor.type = GGML_TYPE_F32;
+            q_f32_tensor.data = q_f32;
+            q_f32_tensor.nb[0] = sizeof(float);
+            q_f32_tensor.nb[1] = (size_t) neq0 * sizeof(float);
+            q_f32_tensor.nb[2] = (size_t) neq0 * neq1 * sizeof(float);
+            q_f32_tensor.nb[3] = (size_t) neq0 * neq1 * neq2 * sizeof(float);
+            q_exec = &q_f32_tensor;
+            fa_workspace_offset = q_f32_bytes;
+        }
+        ggml_tensor dst_exec_storage{};
+        ggml_tensor * dst_exec = dst;
+        if (q_exec != q) {
+            dst_exec_storage = *dst;
+            dst_exec_storage.src[0] = const_cast<ggml_tensor *>(q_exec);
+            dst_exec = &dst_exec_storage;
         }
 
         // total rows in q
@@ -2570,14 +4058,14 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         // decode / MTP verification (1-4 query tokens): split the KV range across threads so each K/V row is
         // read once, then merge the partials (ported from ggml-cpu/spacemit)
         const int n_split = (!use_tiled && ctx.shared.data != nullptr) ?
-                                spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_chunks_vlen1024_vf16(dst, nth) :
+                                spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_chunks_vlen1024_vf16(dst_exec, nth) :
                                 0;
         if (n_split > 0) {
-            float * partials = (float *) ctx.workspace;
+            float * partials = (float *) ((char *) ctx.workspace + fa_workspace_offset);
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(
-                ctx, dst, n_split, partials, ctx.shared.data, ctx.shared.size);
+                ctx, dst_exec, n_split, partials, ctx.shared.data, ctx.shared.size);
             ctx.sync();
-            spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_reduce_vlen1024_vf16(ctx, dst, n_split, partials);
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_reduce_vlen1024_vf16(ctx, dst_exec, n_split, partials);
             return true;
         }
 
@@ -2594,7 +4082,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
 #endif
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_rvv(ctx, dst, ir0, ir1);
         } else {
-            spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst, ir0, ir1);
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ctx, dst_exec, ir0, ir1);
         }
 
         return true;
@@ -4394,6 +5882,10 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_tensor_traits(const
             }
             break;
         case GGML_OP_CPY:
+            if (spacemit_cpy_is_fa_packed_q(op) || spacemit_cpy_is_fa_packed_k(op) ||
+                spacemit_cpy_is_fa_packed_v(op)) {
+                return common;
+            }
             if (ggml::cpu::riscv64_spacemit::strided_f16_cast_supported(op)) {
                 return common;
             }

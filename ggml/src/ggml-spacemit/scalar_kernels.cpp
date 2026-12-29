@@ -853,6 +853,7 @@ void forward_flash_attn_ext(ggml::spacemit::context & ctx, ggml_tensor * dst) {
     const ggml_vec_dot_t kq_vec_dot = ggml_get_type_traits_cpu(k->type)->vec_dot;
     const ggml_to_float_t v_to_float = ggml_get_type_traits(v->type)->to_float;
     GGML_ASSERT(q_to_vec_dot && kq_vec_dot);
+    GGML_ASSERT(k_vec_dot_type == GGML_TYPE_F32);
     GGML_ASSERT(v->type == GGML_TYPE_F32 || v_to_float);
 
     const int64_t stride = DK + 2 * DV + ggml::spacemit::cache_line_size_f32;
@@ -876,8 +877,14 @@ void forward_flash_attn_ext(ggml::spacemit::context & ctx, ggml_tensor * dst) {
         ggml_fp16_t * Q_q = (ggml_fp16_t *) (VKQ32 + 2 * DV);
         if (v->type == GGML_TYPE_F16) memset(VKQ16, 0, DV * sizeof(ggml_fp16_t));
         else memset(VKQ32, 0, DV * sizeof(float));
-        GGML_ASSERT(q->type == GGML_TYPE_F32);
-        q_to_vec_dot((const float *) qdata, Q_q, DK);
+        if (q->type == GGML_TYPE_F16) {
+            const ggml_fp16_t * q_row_f16 = (const ggml_fp16_t *) qdata;
+            float * q_row_f32 = (float *) Q_q;
+            for (int64_t i = 0; i < DK; ++i) q_row_f32[i] = ggml_fp16_to_fp32(q_row_f16[i]);
+        } else {
+            GGML_ASSERT(q->type == GGML_TYPE_F32);
+            q_to_vec_dot((const float *) qdata, Q_q, DK);
+        }
         float S = 0.0f, M = -INFINITY;
         for (int64_t ic = 0; ic < k->ne[1]; ++ic) {
             const float mv = mp ? slope * ggml_fp16_to_fp32(mp[ic]) : 0.0f;

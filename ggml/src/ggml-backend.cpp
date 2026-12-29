@@ -1765,11 +1765,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
         }
-        // if the node is still unassigned, assign it to the first backend that supports it
+        // A view destination can own storage that is represented by an unallocated
+        // root tensor. Keep the root on the same backend as the view operation.
+        // This is needed for views used as destinations of backend-specific copies.
         for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
             ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
         }
         GGML_ASSERT(*cur_backend_id != -1);
+        if (node->view_src && tensor_backend_id(node->view_src) == -1 &&
+            !(node->view_src->flags & GGML_TENSOR_FLAG_INPUT)) {
+            tensor_backend_id(node->view_src) = *cur_backend_id;
+        }
     }
 
     // pass 5: split graph, find tensors that need to be copied

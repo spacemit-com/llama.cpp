@@ -1313,6 +1313,24 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+bool llama_kv_cache::is_initial_prefill(
+        const slot_info & sinfo, const llama_ubatch & ubatch) const {
+    if (ubatch.n_tokens == 0 || sinfo.n_stream() != 1 ||
+        sinfo.s0 != 0 || sinfo.s1 != 0) {
+        return false;
+    }
+    const auto & idxs = sinfo.idxs[0];
+    if (idxs.size() != ubatch.n_tokens) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (idxs[i] != i) {
+            return false;
+        }
+    }
+    return v_cells[sinfo.strm[0]].used_max_p1() == 0;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
@@ -3187,6 +3205,7 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    initial_prefill = kv->is_initial_prefill(sinfos[i_cur], ubatches[i_cur]);
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -3206,6 +3225,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+bool llama_kv_cache_context::is_initial_prefill() const {
+    return initial_prefill;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

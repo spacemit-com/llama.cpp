@@ -99,15 +99,74 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
-            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
-            cb(Qcur, "Qcur_normed", il);
+            // SpacemiT FA path: produce Q after RMSNorm + RoPE directly into
+            // the dense F16 view and the IME2 K8 packed-Q tail.  The backend
+            // recognizes this CPY by its magic parameter and consumes the
+            // packed tail without an additional Q relayout.  Other backends
+            // execute the normal CPY fallback in ggml-cpu.
+            const llama_rope_params q_rope = model.get_rope_params(cparams, il);
+            const float kq_scale = hparams.f_attention_scale == 0.0f ?
+                1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+            const float q_fa_scale = hparams.attn_soft_cap ?
+                kq_scale / hparams.f_attn_logit_softcapping : kq_scale;
 
-            Qcur = build_rope(Qcur, inp_pos, il);
+            const int64_t q_panels = (n_tokens + 15) / 16;
+            const int64_t q_dense_elems = n_embd_head * n_head * n_tokens;
+            const int64_t q_packed_elems = n_embd_head * n_head * q_panels * 16;
+            // The CPY result must be a view of the enlarged backing storage.
+            // A normal ggml_cpy() allocates only the visible dense tensor and
+            // would leave no space for the K8 tail consumed by IME2.
+            ggml_tensor * q_packed_storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, q_dense_elems + q_packed_elems);
+            ggml_tensor * q_packed_view = ggml_view_3d(ctx0, q_packed_storage, n_embd_head, n_head, n_tokens,
+                n_embd_head * sizeof(ggml_fp16_t), n_embd_head * n_head * sizeof(ggml_fp16_t), 0);
+            ggml_tensor * q_packed = ggml_view_3d(ctx0, q_packed_storage, n_embd_head, n_head, n_tokens,
+                n_embd_head * sizeof(ggml_fp16_t), n_embd_head * n_head * sizeof(ggml_fp16_t), 0);
+            q_packed->op = GGML_OP_CPY;
+            q_packed->src[0] = Qcur;
+            q_packed->src[1] = q_packed_view;
+            q_packed->src[2] = model.layers[il].attn_q_norm;
+            q_packed->src[3] = inp_pos;
+            q_packed->src[4] = q_rope.factors;
+            const int32_t packed_q_magic = GGML_SPACEMIT_FA_PACKED_Q_MAGIC;
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_PARAM,
+                   &packed_q_magic, sizeof(packed_q_magic));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_SCALE_PARAM,
+                   &q_fa_scale, sizeof(q_fa_scale));
+            const float q_eps = hparams.f_norm_rms_eps;
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_EPS_PARAM,
+                   &q_eps, sizeof(q_eps));
+            auto set_q_param_i32 = [&](int index, int32_t value) {
+                memcpy(q_packed->op_params + index, &value, sizeof(value));
+            };
+            set_q_param_i32(GGML_SPACEMIT_FA_PACKED_Q_N_DIMS_PARAM, q_rope.n_rot);
+            set_q_param_i32(GGML_SPACEMIT_FA_PACKED_Q_MODE_PARAM, q_rope.type);
+            set_q_param_i32(GGML_SPACEMIT_FA_PACKED_Q_N_CTX_ORIG_PARAM, q_rope.n_ctx_orig);
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_FREQ_BASE_PARAM,
+                   &q_rope.freq_base, sizeof(q_rope.freq_base));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_FREQ_SCALE_PARAM,
+                   &q_rope.freq_scale, sizeof(q_rope.freq_scale));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_EXT_FACTOR_PARAM,
+                   &q_rope.ext_factor, sizeof(q_rope.ext_factor));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_ATTN_FACTOR_PARAM,
+                   &q_rope.attn_factor, sizeof(q_rope.attn_factor));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_BETA_FAST_PARAM,
+                   &q_rope.beta_fast, sizeof(q_rope.beta_fast));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_BETA_SLOW_PARAM,
+                   &q_rope.beta_slow, sizeof(q_rope.beta_slow));
+            memcpy(q_packed->op_params + GGML_SPACEMIT_FA_PACKED_Q_SECTIONS_PARAM,
+                   hparams.rope_sections.data(), sizeof(int32_t) * 4);
+            Qcur = q_packed;
 
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
-            cb(Kcur, "Kcur_normed", il);
-
-            Kcur = build_rope(Kcur, inp_pos, il);
+            if (!cparams.training) {
+                const bool produce_packed = mctx && mctx->is_initial_prefill();
+                Kcur = build_fa_packed_k(Kcur, model.layers[il].attn_k_norm, inp_pos,
+                        q_rope, hparams.f_norm_rms_eps, il, produce_packed);
+                Vcur = build_fa_packed_v(Vcur, il, produce_packed);
+            } else {
+                Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+                cb(Kcur, "Kcur_normed", il);
+                Kcur = build_rope(Kcur, inp_pos, il);
+            }
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
@@ -115,7 +174,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
             cur = build_attn(inp_attn,
                     model.layers[il].wo, model.layers[il].wo_b,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
