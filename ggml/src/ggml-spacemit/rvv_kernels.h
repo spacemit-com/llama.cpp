@@ -428,6 +428,41 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * first, ggml_tensor * dst);
 void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
                            ggml_tensor * gate, ggml_tensor * dst);
+
+// On IME2 (VLEN=1024), depth is 128 or 256 and a panel holds 16 Q or 32 K rows.
+// Convert each row once. Both the dense cache and the temporary K8 panel
+// receive the same rounded values. The query path has no dense destination.
+inline void fa_pack_f32_k8(_Float16 * packed, _Float16 * dense, const char * src, size_t stride,
+                           size_t dst_stride, int rows, int depth, int panel, float scale) {
+    for (int r = 0; r < rows; ++r) {
+        auto * out = packed + (r / panel) * panel * depth + (r % panel) * 8;
+        const auto * in = reinterpret_cast<const float *>(src + r * stride);
+        for (int d = 0; d < depth; d += 64) {
+            auto x = __riscv_vle32_v_f32m2(in + d, 64);
+            if (!dense) {
+                x = __riscv_vfmul_vf_f32m2(x, scale, 64);
+            }
+            const auto h = __riscv_vfncvt_f_f_w_f16m1(x, 64);
+            if (dense) {
+                __riscv_vse16_v_f16m1(dense + r * dst_stride + d, h, 64);
+            }
+            // Each group of eight F16 values occupies two adjacent 64-bit words.
+            const auto words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(h));
+            const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+            const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
+            vuint64m1x2_t pair;
+            pair = __riscv_vset_v_u64m1_u64m1x2(pair, 0, __riscv_vrgather_vv_u64m1(words, even, 8));
+            pair = __riscv_vset_v_u64m1_u64m1x2(pair, 1, __riscv_vrgather_vv_u64m1(words, odd, 8));
+            __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<uint64_t *>(out + d * panel), panel * 8 * sizeof(_Float16), pair, 8);
+        }
+    }
+}
+
+void forward_rms_norm_mul_rope_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms,
+                                   const ggml_tensor * mul, ggml_tensor * rope,
+                                   _Float16 * dense_k = nullptr, _Float16 * packed_k = nullptr,
+                                   int64_t padded_tokens = 0);
+
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 

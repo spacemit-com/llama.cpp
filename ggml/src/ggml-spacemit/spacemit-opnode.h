@@ -21,6 +21,8 @@ enum spacemit_op_code {
     SPACEMIT_OP_MUL_MAT_IM2COL,  // conv2d product reading the im2col input directly (the im2col is skipped)
     SPACEMIT_OP_RMS_NORM,
     SPACEMIT_OP_RMS_NORM_MUL,
+    SPACEMIT_OP_RMS_NORM_MUL_ROPE,
+    SPACEMIT_OP_SET_ROWS_FA,
     SPACEMIT_OP_CONCAT_STATE,    // concat writing only the trailing columns (fused with a later SSM_CONV)
     SPACEMIT_OP_SSM_CONV_CONCAT, // ssm_conv reading the concat inputs directly (the concat was partial)
     SPACEMIT_OP_GDN_STATE_STORE,

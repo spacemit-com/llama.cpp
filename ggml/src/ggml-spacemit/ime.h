@@ -21,3 +21,4 @@ size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_ten
 
 // conv2d fusion: mul_mat(reshape(im2col(x)), kernel) that can pack its panels from x.
 bool ggml_spacemit_conv2d_im2col_fusable(const ggml_tensor * mm);
+bool ggml_spacemit_fa_prepack_supported(const ggml_tensor * fa);
