@@ -76,7 +76,8 @@ if("RISCV64_SPACEMIT_IME1" IN_LIST RISCV64_SPACEMIT_IME_SPEC)
     target_sources(${TARGET_NAME} PRIVATE ime1_kernels.cpp)
 endif()
 if("RISCV64_SPACEMIT_IME2" IN_LIST RISCV64_SPACEMIT_IME_SPEC)
-    target_sources(${TARGET_NAME} PRIVATE ime2_kernels.cpp)
+    enable_language(ASM)
+    target_sources(${TARGET_NAME} PRIVATE ime2_kernels.cpp int4_pack.cpp int4_pack.S int4_gemm.S)
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES

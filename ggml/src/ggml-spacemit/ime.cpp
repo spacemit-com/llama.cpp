@@ -2495,6 +2495,15 @@ static bool use_int8_prefill(const ggml_tensor * t) {
     return enabled && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
            t->ne[0] > 0 && t->ne[0] <= INT32_MAX / (127 * 127) && t->ne[1] > 0;
 }
+
+static bool use_int4_prefill(const ggml_tensor * t, size_t m, size_t n, size_t k) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_INT4_PREFILL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && t->type == GGML_TYPE_Q4_0 && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
+           m >= 32 && m % 32 == 0 && n >= 32 && n % 32 == 0 && k > 0 && k % 32 == 0;
+}
 #endif
 
 constexpr size_t Q4_0_F16_SPLIT_K_MIN     = 2048;
@@ -2866,7 +2875,7 @@ private:
         }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-        if (M >= 16 && M % 16 == 0 && use_int8_prefill(src0) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        if (M >= 16 && M % 16 == 0 && (use_int8_prefill(src0) || use_int4_prefill(src0, M, N, K)) && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             a_src_stride % sizeof(float) == 0 && out_row_stride % sizeof(float) == 0) {
             namespace kernel = spacemit_kernels::kernel;
             const auto activation = kernel::gemm_activation_view::from_raw(src1->data);

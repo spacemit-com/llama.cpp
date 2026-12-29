@@ -3,12 +3,18 @@
 #include "kernel_dispatch.h"
 
 #include "ime_kernels.h"
+#include "int4_pack.h"
 #include <riscv_vector.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cmath>
 #include <new>
+#include <time.h>
+#include <utility>
 
 namespace spacemit_kernels::kernel {
 
@@ -36,10 +42,196 @@ static int8_t * aligned_workspace(gemm_context & ctx, size_t count, size_t strid
     return reinterpret_cast<int8_t *>((uintptr_t(ctx.workspace.data.data()) + 127) & ~uintptr_t(127));
 }
 
+// Temporary profiling: buffer totals on each worker and print only at thread exit.
+struct prefill_phase_totals {
+    uint64_t a = 0, b = 0, g = 0;
+    size_t ac = 0, bc = 0, gc = 0;
+    unsigned worker = 0;
+    bool used = false;
+    size_t m = 0;
+};
+
+struct prefill_phase_thread {
+    prefill_phase_totals int8, int4;
+
+    ~prefill_phase_thread() {
+        for (auto entry : { std::pair<const char *, prefill_phase_totals *>{ "int8", &int8 }, { "int4", &int4 } }) {
+            const auto & t = *entry.second;
+            if (t.used) {
+                std::fprintf(stderr,
+                             "PHASE path=%s M=%zu worker=%u apack_ns=%llu apack_calls=%zu "
+                             "bpack_ns=%llu bpack_calls=%zu gemm_ns=%llu gemm_calls=%zu\n",
+                             entry.first, t.m, t.worker, (unsigned long long) t.a, t.ac,
+                             (unsigned long long) t.b, t.bc, (unsigned long long) t.g, t.gc);
+            }
+        }
+    }
+};
+
+static thread_local prefill_phase_thread prefill_thread_totals;
+
+struct prefill_phase_stats {
+    bool enabled;
+    prefill_phase_totals & t;
+    uint64_t & a;
+    uint64_t & b;
+    uint64_t & g;
+    size_t & ac;
+    size_t & bc;
+    size_t & gc;
+
+    prefill_phase_stats(const char * path, gemm_shape shape, unsigned worker) :
+        enabled([] {
+            const char * value = std::getenv("GGML_SPACEMIT_PREFILL_PROFILE");
+            return value && std::strcmp(value, "1") == 0;
+        }()),
+        t(std::strcmp(path, "int4") == 0 ? prefill_thread_totals.int4 : prefill_thread_totals.int8),
+        a(t.a), b(t.b), g(t.g), ac(t.ac), bc(t.bc), gc(t.gc) {
+        if (enabled) {
+            t.used = true;
+            t.worker = worker;
+            t.m = shape.m;
+        }
+    }
+};
+
+struct prefill_phase_timer {
+    uint64_t & sum;
+    size_t & calls;
+    timespec start{};
+    bool on;
+
+    prefill_phase_timer(prefill_phase_stats & stats, uint64_t & elapsed, size_t & count) :
+        sum(elapsed), calls(count), on(stats.enabled) {
+        if (on) {
+            clock_gettime(CLOCK_MONOTONIC_RAW, &start);
+        }
+    }
+
+    ~prefill_phase_timer() {
+        if (on) {
+            timespec end{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &end);
+            sum += uint64_t(end.tv_sec - start.tv_sec) * 1000000000ull + uint64_t(end.tv_nsec - start.tv_nsec);
+            ++calls;
+        }
+    }
+};
+
+static bool int4_prefill_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_INT4_PREFILL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static void gemm_q40_reference(const float * x, size_t activation_stride, const void * blocks_ptr,
+                              size_t k, float * out, size_t output_stride, bool repair_only) {
+    using block = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
+    const auto * blocks = static_cast<const block *>(blocks_ptr);
+    for (size_t r = 0; r < 32; ++r) {
+        for (size_t c = 0; c < 32; ++c) {
+            auto & dst = out[r * output_stride + c];
+            if (repair_only && std::isfinite(dst)) {
+                continue;
+            }
+            double sum = 0;
+            for (size_t t = 0; t < k / 32; ++t) {
+                double term = 0;
+                const int zero = blocks[t].zp[c];
+                for (size_t j = 0; j < 32; j += 2) {
+                    const auto q = blocks[t].data[c * 16 + j / 2].val;
+                    const auto * src = x + r * activation_stride + t * 32 + j;
+                    term += double(src[0]) * (int(q & 15) - zero) + double(src[1]) * (int(q >> 4) - zero);
+                }
+                sum += term * double(blocks[t].scale[c]);
+            }
+            dst = float(sum);
+        }
+    }
+}
+
+static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation_stride,
+                              gemm_weight_view weight, size_t weight_stride,
+                              gemm_output_view output, size_t output_stride,
+                              gemm_shape shape, gemm_context & ctx) {
+    const size_t k = shape.k;
+    const size_t mt = shape.m / 32;
+    const size_t nt = shape.n / 32;
+    if (!int4_prefill_enabled() || !mt || !nt || !k || shape.m % 32 || shape.n % 32 || k % 32 ||
+        activation_stride < k || output_stride < shape.n || !ctx.nth || ctx.ith >= ctx.nth ||
+        !ctx.tcm.data.data() || __riscv_vlenb() != 128) {
+        return false;
+    }
+    const size_t panel_bytes = 20 * k;
+    const size_t tile_bytes = 32 * (k + sizeof(float));
+    if (ctx.tcm.size < panel_bytes + tile_bytes) {
+        return false;
+    }
+    const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
+    size_t groups = std::min({size_t(ctx.nth), target_groups, mt});
+    while (ctx.nth % groups) {
+        --groups;
+    }
+    const size_t capacity = (ctx.tcm.size - panel_bytes) / tile_bytes;
+    const size_t lanes = ctx.nth / groups;
+    const size_t group = ctx.ith / lanes;
+    const size_t lane = ctx.ith % lanes;
+    const size_t m_first = mt * group / groups;
+    const size_t m_last = mt * (group + 1) / groups;
+    const size_t n_first = nt * lane / lanes;
+    const size_t n_last = nt * (lane + 1) / lanes;
+    if (n_first == n_last) {
+        return true;
+    }
+    auto * b = ctx.tcm.data.data();
+    auto * a = b + panel_bytes;
+    auto * sa = reinterpret_cast<float *>(a + capacity * 32 * k);
+    const auto * sb = reinterpret_cast<const _Float16 *>(b + 16 * k);
+    prefill_phase_stats phase("int4", shape, unsigned(ctx.ith));
+    size_t fallback_tiles = 0;
+    for (size_t m = m_first; m < m_last; m += capacity) {
+        const size_t count = std::min(capacity, m_last - m);
+        for (size_t i = 0; i < count; ++i) {
+            const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
+            prefill_phase_timer timer(phase, phase.a, phase.ac);
+            ime2::pack_i4_m32_adj(x, activation_stride, int(k), a + i * 32 * k, sa + i * 32);
+        }
+        for (size_t n = n_first; n < n_last; ++n) {
+            const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
+            bool packed;
+            {
+                prefill_phase_timer timer(phase, phase.b, phase.bc);
+                packed = ime2::pack_i4_n32_adj(blocks, b, k / 32);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                auto * tile = output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
+                if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc), ime2::i4_hp_m32n32(a + i * 32 * k, b, k / 32,
+                                                   tile, output_stride * sizeof(float), sa + i * 32, sb))) {
+                    const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
+                    gemm_q40_reference(x, activation_stride, blocks, k, tile, output_stride, packed);
+                    ++fallback_tiles;
+                }
+            }
+        }
+    }
+    static const bool trace = std::getenv("GGML_SPACEMIT_INT4_TRACE") != nullptr;
+    if (trace) {
+        std::fprintf(stderr, "SPACEMIT_INT4 M=%zu N=%zu K=%zu worker=%u groups=%zu tiles=%zu fallback=%zu\n",
+                     shape.m, shape.n, k, ctx.ith, groups, (m_last - m_first) * (n_last - n_first), fallback_tiles);
+    }
+    return true;
+}
+
 template <>
 bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_stride,
                             gemm_weight_view weight, size_t weight_stride, bool fixed_zp_8,
                             gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx) {
+    if (fixed_zp_8 && gemm_int4_prefill(activation, activation_stride, weight, weight_stride,
+                                        output, output_stride, shape, ctx)) {
+        return true;
+    }
     const size_t k           = shape.k;
     const bool   k64         = k > 0 && k % 64 == 0;
     const size_t ith         = ctx.ith;
@@ -80,6 +272,7 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
         groups = std::max(groups, size_t(4));
     }
 
+    prefill_phase_stats phase("int8", shape, unsigned(ith));
     struct alignas(64) panel_state {
         std::atomic<size_t> ready[2] = { { 0 }, { 0 } };  // (sequence << 1) | HP format
         std::atomic<size_t> done{ 0 };
@@ -119,7 +312,7 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     ctx.retain_a = shared_pack;
     auto pack_panel = [&](size_t n, int8_t * dst) {
         const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
-        return ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst);
+        return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst));
     };
     panel_state * self    = nullptr;
     panel_state * peer    = nullptr;
@@ -144,20 +337,20 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     for (size_t m = mt * group / groups; m < end; m += capacity) {
         const size_t count = std::min(capacity, end - m);
         if (!hit && shared_pack && lanes > 1) {
-            ime2::pack_q8_rows_m16(activation.tile_ptr_strided(ith * 16, 0, activation_stride),
-                                   activation_stride, int(k), a + lane * 16 * k, sa + lane * 16);
+            (prefill_phase_timer(phase, phase.a, phase.ac), ime2::pack_q8_rows_m16(activation.tile_ptr_strided(ith * 16, 0, activation_stride),
+                                   activation_stride, int(k), a + lane * 16 * k, sa + lane * 16));
             share_a16(ctx, a, sa, k, m, count, lane);
         } else if (!hit) {
             for (size_t i = 0; i < count; ++i) {
-                ime2::pack_q8_rows_m16(activation.tile_ptr_strided((m + i) * 16, 0, activation_stride),
-                                       activation_stride, int(k), a + i * 16 * k, sa + i * 16);
+                (prefill_phase_timer(phase, phase.a, phase.ac), ime2::pack_q8_rows_m16(activation.tile_ptr_strided((m + i) * 16, 0, activation_stride),
+                                       activation_stride, int(k), a + i * 16 * k, sa + i * 16));
             }
         }
         const auto compute = [&](size_t n, const int8_t * panel, bool direct) {
             for (size_t i = 0; i < count; ++i) {
                 auto * tile = output.tile_ptr_strided((m + i) * 16, n * 32, output_stride);
-                ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, reinterpret_cast<uint8_t *>(tile),
-                                                       output_stride * sizeof(float), sa + i * 16, direct);
+                (prefill_phase_timer(phase, phase.g, phase.gc), ime2::gemm_int8_prefill_m16n32(a + i * 16 * k, panel, k, reinterpret_cast<uint8_t *>(tile),
+                                                       output_stride * sizeof(float), sa + i * 16, direct));
             }
         };
         const size_t first = nt * lane / lanes;
