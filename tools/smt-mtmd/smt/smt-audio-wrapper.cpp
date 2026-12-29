@@ -653,7 +653,6 @@ std::vector<float> smt_audio_context::encode_audio(const std::string & audio_pat
         for (size_t offset = 0; offset < samples.size();) {
             const size_t remaining = samples.size() - offset;
             size_t count = std::min(remaining, segment);
-            // Leave enough samples for a complete feature window in a sub-frame tail.
             if (remaining > segment && remaining - segment <= (size_t) d.config.window_len / 2) {
                 count -= sample_rate;
             }
