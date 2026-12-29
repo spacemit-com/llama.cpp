@@ -1133,12 +1133,23 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
             const char * direct_v = nullptr;
             bool packed_tile = false;
             if constexpr (QLEN == 4) {
-                if (partial && n_mask_rows == 1 && DK == 256 && DV == 256 && ic_step == 0 &&
-                    ic + ic_tile_step <= nek1) {
+                const bool d128 = DK == 128 && DV == 128 && ic_tile_step == 64;
+                if (partial && n_mask_rows == 1 && (d128 || (DK == 256 && DV == 256)) &&
+                    ic_step == 0 && nek1 - ic >= ic_tile_step) {
                     bool all_visible = true;
-                    for (int64_t tk = 0; tk < ic_tile_step; ++tk) {
-                        mv_tile_pack[tk] = mask_at(0, ic + tk);
-                        all_visible &= mv_tile_pack[tk] != -INFINITY;
+                    if (d128) {
+                        if (mp) {
+                            const vuint16m1_t mask = __riscv_vle16_v_u16m1(mp + ic, ic_tile_step);
+                            all_visible = __riscv_vfirst_m_b16(__riscv_vmsne_vx_u16m1_b16(mask, 0, ic_tile_step), ic_tile_step) < 0;
+                        }
+                        if (all_visible) {
+                            rvv_zero_f32(mv_tile_pack, ic_tile_step);
+                        }
+                    } else {
+                        for (int64_t tk = 0; tk < ic_tile_step; ++tk) {
+                            mv_tile_pack[tk] = mask_at(0, ic + tk);
+                            all_visible &= mv_tile_pack[tk] != -INFINITY;
+                        }
                     }
                     if (all_visible) {
                         // Eight-row segmented stores avoid channel-strided scatters into TCM.
