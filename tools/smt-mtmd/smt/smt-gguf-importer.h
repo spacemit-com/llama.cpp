@@ -3,17 +3,16 @@
 #include "onnxruntime_cxx_api.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace smt_media {
 
-struct qwen_vision_positions {
-    Ort::Value table{nullptr};
-    int32_t head_dim = 0;
-    bool folded_rope = false;
-
-    std::vector<Ort::Value> make_inputs(int32_t width, int32_t height) const;
+struct vision_positions {
+    virtual ~vision_positions() = default;
+    virtual size_t input_count() const = 0;
+    virtual std::vector<Ort::Value> make_inputs(int32_t width, int32_t height) const = 0;
 };
 
 struct vision_import {
@@ -22,7 +21,7 @@ struct vision_import {
     int32_t image_stride;
     int32_t default_max_tokens;
     int32_t hidden_size;
-    qwen_vision_positions positions;
+    std::unique_ptr<vision_positions> positions;
 };
 
 vision_import import_vision_gguf(const std::string & path);

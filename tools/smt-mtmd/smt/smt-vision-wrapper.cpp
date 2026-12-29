@@ -42,7 +42,7 @@ class smt_ort_vision_engine {
         arch_name_(std::move(arch_name)),
         env_(ORT_LOGGING_LEVEL_WARNING, "smt-vision") {}
 
-    Ort::Session & create_session(const Ort::Model * model, smt_media::qwen_vision_positions positions,
+    Ort::Session & create_session(const Ort::Model * model, std::unique_ptr<smt_media::vision_positions> positions,
                                   const smt_vision_preprocess_config & config) {
         positions_    = std::move(positions);
         image_stride_ = config.image_stride;
@@ -76,7 +76,7 @@ class smt_ort_vision_engine {
         input_names_raw_  = make_name_ptrs(input_names_);
         output_names_raw_ = make_name_ptrs(output_names_);
 
-        const size_t expected_inputs = positions_.table ? (positions_.folded_rope ? 4 : 3) : 1;
+        const size_t expected_inputs = positions_ ? positions_->input_count() : 1;
         if (input_names_raw_.size() != expected_inputs || output_names_raw_.empty()) {
             throw std::runtime_error("Unexpected SMT vision ONNX IO signature");
         }
@@ -201,10 +201,10 @@ class smt_ort_vision_engine {
 
     std::vector<float> run_session(Ort::Value & input_tensor) {
         Ort::Value * inputs = &input_tensor;
-        if (positions_.table) {
+        if (positions_) {
             const auto shape = input_tensor.GetTensorTypeAndShapeInfo().GetShape();
             if (cached_width_ != shape[2] || cached_height_ != shape[1]) {
-                cached_inputs_ = positions_.make_inputs((int32_t) shape[2], (int32_t) shape[1]);
+                cached_inputs_ = positions_->make_inputs((int32_t) shape[2], (int32_t) shape[1]);
                 cached_width_  = (int32_t) shape[2];
                 cached_height_ = (int32_t) shape[1];
             }
@@ -213,7 +213,7 @@ class smt_ort_vision_engine {
         }
         auto output_tensors = session_.Run(Ort::RunOptions{ nullptr }, input_names_raw_.data(), inputs,
                                            input_names_raw_.size(), output_names_raw_.data(), output_names_raw_.size());
-        if (positions_.table) {
+        if (positions_) {
             input_tensor = std::move(cached_inputs_[0]);
         }
 
@@ -284,7 +284,7 @@ class smt_ort_vision_engine {
     std::vector<const char *>                    input_names_raw_;
     std::vector<const char *>                    output_names_raw_;
     std::vector<float>                           input_data_;
-    smt_media::qwen_vision_positions              positions_;
+    std::unique_ptr<smt_media::vision_positions> positions_;
     std::vector<Ort::Value>                       cached_inputs_;
     int32_t                                      cached_width_  = 0;
     int32_t                                      cached_height_ = 0;
@@ -477,7 +477,7 @@ std::unique_ptr<smt_vision_context> smt_vision_context::create(const std::string
         throw std::runtime_error("SMT vision requires a model path");
     }
     Ort::Model imported{nullptr};
-    smt_media::qwen_vision_positions positions;
+    std::unique_ptr<smt_media::vision_positions> positions;
     if (config_dir.empty() || is_gguf_path(path)) {
         auto vision = smt_media::import_vision_gguf(path);
         const bool fastvlm_alias = d.arch_name == "FastVLM" && vision.architecture == "LlavaQwen2ForCausalLM";
