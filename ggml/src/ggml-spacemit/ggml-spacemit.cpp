@@ -612,11 +612,11 @@ static std::unordered_map<int, spacemit_opnode> build_ssm_fusion_plan(const ggml
 // than the allocator's original node order.
 
 // Pure predicate over an already-built graph: i0/i1 are the two projections, i2 the split SwiGLU.
-static bool ffn_projections_fusable(const ggml_cgraph * graph, int i0, int i1, int i2) {
+static bool ffn_projections_fusable(const ggml_cgraph * graph, int i0, int i1, int i2, bool i4) {
     const ggml_tensor * first  = graph->nodes[i0];
     const ggml_tensor * second = graph->nodes[i1];
     const ggml_tensor * glu    = graph->nodes[i2];
-    if (!ggml_spacemit_ffn_f16_eligible(first, second) ||
+    if (!(i4 ? ggml_spacemit_ffn_i4_eligible(first, second) : ggml_spacemit_ffn_f16_eligible(first, second)) ||
         glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
         ggml_get_op_params_i32(glu, 1) != 0 ||
         !((glu->src[0] == first && glu->src[1] == second) ||
@@ -787,9 +787,7 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
         }
     }
 
-    // Pattern 3: adjacent parallel FFN projections, then split SwiGLU. There is no intervening
-    // compute node, so replacing the pair keeps execution at the second projection's position.
-    // The first output has no reader until SwiGLU, which stays unchanged and separate.
+    // FP16 shares the projection input; INT4 also consumes both output tiles in SwiGLU.
     if (n->op == GGML_OP_MUL_MAT && next_idx >= 0) {
         int glu_idx = -1;
         for (int j = next_idx + 1; j < graph->n_nodes; ++j) {
@@ -803,7 +801,17 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
                           ggml_op_name(next_node->op),
                           glu_idx >= 0 ? ggml_op_name(graph->nodes[glu_idx]->op) : "none");
         }
-        if (glu_idx >= 0 && ffn_projections_fusable(graph, i, next_idx, glu_idx)) {
+        if (glu_idx >= 0 && graph->uid != 0 && ffn_projections_fusable(graph, i, next_idx, glu_idx, true)) {
+            auto * glu = graph->nodes[glu_idx];
+            if (glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && ggml_are_same_shape(glu, n) &&
+                !tensor_data_overlaps(glu, n->src[1]) && !tensor_data_overlaps(glu, n->src[0]) &&
+                !tensor_data_overlaps(glu, next_node->src[0])) {
+                nodes.emplace_back(next_node, std::vector<ggml_tensor *>{n, glu}, SPACEMIT_OP_MUL_MAT_FFN);
+                i = glu_idx;
+                return true;
+            }
+        }
+        if (glu_idx >= 0 && ffn_projections_fusable(graph, i, next_idx, glu_idx, false)) {
             spacemit_opnode node(graph->nodes[next_idx], {}, SPACEMIT_OP_MUL_MAT_FFN);
             node.add_fused(n, true);
             nodes.push_back(std::move(node));

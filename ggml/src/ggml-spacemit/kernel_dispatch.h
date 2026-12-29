@@ -40,6 +40,10 @@ struct gemm_context {
     bool retain_a = false;
 };
 
+bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,
+                      gemm_weight_view gate, gemm_weight_view up, gemm_output_view output,
+                      size_t output_stride, gemm_shape shape, gemm_context & ctx);
+
 // Strides count FP32 elements for A/C and Q41Block objects for B.
 template <isa Arch>
 bool gemm_kernel(gemm_activation_view activation, size_t activation_stride,

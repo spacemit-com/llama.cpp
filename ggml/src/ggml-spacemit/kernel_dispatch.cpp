@@ -4,6 +4,7 @@
 
 #include "ime_kernels.h"
 #include "int4_pack.h"
+#include "rvv_kernels.h"
 #include <riscv_vector.h>
 
 #include <algorithm>
@@ -174,10 +175,34 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     while (ctx.nth % groups) {
         --groups;
     }
-    const size_t capacity = (ctx.tcm.size - panel_bytes) / tile_bytes;
+    const size_t local_capacity = (ctx.tcm.size - panel_bytes) / tile_bytes;
     const size_t lanes = ctx.nth / groups;
-    const size_t group = ctx.ith / lanes;
-    const size_t lane = ctx.ith % lanes;
+    static const bool share_a = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_I4_SHARE_A");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    static const bool share_b = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_I4_SHARE_B");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    struct alignas(64) pair_state {
+        std::atomic<size_t> ready[2] = {{0}, {0}};
+    };
+    const size_t state_offset = (ctx.tcm.size - sizeof(pair_state)) & ~(alignof(pair_state) - 1);
+    const size_t dual_capacity = state_offset > 2 * panel_bytes ? (state_offset - 2 * panel_bytes) / tile_bytes : 0;
+    const size_t group_tiles = mt / groups;
+    const bool balanced = ctx.nth == 8 && mt % groups == 0 && nt % lanes == 0 && nt >= lanes;
+    auto ** bases = reinterpret_cast<int8_t **>(balanced && (share_a || share_b) ?
+        aligned_workspace(ctx, ctx.nth, sizeof(int8_t *)) : nullptr);
+    const bool use_a = bases && share_a && shape.m <= 512 && lanes >= 2 && lanes % 2 == 0 && group_tiles >= 2;
+    const bool use_b = bases && !use_a && share_b && shape.m >= 256 && groups % 2 == 0 &&
+                       nt % (2 * lanes) == 0 && dual_capacity &&
+                       (group_tiles + dual_capacity - 1) / dual_capacity ==
+                       (group_tiles + local_capacity - 1) / local_capacity;
+    const size_t side = ctx.ith % 2;
+    const size_t group = use_b ? (ctx.ith / 2 / lanes) * 2 + side : ctx.ith / lanes;
+    const size_t lane = use_b ? (ctx.ith / 2) % lanes : ctx.ith % lanes;
+    const size_t capacity = use_b ? dual_capacity : local_capacity;
     const size_t m_first = mt * group / groups;
     const size_t m_last = mt * (group + 1) / groups;
     const size_t n_first = nt * lane / lanes;
@@ -186,40 +211,182 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
         return true;
     }
     auto * b = ctx.tcm.data.data();
-    auto * a = b + panel_bytes;
+    auto * a = b + (use_b ? 2 : 1) * panel_bytes;
     auto * sa = reinterpret_cast<float *>(a + capacity * 32 * k);
-    const auto * sb = reinterpret_cast<const _Float16 *>(b + 16 * k);
-    prefill_phase_stats phase("int4", shape, unsigned(ctx.ith));
+    int8_t * sibling = nullptr;
+    pair_state * self = nullptr;
+    const pair_state * peer = nullptr;
+    if (use_a || use_b) {
+        bases[ctx.ith] = b;
+        if (use_b) {
+            self = new (b + state_offset) pair_state{};
+        }
+        ctx.runtime.sync();
+        sibling = bases[ctx.ith ^ 1];
+        if (use_b) {
+            peer = reinterpret_cast<const pair_state *>(sibling + state_offset);
+        }
+    }
+    const auto * sibling_a = use_a ? sibling + panel_bytes : nullptr;
+    const auto * sibling_sa = use_a ? reinterpret_cast<const float *>(sibling_a + capacity * 32 * k) : nullptr;
+    prefill_phase_stats phase("int4", shape, ctx.ith);
     size_t fallback_tiles = 0;
+    size_t shared_a_tiles = 0;
+    size_t shared_b_panels = 0;
+    size_t sequence = 0;
+    size_t wait_calls = 0;
+    uint64_t wait_ns = 0;
     for (size_t m = m_first; m < m_last; m += capacity) {
         const size_t count = std::min(capacity, m_last - m);
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = use_a ? side : 0; i < count; i += use_a ? 2 : 1) {
             const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
-            prefill_phase_timer timer(phase, phase.a, phase.ac);
+            const prefill_phase_timer timer(phase, phase.a, phase.ac);
             ime2::pack_i4_m32_adj(x, activation_stride, int(k), a + i * 32 * k, sa + i * 32);
         }
-        for (size_t n = n_first; n < n_last; ++n) {
+        if (use_a) {
+            shared_a_tiles += (count + side) / 2;
+            const prefill_phase_timer timer(phase, wait_ns, wait_calls);
+            ctx.runtime.sync();
+        }
+        const auto pack = [&](size_t n, int8_t * panel) {
             const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
-            bool packed;
-            {
-                prefill_phase_timer timer(phase, phase.b, phase.bc);
-                packed = ime2::pack_i4_n32_adj(blocks, b, k / 32);
-            }
+            return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(blocks, panel, k / 32));
+        };
+        const auto compute = [&](size_t n, const int8_t * panel, bool packed) {
+            const auto * blocks = weight.tile_ptr_strided(n, 0, weight_stride);
+            const auto * sb = reinterpret_cast<const _Float16 *>(panel + 16 * k);
             for (size_t i = 0; i < count; ++i) {
+                const bool remote_a = use_a && i % 2 != side;
+                const auto * ai = (remote_a ? sibling_a : a) + i * 32 * k;
+                const auto * sai = (remote_a ? sibling_sa : sa) + i * 32;
                 auto * tile = output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
-                if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc), ime2::i4_hp_m32n32(a + i * 32 * k, b, k / 32,
-                                                   tile, output_stride * sizeof(float), sa + i * 32, sb))) {
+                if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc), ime2::i4_hp_m32n32(ai, panel, k / 32,
+                                        tile, output_stride * sizeof(float), sai, sb))) {
                     const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
                     gemm_q40_reference(x, activation_stride, blocks, k, tile, output_stride, packed);
                     ++fallback_tiles;
                 }
             }
+        };
+        if (use_b) {
+            // A peer publishes the next round only after its last read of this slot.
+            for (size_t n = n_first; n < n_last; n += 2) {
+                const size_t slot = sequence % 2;
+                const size_t offset = slot * panel_bytes;
+                auto * panel = b + offset;
+                const bool packed = pack(n + side, panel);
+                const size_t ready_min = 2 * ++sequence;
+                self->ready[slot].store(ready_min + packed, std::memory_order_release);
+                compute(n + side, panel, packed);
+                size_t ready;
+                {
+                    const prefill_phase_timer timer(phase, wait_ns, wait_calls);
+                    do {
+                        ready = peer->ready[slot].load(std::memory_order_acquire);
+                    } while (ready < ready_min);
+                }
+                compute(n + 1 - side, sibling + offset, (ready & 1) != 0);
+                ++shared_b_panels;
+            }
+        } else {
+            for (size_t n = n_first; n < n_last; ++n) {
+                compute(n, b, pack(n, b));
+            }
+        }
+        if (use_a && m + count < m_last) {
+            const prefill_phase_timer timer(phase, wait_ns, wait_calls);
+            ctx.runtime.sync();
         }
     }
     static const bool trace = std::getenv("GGML_SPACEMIT_INT4_TRACE") != nullptr;
     if (trace) {
         std::fprintf(stderr, "SPACEMIT_INT4 M=%zu N=%zu K=%zu worker=%u groups=%zu tiles=%zu fallback=%zu\n",
                      shape.m, shape.n, k, ctx.ith, groups, (m_last - m_first) * (n_last - n_first), fallback_tiles);
+    }
+    static const bool trial_trace = std::getenv("GGML_SPACEMIT_I4_TRIAL_TRACE") != nullptr;
+    if (trial_trace) {
+        std::fprintf(stderr, "I4_TRIAL mode=%s M=%zu N=%zu K=%zu worker=%u apack_tiles=%zu bpack_panels=%zu remote_a=%zu remote_b=%zu wait_ns=%llu wait_calls=%zu fallback=%zu\n",
+                     use_a ? "a" : use_b ? "b" : "base", shape.m, shape.n, k, ctx.ith,
+                     (m_last - m_first) - shared_a_tiles,
+                     (n_last - n_first) * ((m_last - m_first + capacity - 1) / capacity) - shared_b_panels,
+                     shared_a_tiles, shared_b_panels, (unsigned long long) wait_ns, wait_calls, fallback_tiles);
+    }
+    return true;
+}
+
+bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,
+                      gemm_weight_view gate, gemm_weight_view up, gemm_output_view output,
+                      size_t output_stride, gemm_shape shape, gemm_context & ctx) {
+    const size_t k = shape.k;
+    const size_t mt = shape.m / 32;
+    const size_t nt = shape.n / 32;
+    const size_t blocks = k / 32;
+    const size_t panel_bytes = 20 * k;
+    const size_t tile_bytes = 32 * (k + sizeof(float));
+    constexpr size_t scratch_bytes = 2 * 32 * 32 * sizeof(float);
+    const size_t reserved = 2 * panel_bytes + scratch_bytes;
+    if (ctx.nth != 8 || __riscv_vlenb() != 128 || !ctx.tcm.data.data() ||
+        ctx.tcm.size < reserved + tile_bytes || !mt || nt < 2 || !blocks) {
+        return false;
+    }
+    const size_t capacity = (ctx.tcm.size - reserved) / tile_bytes;
+    const size_t groups = shape.m >= 2048 ? 8 : 4;
+    const size_t lanes = ctx.nth / groups;
+    const size_t group = ctx.ith / lanes;
+    const size_t lane = ctx.ith % lanes;
+    const size_t m_end = mt * (group + 1) / groups;
+    auto * b0 = ctx.tcm.data.data();
+    auto * b1 = b0 + panel_bytes;
+    auto * gate_tile = reinterpret_cast<float *>(b1 + panel_bytes);
+    auto * up_tile = gate_tile + 32 * 32;
+    auto * a = b0 + reserved;
+    auto * sa = reinterpret_cast<float *>(a + capacity * 32 * k);
+    prefill_phase_stats phase("int4", shape, ctx.ith);
+    size_t fallback = 0;
+    size_t fused_tiles = 0;
+    size_t swiglu_calls = 0;
+    uint64_t swiglu_ns = 0;
+    for (size_t m = mt * group / groups; m < m_end; m += capacity) {
+        const size_t count = std::min(capacity, m_end - m);
+        for (size_t i = 0; i < count; ++i) {
+            prefill_phase_timer timer(phase, phase.a, phase.ac);
+            ime2::pack_i4_m32_adj(activation.tile_ptr_strided((m + i) * 32, 0, activation_stride),
+                                 activation_stride, int(k), a + i * 32 * k, sa + i * 32);
+        }
+        for (size_t n = nt * lane / lanes; n < nt * (lane + 1) / lanes; ++n) {
+            const auto * gate_blocks = gate.tile_ptr_strided(n, 0, blocks);
+            const auto * up_blocks = up.tile_ptr_strided(n, 0, blocks);
+            const bool gate_packed = (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(gate_blocks, b0, blocks));
+            const bool up_packed = (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_i4_n32_adj(up_blocks, b1, blocks));
+            for (size_t i = 0; i < count; ++i) {
+                const auto compute = [&](bool packed, const void * weight, const int8_t * panel, float * dst) {
+                    if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc),
+                        ime2::i4_hp_m32n32(a + i * 32 * k, panel, blocks, dst, 32 * sizeof(float),
+                                          sa + i * 32, reinterpret_cast<const _Float16 *>(panel + 16 * k)))) {
+                        gemm_q40_reference(activation.tile_ptr_strided((m + i) * 32, 0, activation_stride),
+                                           activation_stride, weight, k, dst, 32, packed);
+                        ++fallback;
+                    }
+                };
+                compute(gate_packed, gate_blocks, b0, gate_tile);
+                compute(up_packed, up_blocks, b1, up_tile);
+                const prefill_phase_timer timer(phase, swiglu_ns, swiglu_calls);
+                auto * dst = output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
+                for (size_t r = 0; r < 32; r += 2) {
+                    const auto g = __riscv_vle32_v_f32m2(gate_tile + r * 32, 64);
+                    const auto u = __riscv_vle32_v_f32m2(up_tile + r * 32, 64);
+                    const auto y = rvv::swiglu_f32m2(g, u, 64);
+                    __riscv_vse32_v_f32m1(dst + r * output_stride, __riscv_vget_v_f32m2_f32m1(y, 0), 32);
+                    __riscv_vse32_v_f32m1(dst + (r + 1) * output_stride, __riscv_vget_v_f32m2_f32m1(y, 1), 32);
+                }
+                ++fused_tiles;
+            }
+        }
+    }
+    static const bool trace = std::getenv("GGML_SPACEMIT_I4_TRIAL_TRACE") != nullptr;
+    if (trace) {
+        std::fprintf(stderr, "I4_TRIAL mode=ffn M=%zu N=%zu K=%zu worker=%u fused_tiles=%zu fallback=%zu swiglu_ns=%llu swiglu_calls=%zu\n",
+                     shape.m, shape.n, k, ctx.ith, fused_tiles, fallback, (unsigned long long) swiglu_ns, swiglu_calls);
     }
     return true;
 }

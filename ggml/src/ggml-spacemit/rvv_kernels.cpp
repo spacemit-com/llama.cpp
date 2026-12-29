@@ -5955,10 +5955,7 @@ void forward_glu_swiglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
             const size_t vl = __riscv_vsetvl_e32m2(remaining);
             const vfloat32m2_t x = __riscv_vle32_v_f32m2(xp, vl);
             const vfloat32m2_t g = __riscv_vle32_v_f32m2(gp, vl);
-            const vfloat32m2_t exp_neg_x = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
-            const vfloat32m2_t silu = __riscv_vfdiv_vv_f32m2(
-                    x, __riscv_vfadd_vf_f32m2(exp_neg_x, 1.0f, vl), vl);
-            __riscv_vse32_v_f32m2(yp, __riscv_vfmul_vv_f32m2(silu, g, vl), vl);
+            __riscv_vse32_v_f32m2(yp, swiglu_f32m2(x, g, vl), vl);
             xp += vl;
             gp += vl;
             yp += vl;

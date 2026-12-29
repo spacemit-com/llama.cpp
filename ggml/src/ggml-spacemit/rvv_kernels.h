@@ -458,6 +458,12 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 template <typename T> void forward_cont_general(ggml::spacemit::context & ctx, ggml_tensor * op);
 
 void forward_glu_geglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
+inline vfloat32m2_t swiglu_f32m2(vfloat32m2_t gate, vfloat32m2_t up, size_t vl) {
+    const auto exp_neg = detail::rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(gate, vl), vl);
+    const auto silu = __riscv_vfdiv_vv_f32m2(gate, __riscv_vfadd_vf_f32m2(exp_neg, 1.0f, vl), vl);
+    return __riscv_vfmul_vv_f32m2(silu, up, vl);
+}
+
 void forward_glu_swiglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 
 void forward_set_rows(ggml::spacemit::context & ctx, ggml_tensor * op);

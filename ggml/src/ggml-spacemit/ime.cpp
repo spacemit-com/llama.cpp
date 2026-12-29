@@ -2571,11 +2571,40 @@ private:
         return true;
     }
 
-    // Pattern 3: the sibling FFN projections (gate/up) of one split SwiGLU share their activation.
-    // Cast it once into a graph-scoped M16 pack and drive both GEMMs from it, so the F32 -> F16
-    // conversion is paid once instead of twice. Emitted at the second projection's position (see
-    // try_fuse_node); SwiGLU stays a separate node.
+    // INT4 includes the split SwiGLU in the fused node. FP16 keeps it separate.
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 2) {
+            namespace kernel = spacemit_kernels::kernel;
+            auto * first  = node.fused[0];
+            auto * second = node.node;
+            auto * glu    = node.fused[1];
+            const auto * x = first->src[1];
+            kernel::gemm_context gemm_exec{
+                *ctx.runtime, ctx.ith, ctx.nth,
+                { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size }, false,
+            };
+            if (ggml_spacemit_ffn_i4_eligible(first, second) &&
+                kernel::gemm_int4_swiglu(kernel::gemm_activation_view::from_raw(x->data), x->nb[1] / sizeof(float),
+                    kernel::gemm_weight_view::from_raw(glu->src[0]->src[0]->data),
+                    kernel::gemm_weight_view::from_raw(glu->src[1]->src[0]->data),
+                    kernel::gemm_output_view::from_raw(glu->data), glu->nb[1] / sizeof(float),
+                    { size_t(x->ne[1]), size_t(glu->ne[0]), size_t(x->ne[0]) }, gemm_exec)) {
+                return true;
+            }
+            if (!compute_forward(ctx, first)) {
+                return false;
+            }
+            ctx.sync();
+            if (!compute_forward(ctx, second)) {
+                return false;
+            }
+            ctx.sync();
+            spacemit_kernels::rvv::forward_glu_swiglu_f32(ctx, glu);
+            return true;
+        }
+#endif
         if (node.opcode != SPACEMIT_OP_MUL_MAT_FFN || node.fused.size() != 1) {
             return false;
         }
@@ -4567,7 +4596,7 @@ bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * 
 
 // Validate exact Q41/FP16 format identity, 2D layouts, bounded shapes and allocated byte ranges.
 // Called after graph allocation; reject every input/output overlap.
-bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second) {
+static bool ffn_projections_eligible(const ggml_tensor * first, const ggml_tensor * second, bool i4) {
     using namespace ggml::cpu::riscv64_spacemit;
     static const bool trace = getenv("GGML_SPACEMIT_FFN_TRACE") != nullptr;
 #define FFN_REJECT(why)                                                                                    \
@@ -4627,8 +4656,8 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     if (x->ne[0] < 32 || x->ne[0] > 1024 || x->ne[0] % 32) {
         FFN_REJECT("K out of range");
     }
-    if (x->ne[1] < 5 || x->ne[1] > 128) {
-        FFN_REJECT("M out of range for fused F16 path");
+    if (i4 ? (x->ne[1] < 256 || x->ne[1] % 32 != 0) : (x->ne[1] < 5 || x->ne[1] > 128)) {
+        FFN_REJECT("M out of range for fused FFN path");
     }
     if (first->ne[2] != 1 || first->ne[3] != 1 || first->ne[0] <= 0 || first->ne[0] % 32) {
         FFN_REJECT("N out of range");
@@ -4689,6 +4718,30 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     }
 #undef FFN_REJECT
     return true;
+}
+
+bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second) {
+    return ffn_projections_eligible(first, second, false);
+}
+
+bool ggml_spacemit_ffn_i4_eligible(const ggml_tensor * first, const ggml_tensor * second) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_I4_SWIGLU");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled || !ffn_projections_eligible(first, second, true)) {
+        return false;
+    }
+    const auto * x = first->src[1];
+    using ggml::cpu::riscv64_spacemit::use_int4_prefill;
+    return use_int4_prefill(first->src[0], x->ne[1], first->ne[0], x->ne[0]) &&
+           use_int4_prefill(second->src[0], x->ne[1], second->ne[0], x->ne[0]);
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(second);
+    return false;
+#endif
 }
 
 namespace {
