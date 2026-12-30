@@ -178,12 +178,20 @@ bool kv_transfer(const ggml_tensor * tensor, size_t offset, size_t size, void * 
     return true;
 }
 
+static _Float16 * kv_dense_scratch(context & ctx, size_t elements) {
+    const size_t bytes = elements * sizeof(_Float16);
+    if (ctx.shared.data && ctx.shared.size >= bytes) {
+        return static_cast<_Float16 *>(ctx.shared.data);
+    }
+    GGML_ASSERT(ctx.workspace && ctx.workspace_size >= bytes * ctx.nth);
+    return static_cast<_Float16 *>(ctx.workspace) + ctx.ith * elements;
+}
+
 void kv_layout::unpack(context & ctx) {
     const int64_t width = root->ne[0];
     const size_t block = tile_rows * width;
     auto * data = static_cast<_Float16 *>(root->data);
-    auto * tmp  = static_cast<_Float16 *>(ctx.workspace) + ctx.ith * block;
-    GGML_ASSERT(ctx.workspace_size >= block * ctx.nth * sizeof(_Float16));
+    auto * tmp  = kv_dense_scratch(ctx, block);
     for (int64_t start = ctx.ith * tile_rows; start < packed_rows; start += ctx.nth * tile_rows) {
         for (int64_t r = 0; r < tile_rows; ++r) {
             for (int64_t c = 0; c < width; c += 32) {
@@ -230,9 +238,7 @@ bool kv_layout::store(context & ctx, const ggml_tensor * op) {
     const int64_t width = root->ne[0];
     const int64_t heads = width / depth;
     auto * data = static_cast<_Float16 *>(root->data) + start * width;
-    const size_t bytes = tile_rows * depth * sizeof(_Float16);
-    auto * tmp = ctx.shared.data && ctx.shared.size >= bytes ? static_cast<_Float16 *>(ctx.shared.data) :
-        reinterpret_cast<_Float16 *>(static_cast<char *>(ctx.workspace) + ctx.ith * bytes);
+    auto * tmp  = kv_dense_scratch(ctx, tile_rows * depth);
     for (int64_t task = ctx.ith; task < count / tile_rows * heads; task += ctx.nth) {
         const int64_t row = task / heads * tile_rows;
         const int64_t col = task % heads * depth;

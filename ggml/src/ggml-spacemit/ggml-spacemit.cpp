@@ -1372,8 +1372,12 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
             }
         }
     }
+    const size_t shared_mem_size = spert::backend_info().shared_mem_size;
 #if defined(RISCV64_SPACEMIT_IME2)
-    workspace_size = std::max(workspace_size, cached->kv.prepare() * n_threads);
+    const size_t kv_scratch = cached->kv.prepare();
+    if (kv_scratch > shared_mem_size) {
+        workspace_size = std::max(workspace_size, kv_scratch * n_threads);
+    }
 #endif
     if (sess->workspace_size < workspace_size) {
         void * new_workspace = realloc(sess->workspace, workspace_size);
@@ -1405,8 +1409,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
     auto * contexts = sess->contexts.data();
     auto fut = stream.launch(
         spert::Grid{(uint32_t)n_threads},
-        [&opnodes, cached, workspace_size = sess->workspace_size, workspace, contexts,
-         shared_mem_size = spert::backend_info().shared_mem_size](spert::Context * runtime) {
+        [&opnodes, cached, workspace_size = sess->workspace_size, workspace, contexts, shared_mem_size](spert::Context * runtime) {
             // Match the old ggml-cpu/spacemit path: use the complete
             // worker-local TCM buffer directly.  alloc_shared() is a
             // dynamic sub-allocation API and is not equivalent here; it
