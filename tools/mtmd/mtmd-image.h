@@ -216,6 +216,15 @@ struct mtmd_image_preprocessor_minicpmv : mtmd_image_preprocessor_llava_uhd {
     using mtmd_image_preprocessor_llava_uhd::mtmd_image_preprocessor_llava_uhd;
     slice_instructions get_slice_instructions(const mtmd_image_size & original_size) const override;
 
+    struct canvas {
+        std::vector<mtmd_image_u8> tiles;
+        std::vector<std::vector<int>> suffixes;
+        std::vector<mtmd_decoder_pos> positions;
+        llama_pos n_pos;
+    };
+
+    canvas preprocess_canvas(const mtmd_image_u8 & img) const;
+
 protected:
     // always patch_size * 4, even in 4x mode (the 2x2 vit_merger slot stays)
     int get_slice_align() const override {

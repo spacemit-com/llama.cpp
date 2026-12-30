@@ -61,6 +61,7 @@ if(LLAMA_SERVER_SMT_MTMD)
         smt/smt-onnx-graph.h
         smt/smt-vision-graph.h
         smt/smt-vision-fastvlm.cpp
+        smt/smt-vision-minicpm.cpp
         smt/smt-vision-qwen.cpp
         smt/smt-media-common.cpp
         smt/smt-media-common.h

@@ -181,6 +181,7 @@ struct server_media_embd_chunk {
     int32_t grid_ny = 0;
 
     bool use_mrope_pos = false;
+    std::vector<mtmd_decoder_pos> canvas_pos;
     std::vector<llama_token> tokens_begin;
     std::vector<llama_token> tokens_end;
 

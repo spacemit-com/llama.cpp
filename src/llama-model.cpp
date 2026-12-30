@@ -1752,7 +1752,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     hparams.rope_scaling_type_train = llama_rope_scaling_type_from_string(rope_scaling);
     GGML_ASSERT(hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED);
 
-    std::string rope_section_order("tyxz");
+    // OpenBMB's original MiniCPM-o 5.5 GGUF predates the canvas section-order key.
+    std::string rope_section_order(arch == LLM_ARCH_QWEN35MOE && name == "MiniCPM-o-5_5" ? "zyxt" : "tyxz");
     ml.get_key(LLM_KV_ROPE_SECTION_ORDER, rope_section_order, false);
     hparams.rope_section_order = llama_rope_section_order_from_string(rope_section_order);
     if (hparams.rope_section_order == LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED) {

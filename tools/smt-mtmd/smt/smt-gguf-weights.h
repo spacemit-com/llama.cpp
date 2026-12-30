@@ -34,7 +34,9 @@ class vision_weights {
         if (!ctx) {
             throw std::runtime_error("Cannot read vision GGUF: " + path);
         }
-        if (string("general.architecture") != "clip" || string("general.type") != "mmproj") {
+        const bool mmproj = has_key("general.type") ? string("general.type") == "mmproj" :
+                             string("clip.projector_type") == "minicpmo5";
+        if (string("general.architecture") != "clip" || !mmproj) {
             throw std::runtime_error("Expected a standalone vision GGUF");
         }
     }
@@ -43,6 +45,14 @@ class vision_weights {
     int64_t tensor_count() const { return gguf_get_n_tensors(ctx.get()); }
     bool has_tensor(const std::string & name) const { return gguf_find_tensor(ctx.get(), name.c_str()) >= 0; }
     bool has_key(const char * name) const { return gguf_find_key(ctx.get(), name) >= 0; }
+
+    int64_t first_dim(const std::string & name) const {
+        const auto id = gguf_find_tensor(ctx.get(), name.c_str());
+        if (id < 0) {
+            throw std::runtime_error("Missing vision GGUF tensor: " + name);
+        }
+        return gguf_get_tensor_ne(ctx.get(), id)[0];
+    }
 
     bool flag(const char * name) const {
         return gguf_get_val_bool(ctx.get(), key(name, GGUF_TYPE_BOOL));

@@ -5656,9 +5656,7 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
     }
 }
 
-// test function
-
-mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny) {
+static mtmd_image_tokens_ptr mtmd_create_canvas_layout(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny) {
     mtmd_image_preproc_out preproc_out;
     preproc_out.overview.set_size({ ov_nx, ov_ny }, true, false);
     preproc_out.grid_x = n_col;
@@ -5675,6 +5673,36 @@ mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col
     mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out),
                             has_slices ? (uint32_t) nx : (uint32_t) ov_nx,
                             has_slices ? (uint32_t) ny : (uint32_t) ov_ny);
+    return image_tokens;
+}
+
+mtmd_image_preprocessor_minicpmv::canvas mtmd_image_preprocessor_minicpmv::preprocess_canvas(const mtmd_image_u8 & img) const {
+    const auto inst = get_slice_instructions(img.get_size());
+    auto sliced = slice_image(img, inst);
+    const int stride = hparams.patch_size * hparams.n_merge;
+    const auto ov = inst.overview_size;
+    const auto grid = inst.grid_size;
+    const auto tile = inst.slices.empty() ? ov : inst.slices.front().size;
+    auto layout = mtmd_create_canvas_layout(ov.width / stride, ov.height / stride, grid.width, grid.height,
+                                            tile.width / stride, tile.height / stride);
+    canvas out;
+    out.tiles.push_back(std::move(sliced.overview));
+    for (auto & slice : sliced.slices) {
+        out.tiles.push_back(std::move(slice));
+    }
+    for (const auto & entry : layout->batch_f32.entries) {
+        out.suffixes.push_back(mtmd_suffix_rows(entry.suffix_type));
+    }
+    out.n_pos = mtmd_image_tokens_get_n_pos(layout.get());
+    out.positions.resize(layout->n_tokens());
+    for (size_t i = 0; i < out.positions.size(); ++i) {
+        out.positions[i] = mtmd_image_tokens_get_decoder_pos(layout.get(), 1, i);
+    }
+    return out;
+}
+
+mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny) {
+    auto image_tokens = mtmd_create_canvas_layout(ov_nx, ov_ny, n_col, n_row, nx, ny);
     return new mtmd_input_chunk{
         MTMD_INPUT_CHUNK_TYPE_IMAGE,
         {}, // text tokens

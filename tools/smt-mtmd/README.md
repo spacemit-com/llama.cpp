@@ -4,16 +4,31 @@ Build [llama-server with SMT](../../docs/spacemit-mtmd.md) using an ONNX Runtime
 
 ## Input and weights
 
-Both FastVLM and Qwen GGUF files produce a dynamic graph with a UINT8 RGB input of shape `[1, H, W, 3]`. The same session accepts different image sizes. The server resizes the image and the graph applies normalization. The importer ignores `input_size`, `input_width` and `input_height` in the configuration. File-based ONNX models keep their existing preprocessing, input layout and resolution settings.
+FastVLM, Qwen and MiniCPM-o GGUF files produce a dynamic graph with a UINT8 RGB input of shape `[1, H, W, 3]`. The same session accepts different image sizes. The server resizes the image and the graph applies normalization. The importer ignores `input_size`, `input_width` and `input_height` in the configuration. File-based ONNX models keep their existing preprocessing, input layout and resolution settings.
 
 | Vision GGUF | Alignment | Default token range | Visual tokens at width W and height H |
 | --- | ---: | --- | --- |
 | FastVLM-0.5B | 64 pixels | 8 to 576 | `(W / 64) * (H / 64)` |
 | Qwen3.5 and Qwen3-VL | 32 pixels | 8 to 2116 | `(W / 32) * (H / 32)` |
+| MiniCPM-o 5.5 | 56 pixels | up to 128 per tile | `(W / 56) * (H / 56)` per tile, plus separators |
 
-Use `--image-min-tokens` and `--image-max-tokens` to control the target range per image. The server uses the mtmd resize policy to fit the source aspect ratio to the model's grid, even when neither option is set. Rounding may change the token count. The maximum takes priority. Leave enough context for all images, the prompt and the reply. When passing raw RGB bytes to `encode_image_mem` for a GGUF model, supply the aligned width and height.
+For FastVLM and Qwen, use `--image-min-tokens` and `--image-max-tokens` to control the target range per image. The server uses the mtmd resize policy to fit the source aspect ratio to the model's grid, even when neither option is set. Rounding may change the token count. The maximum takes priority. Leave enough context for all images, the prompt and the reply. When passing raw RGB bytes to `encode_image_mem` for a GGUF model, supply the aligned width and height.
 
 The loader reads GGUF metadata first, then reads each tensor into an ORT initializer or a temporary buffer for a layout conversion. Large initializers use ORT-owned external data to avoid another copy into the serialized tensor representation. The importer closes the file after graph construction and releases the model after session creation. The execution provider controls packing and the lifetime of runtime weights. Combined text and vision checkpoints and quantized vision weights are unsupported.
+
+## MiniCPM-o 5.5 image input
+
+Use the text and vision files from [OpenBMB/MiniCPM-o-5_5-gguf](https://modelscope.cn/models/OpenBMB/MiniCPM-o-5_5-gguf). Run from the model directory.
+
+```sh
+llama-server -m MiniCPM-o-5_5-Q4_K_M.gguf --device SPACEMIT0 -ngl 99 \
+    --media-backend smt --mmproj vision/MiniCPM-o-5_5-vision-F16.gguf \
+    -c 4096 -np 1 -b 1024 -ub 256 -t 8 -tb 8 -fa on --jinja --reasoning off
+```
+
+The SMT importer accepts `minicpmo5` and `minicpmo5_5` projectors with two 2x2 merges and a 2048-wide output. The original OpenBMB file omits `general.type` and the four separator embeddings. The server reads the separators from the paired text model. For the original `qwen35moe` text GGUF named `MiniCPM-o-5_5`, the default RoPE section order is `zyxt`. An explicit GGUF section order takes precedence.
+
+Send standard `image_url` content parts to `/v1/chat/completions`. The mtmd MiniCPM preprocessor creates an overview and up to nine slices, using a target resolution of 448 pixels. Each tile runs through the same SMT session. The canvas positions and separators cover the full group. `--image-max-tokens` limits each tile and can reject a tile if set too low. This path supports images and text only.
 
 ## Qwen3.5 and Qwen3-VL
 

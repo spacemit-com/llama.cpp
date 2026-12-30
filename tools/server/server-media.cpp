@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
+#    include "src/llama-ext.h"
 #    include "smt-audio-wrapper.h"
 #    include "smt-tts-wrapper.h"
 #    include "smt-vision-preprocess.h"
@@ -87,6 +88,7 @@ struct server_media_context::impl {
     int32_t hidden_size = 0;
     bool use_mrope_pos = false;
     std::string architecture;
+    std::vector<float> image_separators;
     std::vector<llama_token> tok_img_beg;
     std::vector<llama_token> tok_img_end;
     std::vector<llama_token> tok_audio_beg;
@@ -415,9 +417,25 @@ static std::string server_media_write_temp_bin_file(const std::vector<uint8_t> &
 
 static server_media_embd_chunk server_media_encode_smt_image(
         server_media_context::impl & impl,
-        const std::vector<uint8_t> & data) {
+        const std::vector<uint8_t> & data, size_t image_idx) {
     if (impl.smt_vision == nullptr) {
         throw std::runtime_error("SMT vision backend is not initialized");
+    }
+
+    server_media_embd_chunk out;
+    out.type = server_media_chunk_type::image;
+    out.hidden_size = impl.hidden_size;
+    out.id = server_media_fnv_hash(data.data(), data.size());
+    const int64_t t0 = ggml_time_us();
+    if (!impl.image_separators.empty()) {
+        const auto prefix = "<image_id>" + std::to_string(image_idx) + "</image_id><image>";
+        out.tokens_begin = common_tokenize(impl.vocab, prefix, false, true);
+        out.embd = impl.smt_vision->encode_minicpm(data, impl.image_separators, out.canvas_pos, out.n_pos);
+        out.t_encode_ms = (ggml_time_us() - t0) / 1e3;
+        out.n_tokens = (int32_t) (out.tokens_begin.size() + out.canvas_pos.size());
+        out.n_pos += (int32_t) out.tokens_begin.size();
+        out.id = prefix + out.id;
+        return out;
     }
 
     auto preproc = smt_vision_preprocess_if_image(
@@ -427,15 +445,9 @@ static server_media_embd_chunk server_media_encode_smt_image(
             impl.smt_vision->input_height(),
             &impl.smt_vision->preprocess_config());
     const auto & smt_input = preproc.was_image ? preproc.tensor_bytes : data;
-
-    server_media_embd_chunk out;
-    out.type = server_media_chunk_type::image;
-    out.hidden_size = impl.hidden_size;
     out.use_mrope_pos = impl.use_mrope_pos;
     out.tokens_begin = impl.tok_img_beg;
     out.tokens_end = impl.tok_img_end;
-
-    const int64_t t0 = ggml_time_us();
     out.embd = impl.smt_vision->encode_image_mem(smt_input.data(), smt_input.size(), preproc.target_w, preproc.target_h);
     out.t_encode_ms = (ggml_time_us() - t0) / 1e3;
 
@@ -460,7 +472,6 @@ static server_media_embd_chunk server_media_encode_smt_image(
     out.n_pos = (int32_t) out.tokens_begin.size() + n_pos_img + (int32_t) out.tokens_end.size();
     out.grid_nx = grid.first;
     out.grid_ny = grid.second;
-    out.id = server_media_fnv_hash(data.data(), data.size());
 
     return out;
 }
@@ -506,11 +517,11 @@ static server_media_embd_chunk server_media_encode_smt_audio(
 
 static server_media_embd_chunk server_media_encode_smt_media(
         server_media_context::impl & impl,
-        const std::vector<uint8_t> & data) {
+        const std::vector<uint8_t> & data, size_t image_idx) {
     if (server_media_looks_like_audio_file(data)) {
         return server_media_encode_smt_audio(impl, data);
     }
-    return server_media_encode_smt_image(impl, data);
+    return server_media_encode_smt_image(impl, data, image_idx);
 }
 
 static int server_media_decode_tokens(
@@ -524,133 +535,59 @@ static int server_media_decode_tokens(
         return 0;
     }
 
-    llama_batch batch = llama_batch_init(n_batch, 0, 1);
-    size_t i = 0;
-    while (i < tokens.size()) {
-        batch.n_tokens = 0;
-        for (; i < tokens.size() && batch.n_tokens < n_batch; ++i) {
-            const int32_t j = batch.n_tokens;
-            batch.token[j] = tokens[i];
-            batch.pos[j] = n_past + j;
-            batch.n_seq_id[j] = 1;
-            batch.seq_id[j][0] = seq_id;
-            batch.logits[j] = false;
-            batch.n_tokens++;
+    common_batch batch(lctx);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        batch.add(tokens[i], n_past++, seq_id, logits_last && i + 1 == tokens.size());
+        if (batch.size() == n_batch || i + 1 == tokens.size()) {
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return 1;
+            }
+            batch.clear();
         }
-
-        if (logits_last && i == tokens.size()) {
-            batch.logits[batch.n_tokens - 1] = true;
-        }
-
-        if (llama_decode(lctx, batch) != 0) {
-            llama_batch_free(batch);
-            return 1;
-        }
-        n_past += batch.n_tokens;
     }
-
-    llama_batch_free(batch);
     return 0;
 }
 
 static int server_media_decode_embd(
         llama_context * lctx,
-        const float * embd,
-        int32_t n_tokens,
-        int32_t n_embd,
+        const server_media_embd_chunk & chunk,
         llama_pos & n_past,
         int32_t seq_id,
         int32_t n_batch,
-        bool logits_last,
-        bool use_mrope_pos,
-        int32_t nx,
-        int32_t ny) {
-    const int n_pos_per_embd = use_mrope_pos ? 4 : 1;
-
-    std::vector<llama_pos> pos((size_t) n_tokens * n_pos_per_embd);
-    std::vector<int32_t> n_seq_id(n_tokens);
-    std::vector<llama_seq_id> seq_id_0(n_tokens);
-    std::vector<llama_seq_id *> seq_ids(n_tokens);
-    std::vector<int8_t> logits(n_tokens, 0);
-
-    for (int i = 0; i < n_tokens; ++i) {
-        seq_id_0[i] = seq_id;
-        seq_ids[i] = &seq_id_0[i];
+        bool logits_last) {
+    const size_t width = chunk.hidden_size;
+    const int32_t n = (int32_t) (chunk.embd.size() / width);
+    const int32_t nx = chunk.grid_nx;
+    const bool grid = nx > 0 && (int64_t) nx * chunk.grid_ny == n;
+    if (!chunk.canvas_pos.empty() && chunk.canvas_pos.size() != (size_t) n) {
+        return 1;
     }
-
-    if (use_mrope_pos) {
-        if (nx > 0 && ny > 0 && nx * ny == n_tokens) {
-            for (int y = 0; y < ny; ++y) {
-                for (int x = 0; x < nx; ++x) {
-                    const int i = y * nx + x;
-                    pos[(size_t) i] = n_past;
-                    pos[(size_t) i + n_tokens] = n_past + y;
-                    pos[(size_t) i + 2 * n_tokens] = n_past + x;
-                    pos[(size_t) i + 3 * n_tokens] = 0;
-                }
-            }
-        } else {
-            for (int i = 0; i < n_tokens; ++i) {
-                pos[(size_t) i] = n_past + i;
-                pos[(size_t) i + n_tokens] = n_past + i;
-                pos[(size_t) i + 2 * n_tokens] = n_past + i;
-                pos[(size_t) i + 3 * n_tokens] = 0;
-            }
+    common_batch batch(lctx);
+    for (int32_t i = 0; i < n; ++i) {
+        const llama_pos p = n_past + i;
+        llama_pos pos[] = {p, p, p, 0};
+        if (!chunk.canvas_pos.empty()) {
+            // Canvas coordinates are relative to the preceding <image> token.
+            const llama_pos origin = n_past - 1;
+            const auto & rel = chunk.canvas_pos[i];
+            pos[0] = origin + rel.t;
+            pos[1] = origin + rel.y;
+            pos[2] = origin + rel.x;
+            pos[3] = origin + rel.z;
+        } else if (chunk.use_mrope_pos && grid) {
+            pos[0] = n_past;
+            pos[1] = n_past + i / nx;
+            pos[2] = n_past + i % nx;
         }
-    } else {
-        for (int i = 0; i < n_tokens; ++i) {
-            pos[(size_t) i] = n_past + i;
+        batch.add_embd({chunk.embd.data() + i * width, 1, width}, pos, seq_id, logits_last && i + 1 == n);
+        if (batch.size() == n_batch || i + 1 == n) {
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return 1;
+            }
+            batch.clear();
         }
     }
-
-    int processed = 0;
-    while (processed < n_tokens) {
-        const int batch_size = std::min(n_batch, n_tokens - processed);
-        const bool is_last_batch = processed + batch_size >= n_tokens;
-
-        for (int i = 0; i < batch_size; ++i) {
-            if (!use_mrope_pos) {
-                pos[processed + i] = n_past + processed + i;
-            }
-            n_seq_id[processed + i] = 1;
-            logits[processed + i] = (logits_last && is_last_batch && i == batch_size - 1);
-        }
-
-        llama_pos * pos_ptr = nullptr;
-        std::vector<llama_pos> pos_view;
-        if (use_mrope_pos) {
-            pos_view.reserve((size_t) batch_size * n_pos_per_embd);
-            for (int d = 0; d < n_pos_per_embd; ++d) {
-                const size_t src_idx = (size_t) d * n_tokens + processed;
-                pos_view.insert(pos_view.end(), pos.data() + src_idx, pos.data() + src_idx + batch_size);
-            }
-            pos_ptr = pos_view.data();
-        } else {
-            pos_ptr = pos.data() + processed;
-        }
-
-        llama_batch batch = {
-            /* n_tokens  */ batch_size,
-            /* token     */ nullptr,
-            /* embd      */ const_cast<float *>(embd + (size_t) processed * n_embd),
-            /* pos       */ pos_ptr,
-            /* n_seq_id  */ n_seq_id.data() + processed,
-            /* seq_id    */ seq_ids.data() + processed,
-            /* logits    */ logits.data() + processed,
-        };
-
-        if (llama_decode(lctx, batch) != 0) {
-            return 1;
-        }
-        processed += batch_size;
-    }
-
-    if (use_mrope_pos) {
-        n_past += std::max(nx, ny);
-    } else {
-        n_past += n_tokens;
-    }
-
+    n_past += chunk.n_pos - (int32_t) (chunk.tokens_begin.size() + chunk.tokens_end.size());
     return 0;
 }
 #endif
@@ -826,6 +763,31 @@ std::unique_ptr<server_media_context> server_media_context::init(
                     ") does not match model embedding size (" + std::to_string(model_n_embd) + ")");
         }
 
+        if (primary_architecture == "MiniCPMO" && ctx->pimpl->smt_vision && ctx->pimpl->smt_vision->preprocess_config().image_stride > 0) {
+            const auto rope = llama_model_rope_type(model);
+            if ((rope != LLAMA_ROPE_TYPE_MROPE && rope != LLAMA_ROPE_TYPE_IMROPE) || llama_model_n_embd(model) != model_n_embd) {
+                throw std::runtime_error("MiniCPM-o requires a compatible M-RoPE text model");
+            }
+            for (const char * marker : {"<image_id>", "</image_id>", "<image>"}) {
+                if (server_media_tokenize_exact_special(vocab, marker).empty()) {
+                    throw std::runtime_error(std::string("Missing MiniCPM-o token: ") + marker);
+                }
+            }
+            llama_tokens ids;
+            for (const char * marker : {"</image>", "<slice>", "</slice>", "\n"}) {
+                const auto token = server_media_tokenize_exact_special(vocab, marker);
+                if (token.empty()) {
+                    throw std::runtime_error(std::string("Missing MiniCPM-o token: ") + marker);
+                }
+                ids.push_back(token[0]);
+            }
+            auto & rows = ctx->pimpl->image_separators;
+            rows.resize(ids.size() * model_n_embd);
+            if (llama_model_get_tok_embd_rows(model, ids.data(), (uint32_t) ids.size(), rows.data()) != rows.size()) {
+                throw std::runtime_error("Cannot read MiniCPM-o separator embeddings");
+            }
+        }
+
         GGML_UNUSED(ctx_llama);
         SRV_INF("media backend '%s' worker thread id = %zu\n", ctx->backend_name(),
                 std::hash<std::thread::id>{}(ctx->pimpl->worker->thread_id()));
@@ -867,7 +829,7 @@ static server_tokens server_media_process_smt_prompt(
                     throw std::invalid_argument("Missing media input for prompt marker");
                 }
                 auto chunk = ctx.worker->invoke("smt_encode_media", [&]() {
-                    return server_media_encode_smt_media(ctx, files[media_idx]);
+                    return server_media_encode_smt_media(ctx, files[media_idx], media_idx);
                 });
                 out.push_back(chunk);
                 ++media_idx;
@@ -994,7 +956,6 @@ int32_t server_media_context::decode_embd_chunk(
     if (chunk.hidden_size <= 0 || chunk.embd.empty() || chunk.embd.size() % (size_t) chunk.hidden_size != 0) {
         return -1;
     }
-    const int32_t n_embd_tokens = (int32_t) (chunk.embd.size() / (size_t) chunk.hidden_size);
 
     if (!chunk.tokens_begin.empty()) {
         if (server_media_decode_tokens(lctx, chunk.tokens_begin, n_past, seq_id, n_batch, false) != 0) {
@@ -1003,18 +964,7 @@ int32_t server_media_context::decode_embd_chunk(
     }
 
     const bool logits_on_embd = logits_last && chunk.tokens_end.empty();
-    if (server_media_decode_embd(
-                lctx,
-                chunk.embd.data(),
-                n_embd_tokens,
-                chunk.hidden_size,
-                n_past,
-                seq_id,
-                n_batch,
-                logits_on_embd,
-                chunk.use_mrope_pos,
-                chunk.grid_nx,
-                chunk.grid_ny) != 0) {
+    if (server_media_decode_embd(lctx, chunk, n_past, seq_id, n_batch, logits_on_embd) != 0) {
         return -1;
     }
 
