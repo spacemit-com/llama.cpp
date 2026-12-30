@@ -1,6 +1,6 @@
 #pragma once
 
-#if defined(RISCV64_SPACEMIT_IME2)
+#if defined(RISCV64_SPACEMIT_IME1) || defined(RISCV64_SPACEMIT_IME2)
 
 #include "ime_kernels.h"
 
@@ -12,6 +12,11 @@
 #include <type_traits>
 
 namespace spacemit_kernels::kernel_entry::gemm {
+
+enum class arch { IME1, IME2 };
+
+// Weight and activation widths after packing. W8A8 uses INT8, W16A16 uses FP16.
+enum class compute_type { W4A4, W4A8, W8A8, W16A16 };
 
 template <typename T> using row_major_view = mlir::speir::PackedPtr<T, mlir::speir::Tile2D<1, 1>>;
 template <typename T> using tile_8x8_view = mlir::speir::PackedPtr<T, mlir::speir::Tile2D<8, 8>>;
@@ -65,8 +70,10 @@ template <size_t K, size_t N> struct gemm_block_layout {
     static constexpr size_t block_n   = N;
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
 template <> struct gemm_traits<q41_block> : gemm_block_layout<32, 32> {};
 template <> struct gemm_traits<q51_block> : gemm_block_layout<32, 32> {};
+#endif
 
 template <typename Block>
 inline constexpr bool is_gemm_weight_v = gemm_traits<Block>::supported || std::is_same_v<Block, _Float16>;
@@ -79,6 +86,7 @@ template <typename Block> struct gemm_weight {
     bool          standalone;  // Contiguous 2D weight, not a view.
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
 template <> struct gemm_weight<q41_block> {
     const q41_block *   data;
     bool                standalone;
@@ -87,6 +95,7 @@ template <> struct gemm_weight<q41_block> {
     gemm_weight(const q41_block * data, bool standalone, q41_zero_point_mode mode) :
         data(data), standalone(standalone), mode(mode) {}
 };
+#endif
 
 struct gemm_im2col_3x3 {
     row_major_view<const float> image;
@@ -131,14 +140,26 @@ struct quant_support {
         is_gemm_view_v<View, float> || is_gemm_view_v<View, _Float16>;
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
 template <> struct support<q41_block> : quant_support {};
 template <> struct support<q51_block> : quant_support {};
+#endif
 
 template <> struct support<_Float16> {
     static constexpr bool available = true;
     using input_view = row_major_view<const _Float16>;
     template <typename View> static constexpr bool supports_output = std::is_same_v<View, row_major_view<float>>;
 };
+
+template <arch Arch, compute_type Compute, typename Block>
+inline constexpr bool has_kernel = false;
+
+#if defined(RISCV64_SPACEMIT_IME2)
+template <> inline constexpr bool has_kernel<arch::IME2, compute_type::W8A8, q41_block>    = true;
+template <> inline constexpr bool has_kernel<arch::IME2, compute_type::W8A8, q51_block>    = true;
+template <> inline constexpr bool has_kernel<arch::IME2, compute_type::W16A16, q41_block>  = true;
+template <> inline constexpr bool has_kernel<arch::IME2, compute_type::W16A16, _Float16>   = true;
+#endif
 
 template <typename Block, typename Input, typename Output>
 constexpr bool check_support() {
@@ -171,49 +192,58 @@ struct gemm_problem {
     Epilogue            epilogue{};
 };
 
+namespace detail {
+
+template <arch Arch, compute_type Compute, typename Problem>
+bool execute(const Problem & problem, gemm_context & ctx);
+
+#if defined(RISCV64_SPACEMIT_IME2)
+inline bool use_small_m(gemm_shape shape, bool is_2d) {
+    return shape.m == 1 || (is_2d && shape.m >= 2 && shape.m <= 4);
+}
+
+template <typename View, typename E>
+bool execute_small_m(const gemm_problem<row_major_view<const float>, q41_block, View, E> & problem, gemm_context & ctx);
+#endif
+
+}  // namespace detail
+
+// An explicit request never changes precision. All workers must use the same problem and scratch sizes.
+// On failure the output is untouched, so the caller may retry with a different implementation.
+template <arch Arch, compute_type Compute, typename A, typename B, typename C, typename E>
+bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx) {
+    static_assert(detail::has_kernel<Arch, Compute, B>, "Unsupported GEMM architecture, compute type or weight format");
+    return detail::execute<Arch, Compute>(problem, ctx);
+}
+
+#if defined(RISCV64_SPACEMIT_IME2)
+// Automatic precision and fallback are selected by the IME adapter.
+template <typename A, typename B, typename C, typename E>
+bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx);
+
+// Q8_0 completes whole row groups in private TCM. The shared path consumes any remaining rows.
+struct q8_ime2_result {
+    int64_t completed_rows;
+    int64_t staged_n_cols;
+    bool    direct_decode;
+    bool    overlap_first;
+    bool    overlap_tail;
+};
+
+q8_ime2_result gemm_q8_ime2(gemm_shape shape, const float * input, const uint8_t * weight, float * output,
+                            int64_t row_stride_a, int64_t row_stride_b, const gemm_context & ctx);
+
 size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads);
 size_t gemm_f16_ffn_workspace(gemm_shape shape);
 size_t dense_f16_workspace(int n_threads, size_t m, size_t k);
 
 bool gemm_dispatch_ffn(const gemm_problem<row_major_view<const float>, q41_block, row_major_view<float>> (&problems)[2],
                        gemm_context & ctx, bool trace);
-
-namespace detail {
-
-struct epilogue_params {
-    bool                                            silu = false;
-    const gemm_input<row_major_view<const float>> * up   = nullptr;
-    const epilogue_rmsnorm *                        norm = nullptr;
-};
-
-template <typename A, typename B, typename C>
-bool dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, epilogue_params params);
-
-}  // namespace detail
-
-// All workers use the same problem and scratch sizes. Per-worker TCM must be disjoint from all operands.
-// False means the caller can fall back without restoring the output.
-template <typename A, typename B, typename C, typename E>
-bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx) {
-    if constexpr (std::is_same_v<E, epilogue_none>) {
-        return detail::dispatch(problem, ctx, {});
-    } else {
-        detail::epilogue_params params;
-        if constexpr (std::is_same_v<E, epilogue_rmsnorm>) {
-            params.norm = &problem.epilogue;
-        } else {
-            params.silu = true;
-            if constexpr (is_swiglu_v<E>) {
-                params.up = &problem.epilogue.up;
-            }
-        }
-        return detail::dispatch<A, B, C>({ problem.shape, problem.input, problem.weight, problem.output }, ctx, params);
-    }
-}
+#endif
 
 }  // namespace spacemit_kernels::kernel_entry::gemm
 
 namespace spacemit_kernels {
 namespace kernel = kernel_entry::gemm;
 }
-#endif  // RISCV64_SPACEMIT_IME2
+#endif  // RISCV64_SPACEMIT_IME1 || RISCV64_SPACEMIT_IME2
