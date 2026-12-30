@@ -5602,9 +5602,36 @@ void forward_glu_geglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     }
 }
 
-template <typename T>
-static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
-    const ggml_tensor * src0         = op->src[0];
+// The IME2 matcher limits a head to one F32 m8 vector. Keep the weighted
+// row local to this worker and reuse the ordinary RoPE position/YaRN logic.
+static inline void norm_mul_row_f32(const float * x, const float * w, float * y, int n, float eps) {
+    // Match the reduction width used by forward_rms_norm_mul_f32.
+    if (n == 128) {
+        const size_t vl = __riscv_vsetvl_e32m4(n);
+        const auto v = __riscv_vle32_v_f32m4(x, vl);
+        const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+        const auto sum = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), zero, vl);
+        const float scale = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / n + eps);
+        const auto weighted = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, scale, vl),
+                                                    __riscv_vle32_v_f32m4(w, vl), vl);
+        __riscv_vse32_v_f32m4(y, weighted, vl);
+        return;
+    }
+    const size_t vl = __riscv_vsetvl_e32m8(n);
+    const auto v = __riscv_vle32_v_f32m8(x, vl);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    const auto sum = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(v, v, vl), zero, vl);
+    const float scale = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / n + eps);
+    const auto weighted = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(v, scale, vl),
+                                                __riscv_vle32_v_f32m8(w, vl), vl);
+    __riscv_vse32_v_f32m8(y, weighted, vl);
+}
+
+template <typename T, bool fuse_norm = false>
+static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op,
+                              const ggml_tensor * rms = nullptr, const float * weight = nullptr,
+                              _Float16 * dense_k = nullptr, _Float16 * packed_k = nullptr, int64_t padded_tokens = 0) {
+    const ggml_tensor * src0         = fuse_norm ? rms->src[0] : op->src[0];
     const ggml_tensor * src1         = op->src[1];
     const ggml_tensor * src2         = op->src[2];
     const float *       freq_factors = src2 ? (const float *) src2->data : nullptr;
@@ -5656,8 +5683,12 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         mode == GGML_ROPE_TYPE_NEOX && op->ne[0] <= 128 &&
         src0->nb[0] == sizeof(float);
     float legacy_cache[512];
-    float * cache = legacy_small_f32 ? legacy_cache : nullptr;
-    if (!legacy_small_f32) {
+    float * cache = (fuse_norm || legacy_small_f32) ? legacy_cache : nullptr;
+    float eps = 0.0f;
+    if constexpr (fuse_norm) {
+        memcpy(&eps, rms->op_params, sizeof(eps));
+    }
+    if (!cache) {
         GGML_ASSERT(ctx.workspace_size >= (size_t) ctx.nth * (size_t) (op->ne[0] + ggml::spacemit::cache_line_size_f32) * sizeof(float));
         cache = (float *) ctx.workspace +
                 ctx.ith * (op->ne[0] + ggml::spacemit::cache_line_size_f32);
@@ -5749,6 +5780,42 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const T * src = (const T *) ((const char *) src0->data + i3 * src0->nb[3] + i2 * src0->nb[2] + i1 * src0->nb[1]);
         T * dst_row   = (T *) ((char *) op->data + i3 * op->nb[3] + i2 * op->nb[2] + i1 * op->nb[1]);
 
+        // Each (head, token) owns one row in the dense cache and one
+        // eight-element lane per K8 group in a 32-row IME2 panel.
+        auto store_k = [&] {
+            if constexpr (fuse_norm) {
+                if (packed_k) {
+                    const int64_t d = op->ne[0];
+                    const int64_t off = (i1 * padded_tokens + i2 / 32 * 32) * d + i2 % 32 * 8;
+                    fa_pack_f32_k8(packed_k + off, dense_k + ir * d, reinterpret_cast<const char *>(dst_row),
+                                   0, 0, 1, d, 32, 1.0f);
+                }
+            }
+        };
+        float normalized[256];
+        if constexpr (fuse_norm) {
+            norm_mul_row_f32(src, weight, normalized, op->ne[0], eps);
+            src = normalized;
+            if (legacy_small_f32) {
+                // The small NEOX path contracts x0 * c - (x1 * s) and
+                // x0 * s + (x1 * c). Preserve that rounding in the vector path.
+                const int half = n_dims / 2;
+                const size_t vl = __riscv_vsetvl_e32m2(half);
+                const auto cs = __riscv_vlseg2e32_v_f32m2x2(cache, vl);
+                const auto c = __riscv_vget_v_f32m2x2_f32m2(cs, 0);
+                const auto s = __riscv_vget_v_f32m2x2_f32m2(cs, 1);
+                const auto x0 = __riscv_vle32_v_f32m2(src, vl);
+                const auto x1 = __riscv_vle32_v_f32m2(src + half, vl);
+                const auto y0 = __riscv_vfmsac_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, s, vl), x0, c, vl);
+                const auto y1 = __riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, c, vl), x0, s, vl);
+                __riscv_vse32_v_f32m2(dst_row, y0, vl);
+                __riscv_vse32_v_f32m2(dst_row + half, y1, vl);
+                std::copy(src + n_dims, src + op->ne[0], dst_row + n_dims);
+                store_k();
+                continue;
+            }
+        }
+
         if (legacy_small_f32) {
             // Preserve the original low-dimensional F32 NEOX implementation.
             const int offset = n_dims / 2;
@@ -5805,7 +5872,15 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         for (int64_t i0 = n_dims; i0 < op->ne[0]; ++i0) {
             dst_row[i0] = src[i0];
         }
+        store_k();
     }
+}
+
+void forward_rms_norm_mul_rope_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms,
+                                   const ggml_tensor * mul, ggml_tensor * rope,
+                                   _Float16 * dense_k, _Float16 * packed_k, int64_t padded_tokens) {
+    const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    forward_rope_impl<float, true>(ctx, rope, rms, static_cast<const float *>(w->data), dense_k, packed_k, padded_tokens);
 }
 
 void forward_rope(ggml::spacemit::context & ctx, ggml_tensor * op) {

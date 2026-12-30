@@ -802,6 +802,59 @@ static int add_streams_end(const ggml_cgraph * graph, int start) {
     return i;
 }
 
+// SET_ROWS sees [heads * depth, slots], while attention sees a permuted
+// [depth, slots, heads] view. Require the same origin and both exact strides.
+static bool fa_store_matches(const ggml_tensor * store, const ggml_tensor * view, int64_t tokens) {
+    const ggml_tensor * rows = store->src[0];
+    const ggml_tensor * idx  = store->src[1];
+    return store->type == GGML_TYPE_F16 && ggml_is_matrix(store) && ggml_is_contiguous(store) &&
+           rows->type == GGML_TYPE_F32 && ggml_is_matrix(rows) && rows->nb[0] == sizeof(float) &&
+           rows->ne[0] == store->ne[0] && rows->ne[1] == tokens && idx->type == GGML_TYPE_I64 &&
+           ggml_is_vector(idx) && ggml_is_contiguous(idx) && idx->ne[0] == tokens &&
+           view->data == store->data && view->ne[0] * view->ne[2] == store->ne[0] &&
+           view->ne[1] <= store->ne[1] && view->ne[1] >= tokens && view->nb[1] == store->nb[1] &&
+           view->nb[2] == view->ne[0] * sizeof(ggml_fp16_t);
+}
+
+static bool fa_stores_fusable(const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * fa) {
+    if (!ggml_spacemit_fa_prepack_supported(fa) || !fa_store_matches(k, fa->src[1], fa->src[0]->ne[1]) ||
+        !fa_store_matches(v, fa->src[2], fa->src[0]->ne[1]) || tensor_data_overlaps(k, v)) {
+        return false;
+    }
+    // The two updates will execute in parallel. Neither may clobber the
+    // other's source or the indices being checked by the other workers.
+    for (const auto * dst : { k, v }) {
+        for (const auto * src : { k->src[0], k->src[1], v->src[0], v->src[1] }) {
+            if (tensor_data_overlaps(dst, src)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Only fold the immediately preceding producer: the allocator may recycle
+// its inputs as soon as the next compute node starts.
+static bool fa_k_producer(const spacemit_opnode & prev, const ggml_tensor * k, const ggml_tensor * v,
+                          const ggml_tensor * view) {
+    if (prev.opcode != SPACEMIT_OP_RMS_NORM_MUL_ROPE) {
+        return false;
+    }
+    const ggml_tensor * rot = prev.dst();
+    if (k->src[0]->view_src != rot || k->src[0]->data != rot->data || !ggml_is_contiguous(k->src[0]) ||
+        rot->ne[0] != view->ne[0] || rot->ne[1] != view->ne[2] || rot->ne[2] != k->src[0]->ne[1] ||
+        rot->ne[3] != 1 || tensor_data_overlaps(rot, v->src[0]) ||
+        tensor_data_overlaps(rot, k->src[1]) || tensor_data_overlaps(rot, v->src[1])) {
+        return false;
+    }
+    for (const auto * src : prev.get_inputs()) {
+        if (tensor_data_overlaps(k, src) || tensor_data_overlaps(v, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * n = graph->nodes[i];
 
@@ -855,13 +908,51 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
         }
     }
 
-    // Pattern 1: RMS_NORM + MUL
+    if (n->op == GGML_OP_SET_ROWS && next_node && next_node->op == GGML_OP_SET_ROWS) {
+        const int end = next_compute_index(graph, next_idx);
+        if (end >= 0 && graph->nodes[end]->op == GGML_OP_FLASH_ATTN_EXT &&
+            fa_stores_fusable(n, next_node, graph->nodes[end])) {
+            // Keep FA as the primary node so its normal workspace sizing applies.
+            ggml_tensor * fa = graph->nodes[end];
+            spacemit_opnode attention(fa, {n, next_node}, SPACEMIT_OP_SET_ROWS_FA, {n, next_node});
+            if (!nodes.empty() && fa_k_producer(nodes.back(), n, next_node, fa->src[1])) {
+                const auto & prev = nodes.back();
+                attention.add_fused(prev.node);
+                attention.add_fused(prev.fused[0]);
+                attention.add_fused(prev.fused[1], true);
+                nodes.pop_back();
+            }
+            nodes.push_back(std::move(attention));
+            i = end;
+            return true;
+        }
+    }
+
+    // Pattern 1: RMS_NORM + MUL, optionally followed by RoPE.
     if (n->op == GGML_OP_RMS_NORM && next_node && next_node->op == GGML_OP_MUL) {
         const int          idxs[2] = { i, next_idx };
         const enum ggml_op ops[2]  = { GGML_OP_RMS_NORM, GGML_OP_MUL };
         if (ggml_can_fuse_ext(graph, idxs, ops, 2) && rms_norm_mul_fusable(n, next_node)) {
-            spacemit_opnode node(n, {}, SPACEMIT_OP_RMS_NORM_MUL);
-            node.add_fused(next_node);
+            const int rot_idx = next_compute_index(graph, next_idx);
+            const int chain[] = { i, next_idx, rot_idx };
+            const ggml_op pattern[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+            if (rot_idx >= 0 && global_spine_env_info.use_ime2 && global_spine_env_info.vlen == 128 &&
+                ggml_can_fuse_ext(graph, chain, pattern, 3)) {
+                ggml_tensor * rot = graph->nodes[rot_idx];
+                const ggml_tensor * x = n->src[0];
+                const ggml_tensor * w = next_node->src[0] == n ? next_node->src[1] : next_node->src[0];
+                // The allocator may reuse the input for the final result. Only exact
+                // row-for-row reuse is safe when skipping both intermediate stores.
+                if (rot->src[0] == next_node && rot->type == GGML_TYPE_F32 && !rot->view_src &&
+                    (rot->ne[0] == 128 || rot->ne[0] == 256) && rot->ne[2] > 1 &&
+                    ggml_is_vector(w) && ggml_is_contiguous(rot) && !tensor_data_overlaps(rot, w) &&
+                    (!tensor_data_overlaps(rot, x) || (rot->data == x->data && ggml_is_contiguous(x)))) {
+                    nodes.emplace_back(n, std::vector<ggml_tensor *>{next_node, rot}, SPACEMIT_OP_RMS_NORM_MUL_ROPE);
+                    i = rot_idx;
+                    return true;
+                }
+            }
+            spacemit_opnode node(n, {next_node}, SPACEMIT_OP_RMS_NORM_MUL);
             int gate_idx;
             const int end = gated_rms_end(graph, next_idx, gate_idx);
             if (end >= 0) {

@@ -2531,6 +2531,11 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             case SPACEMIT_OP_GATED_RMS:
                 spacemit_kernels::rvv::forward_gated_rms_f32(ctx, node.node, node.fused[0], node.fused[1], node.fused[2]);
                 return true;
+            case SPACEMIT_OP_SET_ROWS_FA:
+                return forward_flash_attn_ext_f16(ctx, node.node, &node);
+            case SPACEMIT_OP_RMS_NORM_MUL_ROPE:
+                spacemit_kernels::rvv::forward_rms_norm_mul_rope_f32(ctx, node.node, node.fused[0], node.fused[1]);
+                return true;
             case SPACEMIT_OP_RMS_NORM_MUL:
                 // out = rms_norm(x) * w in one pass; node.node = RMS_NORM, node.fused[0] = MUL
                 spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, node.node, node.fused[0]);
@@ -2540,7 +2545,8 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         }
     }
 
-    bool forward_flash_attn_ext_f16(ggml::spacemit::context & ctx, ggml_tensor * dst) const {
+    bool forward_flash_attn_ext_f16(ggml::spacemit::context & ctx, ggml_tensor * dst,
+                                    const spacemit_opnode * stores = nullptr) const {
         const ggml_tensor * q = dst->src[0];
         const ggml_tensor * k = dst->src[1];
         const ggml_tensor * v = dst->src[2];
@@ -2605,7 +2611,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
         if (use_tiled) {
 #if defined(RISCV64_SPACEMIT_IME2)
             if (vlenb == 128 && flash_attn_ext_f16_tiled_use_ime2(DK, DV)) {
-                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1);
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_ime2(ctx, dst, ir0, ir1, stores);
                 return true;
             }
 #endif
@@ -4487,6 +4493,20 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
     }
 
     return std::max(nbytes, ggml_nbytes(tensor));
+}
+
+bool ggml_spacemit_fa_prepack_supported(const ggml_tensor * fa) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    using namespace ggml::cpu::riscv64_spacemit;
+    return global_spine_env_info.vlen == 128 &&
+           flash_attn_ext_f16_tiled_use_ime2(fa->src[1]->ne[0], fa->src[2]->ne[0]) &&
+           (fa->op_params[3] == GGML_PREC_F32 || fa->op_params[3] == GGML_PREC_UNDEFINED) &&
+           spacemit_kernels::ime2::flash_attn_ext_f16_prepack_supported(fa) &&
+           (fa->src[0]->ne[0] == 128 || fa->src[0]->ne[0] == 256) && fa->src[0]->ne[1] % ggml_fa_tile_config::KV == 0;
+#else
+    GGML_UNUSED(fa);
+    return false;
+#endif
 }
 
 bool ggml_spacemit_conv2d_im2col_fusable(const ggml_tensor * mm) {

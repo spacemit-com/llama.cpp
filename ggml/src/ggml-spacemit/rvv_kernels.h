@@ -290,6 +290,280 @@ inline void rvv_pack_scaled_f32_as_f32(void *       dst,
     }
 }
 
+inline int rvv_fa_mask_active_f16(const _Float16 * row, int64_t n, float scale) {
+    if (n <= 0) {
+        return 0;
+    }
+
+    // Negative infinity stays negative infinity for any finite positive scale.
+    // With scale <= 1 no finite FP16 value can underflow to -inf, so raw FP16
+    // classification is exact. Load each row contiguously once so the later
+    // fused mask add hits the same cache lines instead of chasing tail words.
+    if (scale > 0.0f && scale <= 1.0f) {
+        const uint16_t * bits = reinterpret_cast<const uint16_t *>(row);
+        int active = 0;
+        for (int64_t off = 0; off < n;) {
+            const size_t vl = __riscv_vsetvl_e16m2(n - off);
+            const vuint16m2_t m16 = __riscv_vle16_v_u16m2(bits + off, vl);
+            const vbool8_t valid = __riscv_vmsne_vx_u16m2_b8(m16, 0xfc00u, vl);
+            const size_t valid_count = __riscv_vcpop_m_b8(valid, vl);
+            if (valid_count == vl && off + (int64_t) vl == n) {
+                return (int) n;
+            }
+            if (valid_count != 0) {
+                const auto indices = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), 1, vl);
+                const auto selected = __riscv_vmerge_vvm_u32m4(__riscv_vmv_v_x_u32m4(0, vl), indices, valid, vl);
+                const auto last_v = __riscv_vredmaxu_vs_u32m4_u32m1(selected, __riscv_vmv_v_x_u32m1(0, 1), vl);
+                active = (int) std::max<int64_t>(active, off + __riscv_vmv_x_s_u32m1_u32(last_v));
+            }
+            off += (int64_t) vl;
+        }
+        return active;
+    }
+
+    if ((float) row[n - 1] * scale != -INFINITY) {
+        return (int) n;
+    }
+    int active = 0;
+    for (int64_t off = 0; off < n;) {
+        const size_t vl = __riscv_vsetvl_e16m2(n - off);
+        const vfloat16m2_t m16 = __riscv_vle16_v_f16m2(row + off, vl);
+        vfloat32m4_t m32 = __riscv_vfwcvt_f_f_v_f32m4(m16, vl);
+        m32 = __riscv_vfmul_vf_f32m4(m32, scale, vl);
+        const vbool8_t valid = __riscv_vmfne_vf_f32m4_b8(m32, -INFINITY, vl);
+        if (__riscv_vcpop_m_b8(valid, vl) != 0) {
+            const auto indices = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), 1, vl);
+            const auto selected = __riscv_vmerge_vvm_u32m4(__riscv_vmv_v_x_u32m4(0, vl), indices, valid, vl);
+            const auto last_v = __riscv_vredmaxu_vs_u32m4_u32m1(selected, __riscv_vmv_v_x_u32m1(0, 1), vl);
+            active = (int) std::max<int64_t>(active, off + __riscv_vmv_x_s_u32m1_u32(last_v));
+        }
+        off += (int64_t) vl;
+    }
+    return active;
+}
+
+inline int rvv_fa_mask_active_from_pred(vbool8_t valid, size_t vl, size_t valid_count) {
+    if (valid_count == 0) {
+        return 0;
+    }
+    if (valid_count == vl) {
+        return (int) vl;
+    }
+    const auto indices = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), 1, vl);
+    const auto selected = __riscv_vmerge_vvm_u32m4(__riscv_vmv_v_x_u32m4(0, vl), indices, valid, vl);
+    const auto last_v = __riscv_vredmaxu_vs_u32m4_u32m1(selected, __riscv_vmv_v_x_u32m1(0, 1), vl);
+    return (int) __riscv_vmv_x_s_u32m1_u32(last_v);
+}
+
+inline void rvv_fa_mask_active_f16_x4(int * out,
+                                      const uint16_t * row,
+                                      int64_t row_stride_bytes,
+                                      int64_t n,
+                                      float scale) {
+    if (scale > 0.0f && scale <= 1.0f && n > 0 && n <= 64) {
+        const size_t vl = __riscv_vsetvl_e16m2(n);
+        if ((int64_t) vl == n) {
+            const uint16_t * r0 = row;
+            const uint16_t * r1 = reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(row) + row_stride_bytes);
+            const uint16_t * r2 = reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(r1) + row_stride_bytes);
+            const uint16_t * r3 = reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(r2) + row_stride_bytes);
+            const vuint16m2_t m0 = __riscv_vle16_v_u16m2(r0, vl);
+            const vuint16m2_t m1 = __riscv_vle16_v_u16m2(r1, vl);
+            const vuint16m2_t m2 = __riscv_vle16_v_u16m2(r2, vl);
+            const vuint16m2_t m3 = __riscv_vle16_v_u16m2(r3, vl);
+            const vbool8_t p0 = __riscv_vmsne_vx_u16m2_b8(m0, 0xfc00u, vl);
+            const vbool8_t p1 = __riscv_vmsne_vx_u16m2_b8(m1, 0xfc00u, vl);
+            const vbool8_t p2 = __riscv_vmsne_vx_u16m2_b8(m2, 0xfc00u, vl);
+            const vbool8_t p3 = __riscv_vmsne_vx_u16m2_b8(m3, 0xfc00u, vl);
+            const size_t c0 = __riscv_vcpop_m_b8(p0, vl);
+            const size_t c1 = __riscv_vcpop_m_b8(p1, vl);
+            const size_t c2 = __riscv_vcpop_m_b8(p2, vl);
+            const size_t c3 = __riscv_vcpop_m_b8(p3, vl);
+            out[0] = rvv_fa_mask_active_from_pred(p0, vl, c0);
+            out[1] = rvv_fa_mask_active_from_pred(p1, vl, c1);
+            out[2] = rvv_fa_mask_active_from_pred(p2, vl, c2);
+            out[3] = rvv_fa_mask_active_from_pred(p3, vl, c3);
+            return;
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        const auto * r = reinterpret_cast<const _Float16 *>(reinterpret_cast<const char *>(row) + i * row_stride_bytes);
+        out[i] = rvv_fa_mask_active_f16(r, n, scale);
+    }
+}
+
+inline void rvv_add_scaled_f16_inplace_f32(float * dst, const _Float16 * src, int64_t n, float scale) {
+    for (int64_t off = 0; off < n;) {
+        const size_t vl = __riscv_vsetvl_e16m2(n - off);
+        const vfloat16m2_t m16 = __riscv_vle16_v_f16m2(src + off, vl);
+        vfloat32m4_t m32 = __riscv_vfwcvt_f_f_v_f32m4(m16, vl);
+        m32 = __riscv_vfmul_vf_f32m4(m32, scale, vl);
+        vfloat32m4_t kq = __riscv_vle32_v_f32m4(dst + off, vl);
+        kq = __riscv_vfadd_vv_f32m4(kq, m32, vl);
+        __riscv_vse32_v_f32m4(dst + off, kq, vl);
+        off += (int64_t) vl;
+    }
+}
+
+// Compute one softmax row and keep its FP16 probabilities in a register.
+inline vfloat16m1_t fa_softmax_row_pack_f16(float * kq_row,
+                                             const char * mask_f16,
+                                             int64_t mask_row_stride,
+                                             float mask_scale,
+                                             bool has_mask,
+                                             float logit_softcap,
+                                             int row_active,
+                                             int kv_stride,
+                                             int64_t dv,
+                                             int tq,
+                                             float * M,
+                                             float * S,
+                                             float * VKQ32,
+                                             bool * skip) {
+    const size_t vl_row = __riscv_vsetvl_e32m2(64);
+    const vfloat16m1_t zero16 = __riscv_vfmv_v_f_f16m1((_Float16) 0.0f, 64);
+    GGML_ASSERT(vl_row == 64);
+
+    if (row_active == 0) {
+        if (skip) skip[tq] = true;
+        return zero16;
+    }
+    if (logit_softcap != 0.0f) {
+        rvv_softcap_tanh_inplace_f32(kq_row, kv_stride, 1, row_active, logit_softcap);
+    }
+    if (has_mask) {
+        const _Float16 * mask_row =
+            reinterpret_cast<const _Float16 *>(mask_f16 + tq * mask_row_stride);
+        rvv_add_scaled_f16_inplace_f32(kq_row, mask_row, row_active, mask_scale);
+    }
+
+    const float tile_max = rvv_max_f32(kq_row, row_active);
+    if (tile_max == -INFINITY) {
+        if (skip) skip[tq] = true;
+        return zero16;
+    }
+
+    const float Mold = M[tq];
+    const float Mnew = fmaxf(Mold, tile_max);
+    if (Mnew > Mold) {
+        const float ms = expf(Mold - Mnew);
+        rvv_scale_f32(VKQ32 + tq * dv, ms, dv);
+        S[tq] *= ms;
+    }
+    M[tq] = Mnew;
+
+    const size_t vl = __riscv_vsetvl_e32m2(row_active);
+    vfloat32m2_t v = __riscv_vle32_v_f32m2(kq_row, vl);
+    v = __riscv_vfsub_vf_f32m2(v, Mnew, vl);
+    v = rvv_expf_approx_f32m2(v, vl);
+    vfloat32m1_t sum_v = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    sum_v = __riscv_vfredusum_vs_f32m2_f32m1(v, sum_v, vl);
+
+    if (vl < vl_row) {
+        const vfloat32m2_t zero32 = __riscv_vfmv_v_f_f32m2(0.0f, vl_row);
+        const auto indices = __riscv_vid_v_u32m2(vl_row);
+        const vbool16_t keep =
+            __riscv_vmsltu_vx_u32m2_b16(indices, (uint32_t) vl, vl_row);
+        v = __riscv_vmerge_vvm_f32m2(zero32, v, keep, vl_row);
+    }
+    const vfloat16m1_t p16 = __riscv_vfncvt_f_f_w_f16m1(v, vl_row);
+    asm volatile("" : "+vr"(sum_v));
+    S[tq] += __riscv_vfmv_f_s_f32m1_f32(sum_v);
+    return p16;
+}
+
+// Transpose 8x64 FP16 into eight K8 blocks using 128-bit vpack, then store.
+inline __attribute__((always_inline)) void rvv_store8_f16_k8(
+        _Float16 * dst,
+        vfloat16m1_t p0,
+        vfloat16m1_t p1,
+        vfloat16m1_t p2,
+        vfloat16m1_t p3,
+        vfloat16m1_t p4,
+        vfloat16m1_t p5,
+        vfloat16m1_t p6,
+        vfloat16m1_t p7) {
+    asm volatile(
+        "vsetvli t0, zero, e64, m1, ta, ma\n\t"
+        "vpack.vv v8, %[p0], %[p4], 1\n\t"
+        "vpack.vv v10, %[p1], %[p5], 1\n\t"
+        "vpack.vv v12, %[p2], %[p6], 1\n\t"
+        "vpack.vv v14, %[p3], %[p7], 1\n\t"
+        "vpack.vv v16, v8, v12, 1\n\t"
+        "vpack.vv v18, v10, v14, 1\n\t"
+        "vpack.vv v20, v9, v13, 1\n\t"
+        "vpack.vv v22, v11, v15, 1\n\t"
+        "vpack.vv v24, v16, v18, 1\n\t"
+        "vpack.vv v26, v17, v19, 1\n\t"
+        "vpack.vv v28, v20, v22, 1\n\t"
+        "vpack.vv v30, v21, v23, 1\n\t"
+        "vsetvli t0, zero, e16, m1, ta, ma\n\t"
+        "mv t1, %[dst]\n\t"
+        "vse16.v v24, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v25, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v26, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v27, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v28, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v29, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v30, (t1)\n\t"
+        "addi t1, t1, 256\n\t"
+        "vse16.v v31, (t1)\n\t"
+        :
+        : [dst] "r"(dst), [p0] "vr"(p0), [p1] "vr"(p1), [p2] "vr"(p2),
+          [p3] "vr"(p3), [p4] "vr"(p4), [p5] "vr"(p5), [p6] "vr"(p6),
+          [p7] "vr"(p7)
+        : "t0", "t1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
+          "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+}
+
+// Partial-width variant used by the short-row pack fallback.
+inline void fa_update_softmax_pack_k8(float * kq, const char * mask_f16, int64_t mask_row_stride,
+                                      float mask_scale, bool has_mask, float logit_softcap,
+                                      const int * active_kv, bool * skip, _Float16 * p_ime2,
+                                      int tile_rows, int kv_stride, int64_t dv,
+                                      float * M, float * S, float * VKQ32) {
+    const vfloat16m1_t zero = __riscv_vfmv_v_f_f16m1((_Float16) 0.0f, 64);
+    for (int tq0 = 0; tq0 < tile_rows; tq0 += 8) {
+        vfloat16m1_t p0 = zero;
+        vfloat16m1_t p1 = zero;
+        vfloat16m1_t p2 = zero;
+        vfloat16m1_t p3 = zero;
+        vfloat16m1_t p4 = zero;
+        vfloat16m1_t p5 = zero;
+        vfloat16m1_t p6 = zero;
+        vfloat16m1_t p7 = zero;
+
+#define FA_PREP_ROW(DST, OFF)                                                         \
+        if (tq0 + (OFF) < tile_rows) {                                               \
+            DST = fa_softmax_row_pack_f16(kq + (tq0 + (OFF)) * kv_stride, mask_f16,  \
+                                          mask_row_stride, mask_scale, has_mask,     \
+                                          logit_softcap, active_kv[tq0 + (OFF)],     \
+                                          kv_stride, dv, tq0 + (OFF), M, S, VKQ32,   \
+                                          skip);                                     \
+        }
+        FA_PREP_ROW(p0, 0)
+        FA_PREP_ROW(p1, 1)
+        FA_PREP_ROW(p2, 2)
+        FA_PREP_ROW(p3, 3)
+        FA_PREP_ROW(p4, 4)
+        FA_PREP_ROW(p5, 5)
+        FA_PREP_ROW(p6, 6)
+        FA_PREP_ROW(p7, 7)
+#undef FA_PREP_ROW
+
+        const int half = (tq0 % 16) / 8;
+        _Float16 * dst = p_ime2 + (tq0 / 16) * 16 * kv_stride + half * 64;
+        rvv_store8_f16_k8(dst, p0, p1, p2, p3, p4, p5, p6, p7);
+    }
+}
+
 inline void fa_update_softmax(float * kq, const float * mask32, bool has_mask, float logit_softcap,
                               const int * active_kv, bool * skip, int tile_rows, int kv_stride, int64_t dv,
                               float * M, float * S, float * VKQ32) {
@@ -428,6 +702,41 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * first, ggml_tensor * dst);
 void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
                            ggml_tensor * gate, ggml_tensor * dst);
+
+// On IME2 (VLEN=1024), depth is 128 or 256 and a panel holds 16 Q or 32 K rows.
+// Convert each row once. Both the dense cache and the temporary K8 panel
+// receive the same rounded values. The query path has no dense destination.
+inline void fa_pack_f32_k8(_Float16 * packed, _Float16 * dense, const char * src, size_t stride,
+                           size_t dst_stride, int rows, int depth, int panel, float scale) {
+    for (int r = 0; r < rows; ++r) {
+        auto * out = packed + (r / panel) * panel * depth + (r % panel) * 8;
+        const auto * in = reinterpret_cast<const float *>(src + r * stride);
+        for (int d = 0; d < depth; d += 64) {
+            auto x = __riscv_vle32_v_f32m2(in + d, 64);
+            if (!dense) {
+                x = __riscv_vfmul_vf_f32m2(x, scale, 64);
+            }
+            const auto h = __riscv_vfncvt_f_f_w_f16m1(x, 64);
+            if (dense) {
+                __riscv_vse16_v_f16m1(dense + r * dst_stride + d, h, 64);
+            }
+            // Each group of eight F16 values occupies two adjacent 64-bit words.
+            const auto words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(h));
+            const auto even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+            const auto odd = __riscv_vadd_vx_u64m1(even, 1, 8);
+            vuint64m1x2_t pair;
+            pair = __riscv_vset_v_u64m1_u64m1x2(pair, 0, __riscv_vrgather_vv_u64m1(words, even, 8));
+            pair = __riscv_vset_v_u64m1_u64m1x2(pair, 1, __riscv_vrgather_vv_u64m1(words, odd, 8));
+            __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<uint64_t *>(out + d * panel), panel * 8 * sizeof(_Float16), pair, 8);
+        }
+    }
+}
+
+void forward_rms_norm_mul_rope_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms,
+                                   const ggml_tensor * mul, ggml_tensor * rope,
+                                   _Float16 * dense_k = nullptr, _Float16 * packed_k = nullptr,
+                                   int64_t padded_tokens = 0);
+
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 
