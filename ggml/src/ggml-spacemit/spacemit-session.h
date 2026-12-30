@@ -3,6 +3,7 @@
 
 #include "spacemit-opnode.h"
 #include "spacemit-context.h"
+#include "spacemit-kv-cache.h"
 
 #include <cstdint>
 #include <array>
@@ -31,6 +32,9 @@ struct spacemit_session {
     struct graph_cache_entry {
         uint64_t uid = 0;
         std::vector<spacemit_opnode> nodes;
+#if defined(RISCV64_SPACEMIT_IME2)
+        ggml::spacemit::kv_plan kv;
+#endif
     } uncached_graph;
     std::array<graph_cache_entry, 16> cached_graphs;
     size_t next_graph_cache = 0;

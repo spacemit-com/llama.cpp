@@ -1008,21 +1008,20 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
 // Reuses spine_mem_pool_alloc/free for allocation and repack for init_tensor/set_tensor.
 // Pattern adapted from ggml-cpu/spacemit/ime.cpp buffer management.
 
+using ggml::spacemit::buffer_context;
+
 static void ggml_backend_spacemit_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
 
-    void * base = buffer->context;
-    if (base == nullptr) {
-        return;
-    }
-
-    spine_mem_pool_free(base);
+    auto * ctx = static_cast<buffer_context *>(buffer->context);
+    spine_mem_pool_free(ctx->base);
+    delete ctx;
 }
 
 static void * ggml_backend_spacemit_buffer_get_base(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
 
-    void * base = buffer->context;
+    void * base = static_cast<buffer_context *>(buffer->context)->base;
     GGML_ASSERT(base != nullptr);
     return base;
 }
@@ -1032,12 +1031,34 @@ static enum ggml_status ggml_backend_spacemit_buffer_init_tensor(ggml_backend_bu
     tensor->extra =
         (void *) const_cast<ggml::spacemit::tensor_traits_base *>(ggml_spacemit_get_optimal_repack_type(tensor));
 
+#if defined(RISCV64_SPACEMIT_IME2) && !defined(GGML_BACKEND_CACHE_LAYOUT_VERSION)
+    if (global_spine_env_info.use_ime2 && !tensor->view_src && !tensor->extra && tensor->op == GGML_OP_NONE &&
+        tensor->type == GGML_TYPE_F16 && ggml_is_matrix(tensor) && ggml_is_contiguous(tensor) &&
+        tensor->ne[0] % 128 == 0 && tensor->ne[1] % 64 == 0 && buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+        auto * ctx = static_cast<buffer_context *>(buffer->context);
+        ctx->layouts.emplace(tensor, ggml::spacemit::kv_layout{ tensor });
+    }
+#endif
     GGML_UNUSED(buffer);
 
     return GGML_STATUS_SUCCESS;
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
+ggml::spacemit::kv_layout * ggml::spacemit::kv_lookup(const ggml_tensor * tensor) {
+    if (!tensor) {
+        return nullptr;
+    }
+    const auto * root = tensor->view_src ? tensor->view_src : tensor;
+    if (root->type != GGML_TYPE_F16 || !root->buffer || root->buffer->usage != GGML_BACKEND_BUFFER_USAGE_ANY ||
+        root->buffer->iface.get_base != ggml_backend_spacemit_buffer_get_base) {
+        return nullptr;
+    }
+    auto & layouts = static_cast<buffer_context *>(root->buffer->context)->layouts;
+    auto it = layouts.find(root);
+    return it == layouts.end() ? nullptr : &it->second;
+}
+
 static size_t spacemit_view_byte_offset(const ggml_tensor * tensor) {
     size_t total = 0;
     for (const ggml_tensor * t = tensor; t && t->view_src; t = t->view_src) {
@@ -1057,6 +1078,9 @@ static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buf
     const size_t logical_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
 #if defined(RISCV64_SPACEMIT_IME2)
+    if (ggml::spacemit::kv_transfer(tensor, offset, size, nullptr, nullptr, value)) {
+        return;
+    }
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, nullptr, value);
         return;
@@ -1076,9 +1100,13 @@ static void ggml_backend_spacemit_buffer_memset_tensor(ggml_backend_buffer_t buf
 static void ggml_backend_spacemit_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     GGML_ASSERT(buffer);
 
-    void * base = buffer->context;
-    GGML_ASSERT(base != nullptr);
-    memset(base, value, buffer->size);
+    auto * ctx = static_cast<buffer_context *>(buffer->context);
+    memset(ctx->base, value, buffer->size);
+    for (auto & entry : ctx->layouts) {
+        entry.second.packed_rows = 0;
+        entry.second.allow_store = false;
+        entry.second.format = ggml::spacemit::kv_format::dense;
+    }
 }
 
 static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer,
@@ -1089,6 +1117,9 @@ static void ggml_backend_spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer
     const size_t logical_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
 #if defined(RISCV64_SPACEMIT_IME2)
+    if (ggml::spacemit::kv_transfer(tensor, offset, size, nullptr, data, 0)) {
+        return;
+    }
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         if (tensor != root || offset != 0 || size != logical_size) {
             ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, nullptr, data, 0);
@@ -1131,6 +1162,9 @@ static void ggml_backend_spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer
     const size_t logical_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= logical_size && size <= logical_size - offset);
 #if defined(RISCV64_SPACEMIT_IME2)
+    if (ggml::spacemit::kv_transfer(tensor, offset, size, data, nullptr, 0)) {
+        return;
+    }
     if (const auto * root = ggml_spacemit_q6_compact_root(tensor)) {
         if (tensor != root || offset != 0 || size != logical_size) {
             ggml::cpu::riscv64_spacemit::q6_compact_slice(root, tensor->view_offs + offset, size, data, nullptr, 0);
@@ -1195,7 +1229,7 @@ static ggml_backend_buffer_t ggml_backend_spacemit_buffer_type_alloc_buffer(ggml
         return nullptr;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_spacemit_buffer_i, base, size);
+    return ggml_backend_buffer_init(buft, ggml_backend_spacemit_buffer_i, new buffer_context{ base, {} }, size);
 }
 
 static size_t ggml_backend_spacemit_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -1282,6 +1316,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         }
     }
     const int n_threads = sess->num_cores > 0 ? sess->num_cores : 1;
+    size_t workspace_size = 0;
     if (cached == nullptr) {
         if (graph->uid != 0) {
             cached = &sess->cached_graphs[sess->next_graph_cache];
@@ -1322,7 +1357,9 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         GGML_LOG_DEBUG("ggml-spacemit: %s graph %llu: %zu opnodes, %d fused\n", sess->c_name(),
                        (unsigned long long) graph->uid, cached->nodes.size(), n_fused);
 
-        size_t workspace_size = 0;
+#if defined(RISCV64_SPACEMIT_IME2)
+        cached->kv.build(graph);
+#endif
         for (auto & node : cached->nodes) {
             size_t node_workspace_size = 0;
             if (ggml_spacemit_get_work_size(n_threads, node.node, &node_workspace_size)) {
@@ -1334,18 +1371,24 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                 workspace_size = std::max(workspace_size, node.traits->fused_workspace_bytes(node));
             }
         }
-
-        if (sess->workspace_size < workspace_size) {
-            void * new_workspace = realloc(sess->workspace, workspace_size);
-            if (new_workspace == nullptr) {
-                GGML_LOG_ERROR("ggml-spacemit: failed to allocate work buffer (%zu bytes)\n", workspace_size);
-                return GGML_STATUS_ALLOC_FAILED;
-            }
-            sess->workspace      = new_workspace;
-            sess->workspace_size = workspace_size;
-        }
-        cached->uid = graph->uid;
     }
+    const size_t shared_mem_size = spert::backend_info().shared_mem_size;
+#if defined(RISCV64_SPACEMIT_IME2)
+    const size_t kv_scratch = cached->kv.prepare();
+    if (kv_scratch > shared_mem_size) {
+        workspace_size = std::max(workspace_size, kv_scratch * n_threads);
+    }
+#endif
+    if (sess->workspace_size < workspace_size) {
+        void * new_workspace = realloc(sess->workspace, workspace_size);
+        if (new_workspace == nullptr) {
+            GGML_LOG_ERROR("ggml-spacemit: failed to allocate work buffer (%zu bytes)\n", workspace_size);
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        sess->workspace      = new_workspace;
+        sess->workspace_size = workspace_size;
+    }
+    cached->uid = graph->uid;
     const auto & opnodes = cached->nodes;
 
     auto * workspace = static_cast<uint8_t *>(sess->workspace);
@@ -1366,8 +1409,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
     auto * contexts = sess->contexts.data();
     auto fut = stream.launch(
         spert::Grid{(uint32_t)n_threads},
-        [&opnodes, workspace_size = sess->workspace_size, workspace, contexts,
-         shared_mem_size = spert::backend_info().shared_mem_size](spert::Context * runtime) {
+        [&opnodes, cached, workspace_size = sess->workspace_size, workspace, contexts, shared_mem_size](spert::Context * runtime) {
             // Match the old ggml-cpu/spacemit path: use the complete
             // worker-local TCM buffer directly.  alloc_shared() is a
             // dynamic sub-allocation API and is not equivalent here; it
@@ -1382,6 +1424,9 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
             auto & ctx = contexts[ith];
             ctx.reset(*runtime, ith, runtime->grid_dim(0), workspace, workspace_size, shared);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+            cached->kv.run(ctx);
+#endif
             for (const auto & node : opnodes) {
                 ggml_tensor * op = node.node;
 
@@ -1742,7 +1787,22 @@ static ggml_backend_dev_t ggml_backend_spacemit_reg_get_device(ggml_backend_reg_
     return &hreg->devices[index];
 }
 
+#if defined(GGML_SPACEMIT_KV_LAYOUT_V1)
+static const ggml_backend_cache_layout_i * ggml_backend_spacemit_get_cache_layout(ggml_backend_buffer_t buffer) {
+    if (!buffer || buffer->iface.get_base != ggml_backend_spacemit_buffer_get_base ||
+        buffer->usage != GGML_BACKEND_BUFFER_USAGE_ANY || !global_spine_env_info.use_ime2 || global_spine_env_info.vlen != 128) {
+        return nullptr;
+    }
+    return &ggml::spacemit::kv_cache_layout;
+}
+#endif
+
 static void * ggml_backend_spacemit_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if defined(GGML_SPACEMIT_KV_LAYOUT_V1)
+    if (strcmp(name, "ggml_backend_get_cache_layout") == 0) {
+        return (void *) ggml_backend_spacemit_get_cache_layout;
+    }
+#endif
     return NULL;
     GGML_UNUSED(reg);
     GGML_UNUSED(name);

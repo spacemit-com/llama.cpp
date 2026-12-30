@@ -1,4 +1,5 @@
 #include "common.h"
+#include "spacemit-kv-cache.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "ime_kernels.h"
@@ -6966,7 +6967,7 @@ void detail::reduce_kernel(
     }
 }
 
-static void fa_pack_v_f16(_Float16 * dst, const char * src_data, size_t stride, int rows, int dv) {
+void fa_pack_v_f16(_Float16 * dst, const char * src_data, size_t stride, int rows, int dv) {
     // PV always consumes all 64 positions; explicitly zero padding, including masked non-finite tails.
     if (rows < ggml_fa_tile_config::KV) {
         rvv::detail::rvv_fill_f16(dst, 0.0f, ggml_fa_tile_config::KV * dv);
@@ -7073,7 +7074,7 @@ static void fa_store_v_tile(_Float16 * packed, _Float16 * dense, const char * sr
 }
 
 static void forward_flash_attn_ext_f16_prepack(ggml::spacemit::context & ctx, const ggml_tensor * dst,
-                                               const spacemit_opnode * stores) {
+                                               const spacemit_opnode * stores, int64_t k_rows, int64_t v_rows) {
     ggml_tensor * store_k = stores ? stores->fused[0] : nullptr;
     ggml_tensor * store_v = stores ? stores->fused[1] : nullptr;
     GGML_ASSERT(flash_attn_ext_f16_prepack_supported(dst));
@@ -7123,13 +7124,17 @@ static void forward_flash_attn_ext_f16_prepack(ggml::spacemit::context & ctx, co
                             vr->nb[1], store_v->ne[0], depth);
             continue;
         }
-        const auto * ks = (const _Float16 *) ((const char *) k->data + h * k->nb[2] + row * k->nb[1]);
-        const char * vs = (const char *) v->data + h * v->nb[2] + row * v->nb[1];
-        if (rows < kt) {
-            rvv::detail::rvv_fill_f16(packed_k + task * kt * k->ne[0], 0.0f, kt * k->ne[0]);
+        if (row >= k_rows) {
+            const char * ks = (const char *) k->data + h * k->nb[2] + row * k->nb[1];
+            if (rows < kt) {
+                rvv::detail::rvv_fill_f16(packed_k + task * kt * k->ne[0], 0.0f, kt * k->ne[0]);
+            }
+            fa_pack_f16_k8(packed_k + task * kt * k->ne[0], ks, k->nb[1], rows, k->ne[0], 32);
         }
-        fa_pack_f16_k8(packed_k + task * kt * k->ne[0], (const char *) ks, k->nb[1], rows, k->ne[0], 32);
-        fa_pack_v_f16(packed_v + task * kt * v->ne[0], vs, v->nb[1], rows, v->ne[0]);
+        if (row >= v_rows) {
+            const char * vs = (const char *) v->data + h * v->nb[2] + row * v->nb[1];
+            fa_pack_v_f16(packed_v + task * kt * v->ne[0], vs, v->nb[1], rows, v->ne[0]);
+        }
     }
 }
 
@@ -7220,10 +7225,29 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
     const int64_t kv_tiles = (nek1 + KV_TILE_SZ - 1) / KV_TILE_SZ;
     const _Float16 * packed_k = nullptr;
     const _Float16 * packed_v = nullptr;
-    if (use_shared_kv) {
-        // Workers with empty query ranges also participate in prepacking.
-        forward_flash_attn_ext_f16_prepack(ctx, dst, stores);
+    const auto * kl = ggml::spacemit::kv_lookup(k);
+    const auto * vl = ggml::spacemit::kv_lookup(v);
+    const auto * prepack_stores = stores;
+    if (stores && ((kl && kl->format != ggml::spacemit::kv_format::dense) ||
+                   (vl && vl->format != ggml::spacemit::kv_format::dense))) {
+        const auto & ops = stores->fused;
+        if (ops.size() == 5) {
+            rvv::forward_rms_norm_mul_rope_f32(ctx, ops[2], ops[3], ops[4]);
+            ctx.sync();
+        }
+        rvv::forward_set_rows(ctx, ops[0]);
         ctx.sync();
+        rvv::forward_set_rows(ctx, ops[1]);
+        ctx.sync();
+        prepack_stores = nullptr;
+    }
+    const int64_t k_rows = kl ? kl->packed_rows : 0;
+    const int64_t v_rows = vl ? vl->packed_rows : 0;
+    if (use_shared_kv) {
+        if (k_rows < nek1 || v_rows < nev1) {
+            forward_flash_attn_ext_f16_prepack(ctx, dst, prepack_stores, k_rows, v_rows);
+            ctx.sync();
+        }
         packed_k = (const _Float16 *) ((const char *) ctx.workspace + base_size * ctx.nth);
         packed_v = packed_k + kv_tiles * nek2 * KV_TILE_SZ * DK;
     }
@@ -7336,8 +7360,10 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
                 rvv_fill_f16(K_f16, 0.0f, DK * KV_TILE_SZ);
             }
             if (use_shared_kv) {
-                const int64_t tile = ik2 * kv_tiles + ic / KV_TILE_SZ;
-                rvv::memcpy1d(K_f16, packed_k + tile * KV_TILE_SZ * DK, KV_TILE_SZ * DK * sizeof(_Float16));
+                const auto * panel = ic < k_rows ?
+                    kl->panel(ic, ik2) :
+                    packed_k + (ik2 * kv_tiles + ic / KV_TILE_SZ) * KV_TILE_SZ * DK;
+                rvv::memcpy1d(K_f16, panel, KV_TILE_SZ * DK * sizeof(_Float16));
                 // Preserve padding semantics when a causal tile ends in masked NaN/Inf rows.
                 for (int r = max_active_kv; r < KV_TILE_SZ; ++r) {
                     for (int d = 0; d < DK; d += 8) {
@@ -7361,8 +7387,10 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
                                        KV_TILE_SZ, DV, M, S, VKQ32);
 
             if (use_shared_kv) {
-                const int64_t tile = iv2 * kv_tiles + ic / KV_TILE_SZ;
-                rvv::memcpy1d(V_f16, packed_v + tile * KV_TILE_SZ * DV, KV_TILE_SZ * DV * sizeof(_Float16));
+                const auto * panel = ic < v_rows ?
+                    vl->panel(ic, iv2) :
+                    packed_v + (iv2 * kv_tiles + ic / KV_TILE_SZ) * KV_TILE_SZ * DV;
+                rvv::memcpy1d(V_f16, panel, KV_TILE_SZ * DV * sizeof(_Float16));
                 if (max_active_kv < KV_TILE_SZ) {
                     const auto zero = __riscv_vfmv_v_f_f16m1((_Float16) 0, 32);
                     for (int d = 0; d < DV; d += 32) {

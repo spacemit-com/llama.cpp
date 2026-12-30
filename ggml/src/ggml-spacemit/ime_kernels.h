@@ -218,6 +218,7 @@ auto reduce_kernel(in_type                        in,
     detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n);
 }
 bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst);
+void fa_pack_v_f16(_Float16 * dst, const char * src_data, size_t stride, int rows, int dv);
 size_t flash_attn_ext_f16_tiled_workspace_size(const ggml_tensor * dst, int nth);
 
 void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,

@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 #include "../ggml-cpu/vec.h"
 #include "string.h"
+#include "spacemit-kv-cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -5892,6 +5893,11 @@ void forward_rope(ggml::spacemit::context & ctx, ggml_tensor * op) {
 }
 
 void forward_set_rows(ggml::spacemit::context & ctx, ggml_tensor * op) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (auto * layout = ggml::spacemit::kv_lookup(op); layout && layout->store(ctx, op)) {
+        return;
+    }
+#endif
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
     ggml_tensor *       dst  = op;
