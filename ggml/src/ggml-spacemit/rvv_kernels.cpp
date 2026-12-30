@@ -4092,6 +4092,388 @@ struct gdn_chunk_args {
     float              scale;
 };
 
+#if defined(RISCV64_SPACEMIT_IME2)
+namespace gdn_ime2 {
+
+constexpr int d = 128;
+constexpr int rows = 16;
+
+// IME2 state: [value / 8][key / 8][value % 8][key % 8].
+struct alignas(128) workspace {
+    float state[d * d];
+    _Float16 bs[d * d], aq[rows * d], ak[rows * d], au[3 * rows * d], bk[3 * rows * d];
+    float pk[rows * d], pq[rows * d], u[rows * d], k[rows * d];
+    float kk[rows * rows], qk[rows * rows];
+    _Float16 temp[2 * rows * d];
+};
+
+__attribute__((noinline)) static void unpack_tile(const float * input, float * output, size_t stride) {
+    asm volatile("vl8r.v v24, (%[in])\n\t"
+                 "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+                 "vpack.vv v0, v24, v26, 2\n\t"
+                 "vpack.vv v2, v25, v27, 2\n\t"
+                 "vpack.vv v4, v28, v30, 2\n\t"
+                 "vpack.vv v6, v29, v31, 2\n\t"
+                 "vpack.vv v8, v0, v4, 3\n\t"
+                 "vpack.vv v10, v1, v5, 3\n\t"
+                 "vpack.vv v12, v2, v6, 3\n\t"
+                 "vpack.vv v14, v3, v7, 3\n\t"
+                 "vse32.v v8, (%[out])\n\t"
+                 "add t1, %[out], %[stride]\n\t"
+                 "vse32.v v9, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v10, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v11, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v12, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v13, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v14, (t1)\n\t"
+                 "add t1, t1, %[stride]\n\t"
+                 "vse32.v v15, (t1)\n\t"
+                 :
+                 : [in] "r"(input), [out] "r"(output), [stride] "r"(stride * sizeof(float))
+                 : "t0", "t1", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
+                   "v13", "v14", "v15", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+
+static __attribute__((noinline)) void half_pack_transpose128(const float * src, int k, _Float16 * dst,
+                                                             const float * column_scale, _Float16 * local,
+                                                             bool compensate) {
+
+    for (int t = 0; t < k; t++) {
+        auto x = __riscv_vle32_v_f32m4(src + t * 128, 128);
+        x = __riscv_vfmul_vf_f32m4(x, column_scale ? 1024.f * column_scale[t] : 1024.f, 128);
+        const auto hi = __riscv_vfncvt_f_f_w_f16m2(x, d);
+        __riscv_vse16_v_f16m2(local + t * d, hi, d);
+        if (compensate) {
+            const auto err = __riscv_vfsub_vv_f32m4(x, __riscv_vfwcvt_f_f_v_f32m4(hi, d), d);
+            __riscv_vse16_v_f16m2(local + (k + t) * d, __riscv_vfncvt_f_f_w_f16m2(err, d), d);
+        }
+    }
+    const ptrdiff_t stride = 256;
+    // K dimension triples: U=[hi,lo,hi], K=[hi,hi,lo] per 8-token slice.
+    for (int mb = 0; mb < 16; mb++) {
+        for (int kb = 0; kb < k / 8; kb++) {
+            for (int lo = 0; lo <= (int) compensate; ++lo) {
+                const _Float16 * in = local + (lo * k + kb * 8) * d + mb * 8;
+                _Float16 * block = dst + (compensate ? 3 : 1) * (mb * (k / 8) + kb) * 64;
+                _Float16 * out = lo ? block + (column_scale ? 128 : 64) : block;
+                asm volatile("vsetivli t0,8,e16,m1,ta,ma\n\t"
+                             "vle16.v v0,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v1,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v2,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v3,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v4,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v5,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v6,(%[in])\n\t"
+                             "add %[in],%[in],%[stride]\n\t"
+                             "vle16.v v7,(%[in])\n\t"
+                             "vsetvli t0,zero,e16,m1,ta,ma\n\t"
+                             "vpack.vv v8,v0,v1,0\n\t"
+                             "vpack.vv v10,v2,v3,0\n\t"
+                             "vpack.vv v12,v4,v5,0\n\t"
+                             "vpack.vv v14,v6,v7,0\n\t"
+                             "vsetvli t0,zero,e32,m1,ta,ma\n\t"
+                             "vpack.vv v0,v8,v10,0\n\t"
+                             "vpack.vv v2,v12,v14,0\n\t"
+                             "vsetvli t0,zero,e64,m1,ta,ma\n\t"
+                             "vpack.vv v4,v0,v2,0\n\t"
+                             "vs1r.v v4,(%[out])"
+                             : [in] "+&r"(in)
+                             : [out] "r"(out), [stride] "r"(stride)
+                             : "t0", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+                               "v12", "v13", "v14", "v15");
+                if (compensate && !lo) {
+                    asm volatile("vl1r.v v0,(%0)\n\tvs1r.v v0,(%1)" ::"r"(block), "r"(block + (column_scale ? 64 : 128))
+                                 : "v0", "memory");
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void store_lines(const _Float16 * src, _Float16 * dst) {
+    const ptrdiff_t step = 128;
+    for (int r = 0; r < rows; r++) {
+        const _Float16 * line = src + r * d;
+        _Float16 * out = dst + size_t(r / 8) * 8 * d + (r % 8) * 8;
+        asm volatile("vsetvli t0,zero,e64,m1,ta,ma\n\t"
+                     "vlseg2e64.v v0,(%[src])\n\t"
+                     "vssseg2e64.v v0,(%[dst]),%[step]" ::[src] "r"(line),
+                     [dst] "r"(out), [step] "r"(step)
+                     : "t0", "memory", "v0", "v1");
+    }
+}
+
+static void half_pack(const float * src, size_t row_stride, _Float16 * dst, _Float16 * temp) {
+    for (int r = 0; r < rows; ++r) {
+        auto x = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src + r * row_stride, d), 1024.f, d);
+        __riscv_vse16_v_f16m2(temp + r * d, __riscv_vfncvt_f_f_w_f16m2(x, d), d);
+    }
+    store_lines(temp, dst);
+}
+
+__attribute__((noinline)) static void half_dot(const _Float16 * a, const _Float16 * b, int blocks, float * out) {
+    asm volatile("vsetvli t0,zero,e32,m2,ta,ma\n\t"
+                 "vmv.v.i v8,0\n\t"
+                 "vsetvli t0,zero,e16,m1,ta,ma\n\t"
+                 "1: vl1r.v v4,(%[a])\n\t"
+                 "vl1r.v v6,(%[b])\n\t"
+                 "vfwmadot v8,v4,v6\n\t"
+                 "addi %[a],%[a],128\n\t"
+                 "addi %[b],%[b],128\n\t"
+                 "addi %[n],%[n],-1\n\t"
+                 "bnez %[n],1b\n\t"
+                 "vs2r.v v8,(%[o])"
+                 : [a] "+&r"(a), [b] "+&r"(b), [n] "+&r"(blocks)
+                 : [o] "r"(out)
+                 : "t0", "memory", "v4", "v6", "v8", "v9");
+}
+__attribute__((noinline)) static void half_dot4(const _Float16 * a, const _Float16 * b, int blocks, float * out) {
+    ptrdiff_t pitch = blocks * 128;
+    asm volatile("vsetvli t0,zero,e32,m8,ta,ma\n\t"
+                 "vmv.v.i v8,0\n\t"
+                 "vsetvli t0,zero,e16,m1,ta,ma\n\t"
+                 "1: vl1r.v v0,(%[a])\n\t"
+                 "mv t1,%[b]\n\t"
+                 "vl1r.v v4,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v5,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v6,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v7,(t1)\n\t"
+                 "vfwmadot v8,v0,v4\n\t"
+                 "vfwmadot v10,v0,v5\n\t"
+                 "vfwmadot v12,v0,v6\n\t"
+                 "vfwmadot v14,v0,v7\n\t"
+                 "addi %[a],%[a],128\n\t"
+                 "addi %[b],%[b],128\n\t"
+                 "addi %[n],%[n],-1\n\t"
+                 "bnez %[n],1b\n\t"
+                 "vs8r.v v8,(%[o])"
+                 : [a] "+&r"(a), [b] "+&r"(b), [n] "+&r"(blocks)
+                 : [pitch] "r"(pitch), [o] "r"(out)
+                 : "t0", "t1", "memory", "v0", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+                   "v15");
+}
+
+static void half_mm(const _Float16 * a, const _Float16 * b, int m, int n, int k, float * out, int stride,
+                    float factor = 0x1p-20f) {
+    const int kb = (k + 7) / 8;
+    alignas(128) float tile[256];
+    for (int mr = 0; mr < (m + 7) / 8; mr++) {
+        for (int nc = 0; nc < (n + 7) / 8;) {
+            if ((nc + 4) * 8 <= n) {
+                half_dot4(a + size_t(mr) * kb * 64, b + size_t(nc) * kb * 64, kb, tile);
+                __riscv_vse32_v_f32m8(tile, __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(tile, 256), factor, 256), 256);
+                unpack_tile(tile, out + size_t(mr * 8) * stride + nc * 8, stride);
+                nc += 4;
+            } else {
+                half_dot(a + size_t(mr) * kb * 64, b + size_t(nc) * kb * 64, kb, tile);
+                for (int r = 0; r < 8; r++) {
+                    int count = 8;
+                    auto v = __riscv_vle32_v_f32m1(tile + r * 8, count);
+                    v = __riscv_vfmul_vf_f32m1(v, factor, count);
+                    __riscv_vse32_v_f32m1(out + size_t(mr * 8 + r) * stride + nc * 8, v, count);
+                }
+                nc++;
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void state_to_tiles(const float * src, float * dst, bool inverse) {
+    const ptrdiff_t stride = 512;
+    for (int mb = 0; mb < 16; mb++) {
+        for (int kb = 0; kb < 16; kb++) {
+            const float * in = inverse ? src + (mb * 16 + kb) * 64 : src + mb * 8 * 128 + kb * 8;
+            float * out = inverse ? dst + mb * 8 * 128 + kb * 8 : dst + (mb * 16 + kb) * 64;
+            if (!inverse) {
+                asm volatile("vsetivli t0,8,e64,m1,ta,ma\n\t"
+                             "vlsseg4e64.v v0,(%[in]),%[stride]\n\t"
+                             "vsseg4e64.v v0,(%[out])" ::[in] "r"(in),
+                             [out] "r"(out), [stride] "r"(stride)
+                             : "t0", "memory", "v0", "v1", "v2", "v3");
+            } else {
+                asm volatile("vsetivli t0,8,e64,m1,ta,ma\n\t"
+                             "vlseg4e64.v v0,(%[in])\n\t"
+                             "vssseg4e64.v v0,(%[out]),%[stride]" ::[in] "r"(in),
+                             [out] "r"(out), [stride] "r"(stride)
+                             : "t0", "memory", "v0", "v1", "v2", "v3");
+            }
+        }
+    }
+}
+__attribute__((noinline)) static void half_update4(const _Float16 * a, const _Float16 * b, int blocks, float * state,
+                                                   float gamma) {
+    ptrdiff_t pitch = blocks * 128;
+    float factor = 0x1p-20f;
+    gamma *= 0x1p20f;
+    asm volatile("vl8r.v v8,(%[out])\n\t"
+                 "vsetvli t0,zero,e32,m8,ta,ma\n\t"
+                 "vfmul.vf v8,v8,%[gamma]\n\t"
+                 "vsetvli t0,zero,e16,m1,ta,ma\n\t"
+                 "1: vl1r.v v0,(%[a])\n\t"
+                 "mv t1,%[b]\n\t"
+                 "vl1r.v v4,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v5,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v6,(t1)\n\t"
+                 "add t1,t1,%[pitch]\n\t"
+                 "vl1r.v v7,(t1)\n\t"
+                 "vfwmadot v8,v0,v4\n\t"
+                 "vfwmadot v10,v0,v5\n\t"
+                 "vfwmadot v12,v0,v6\n\t"
+                 "vfwmadot v14,v0,v7\n\t"
+                 "addi %[a],%[a],128\n\t"
+                 "addi %[b],%[b],128\n\t"
+                 "addi %[n],%[n],-1\n\t"
+                 "bnez %[n],1b\n\t"
+                 "vsetvli t0,zero,e32,m8,ta,ma\n\t"
+                 "vfmul.vf v8,v8,%[factor]\n\t"
+                 "vs8r.v v8,(%[out])"
+                 : [a] "+&r"(a), [b] "+&r"(b), [n] "+&r"(blocks)
+                 : [pitch] "r"(pitch), [out] "r"(state), [gamma] "f"(gamma), [factor] "f"(factor)
+                 : "t0", "t1", "memory", "v0", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+                   "v15");
+}
+static void update_state_tiles(const _Float16 * a, const _Float16 * b, int k, float * state, float gamma) {
+    const int kb = (k + 7) / 8;
+    for (int mr = 0; mr < 16; mr++) {
+        for (int nc = 0; nc < 16; nc += 4) {
+            half_update4(a + size_t(mr) * kb * 64, b + size_t(nc) * kb * 64, kb, state + (mr * 16 + nc) * 64, gamma);
+        }
+    }
+}
+
+static bool finite_tile(const float * data, size_t n) {
+    auto bad = __riscv_vmclr_m_b8(d);
+    for (size_t i = 0; i < n; i += d) {
+        auto bits = __riscv_vreinterpret_v_f32m4_u32m4(__riscv_vle32_v_f32m4(data + i, d));
+        auto mag = __riscv_vand_vx_u32m4(bits, 0x7fffffff, d);
+        bad = __riscv_vmor_mm_b8(bad, __riscv_vmsgeu_vx_u32m4_b8(mag, 0x7f800000, d), d);
+    }
+    return __riscv_vfirst_m_b8(bad, d) < 0;
+}
+
+static __attribute__((noinline)) bool gdn_chunked_impl(const gdn_chunk_args & a, int64_t iq1, int64_t ik1, int64_t iv1,
+                                                       int64_t iq3, int64_t ik3, int64_t iv3, const float * state,
+                                                       float * state_out, float * out, workspace & w) {
+    constexpr int D = d, T = rows, count = rows;
+    auto head = [](const ggml_tensor * t, int64_t seq, int64_t h) {
+        return reinterpret_cast<const float *>(static_cast<const char *>(t->data) + seq * t->nb[3] + h * t->nb[1]);
+    };
+    const float * q = head(a.src_q, iq3, iq1);
+    const float * k = head(a.src_k, ik3, ik1);
+    const float * v = head(a.src_v, iv3, iv1);
+    const float * g = head(a.src_g, iv3, iv1);
+    const float * beta = head(a.src_beta, iv3, iv1);
+    const size_t sq = a.src_q->nb[2] / sizeof(float), sk = a.src_k->nb[2] / sizeof(float),
+                 sv = a.src_v->nb[2] / sizeof(float);
+    const size_t sg = a.src_g->nb[2] / sizeof(float), sb = a.src_beta->nb[2] / sizeof(float);
+    float * state_tiles = w.state;
+    state_to_tiles(state, state_tiles, false);
+    for (int64_t first = 0; first < a.n_tokens; first += T) {
+        for (int i = 0; i < T; ++i) {
+            __riscv_vse32_v_f32m4(w.k + i * D, __riscv_vle32_v_f32m4(k + (first + i) * sk, D), D);
+        }
+        half_pack(q + first * sq, sq, w.aq, w.temp);
+        half_pack(w.k, D, w.ak, w.temp);
+        for (int i = 0; i < D * D; i += 128) {
+            auto x = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(state_tiles + i, 128), 1024.f, 128);
+            __riscv_vse16_v_f16m2(w.bs + i, __riscv_vfncvt_f_f_w_f16m2(x, 128), 128);
+        }
+        half_mm(w.aq, w.bs, count, D, D, w.pq, D);
+        half_mm(w.ak, w.bs, count, D, D, w.pk, D);
+        half_mm(w.ak, w.ak, count, count, D, w.kk, count);
+        half_mm(w.aq, w.ak, count, count, D, w.qk, count);
+        double cumulative[T];
+        double sum = 0;
+        alignas(128) float arguments[T * T + 2 * T];
+        std::fill_n(arguments, T * T + 2 * T, 0.f);
+        for (int i = 0; i < count; i++) {
+            sum += g[(first + i) * sg];
+            cumulative[i] = sum;
+            arguments[i] = float(sum);
+        }
+        for (int i = 0; i < count; i++) {
+            for (int j = 0; j <= i; j++) {
+                arguments[2 * T + i * T + j] = float(cumulative[i] - cumulative[j]);
+            }
+        }
+        for (int j = 0; j < count; j++) {
+            arguments[T + j] = float(cumulative[count - 1] - cumulative[j]);
+        }
+        for (int i = 0; i < T * T + 2 * T; i += 64) {
+            size_t vl = std::min(64, T * T + 2 * T - i);
+            auto v = __riscv_vle32_v_f32m2(arguments + i, vl);
+            __riscv_vse32_v_f32m2(arguments + i, rvv_expf_approx_f32m2(v, vl), vl);
+        }
+        const float * gamma = arguments;
+        const float * last = arguments + T;
+        const float * decay = arguments + 2 * T;
+        for (int i = 0; i < count; i++) {
+            float b = beta[(first + i) * sb];
+            for (int c = 0; c < D; c += 128) {
+                auto vv = __riscv_vle32_v_f32m4(v + (first + i) * sv + c, 128);
+                auto pred = __riscv_vle32_v_f32m4(w.pk + i * D + c, 128);
+                auto value = __riscv_vfmul_vf_f32m4(
+                    __riscv_vfsub_vv_f32m4(vv, __riscv_vfmul_vf_f32m4(pred, gamma[i], 128), 128), b, 128);
+                for (int j = 0; j < i; j++) {
+                    float coefficient = b * w.kk[i * count + j] * decay[i * T + j];
+                    if (coefficient != 0.f) {
+                        value =
+                            __riscv_vfnmsac_vf_f32m4(value, coefficient, __riscv_vle32_v_f32m4(w.u + j * D + c, 128), 128);
+                    }
+                }
+                __riscv_vse32_v_f32m4(w.u + i * D + c, value, 128);
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            for (int c = 0; c < D; c += 128) {
+                auto value = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(w.pq + i * D + c, 128), gamma[i], 128);
+                for (int j = 0; j <= i; j++) {
+                    float coefficient = w.qk[i * count + j] * decay[i * T + j];
+                    if (coefficient != 0.f) {
+                        value =
+                            __riscv_vfmacc_vf_f32m4(value, coefficient, __riscv_vle32_v_f32m4(w.u + j * D + c, 128), 128);
+                    }
+                }
+                __riscv_vse32_v_f32m4(w.pq + i * D + c, __riscv_vfmul_vf_f32m4(value, a.scale, 128), 128);
+            }
+        }
+        if (!finite_tile(w.pq, T * D)) {
+            return false;
+        }
+        const bool compensate = gamma[T - 1] >= 0.25f;
+        half_pack_transpose128(w.u, T, w.au, nullptr, w.temp, compensate);
+        half_pack_transpose128(w.k, T, w.bk, last, w.temp, compensate);
+        update_state_tiles(w.au, w.bk, compensate ? 3 * T : T, state_tiles, gamma[T - 1]);
+        for (int i = 0; i < T; i++) {
+            __riscv_vse32_v_f32m4(out + (first + i) * D * a.H, __riscv_vle32_v_f32m4(w.pq + i * D, D), D);
+        }
+    }
+    if (!finite_tile(state_tiles, D * D)) {
+        return false;
+    }
+    state_to_tiles(state_tiles, state_out, true);
+    return true;
+}
+
+} // namespace gdn_ime2
+#endif // RISCV64_SPACEMIT_IME2
+
 // One (head, seq). A null s_out leaves the committed state intact.
 static void gdn_chunked_head(const gdn_chunk_args & a,
                              int64_t                iq1,
@@ -4544,6 +4926,21 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const bool pipeline = transposed && !replay_counts && S_v == 128 && __riscv_vsetvlmax_e32m2() == 64 &&
                           tcm_bytes + S_v * sizeof(float) <= ctx.shared.size - tcm_offset;
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    static const bool gdn_ime2_enabled = [] {
+        const char * env = getenv("GGML_SPACEMIT_GDN_IME2");
+        return !env || strcmp(env, "0") != 0;
+    }();
+    const bool use_ime2 = pipeline && gdn_ime2_enabled && n_tokens >= 2 * gdn_ime2::rows &&
+        n_tokens % gdn_ime2::rows == 0 &&
+        ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && src_g->ne[0] == 1 && src_beta->ne[0] == 1 &&
+        src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
+        src_g->type == GGML_TYPE_F32 && src_beta->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src_q) &&
+        ggml_is_contiguous_rows(src_k) && ggml_is_contiguous_rows(src_v) &&
+        (reinterpret_cast<uintptr_t>(state_in_base) | reinterpret_cast<uintptr_t>(state_out_base) | src_state->nb[3]) % sizeof(uint64_t) == 0 &&
+        sizeof(gdn_ime2::workspace) <= ctx.shared.size - tcm_offset;
+#endif // RISCV64_SPACEMIT_IME2
+
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
     const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
         src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
@@ -4599,6 +4996,12 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         }
         // With keep set, the output is the state before the current ubatch.
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (use_ime2 && gdn_ime2::gdn_chunked_impl(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, state_dst, attn_data,
+                                                  *reinterpret_cast<gdn_ime2::workspace *>(tcm_state))) {
+            continue;
+        }
+#endif // RISCV64_SPACEMIT_IME2
         if (chunked) {
             gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, keep ? nullptr : state_dst, attn_data);
             continue;
