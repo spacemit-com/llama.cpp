@@ -262,27 +262,27 @@ static gemm_path_i8 resolve_gemm_i8() {
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-namespace kernel = spacemit_kernels::kernel;
+namespace gemm = spacemit_kernels::kernel_entry::gemm;
 using spacemit_kernels::q41_block;
 using spacemit_kernels::q41_zero_point_mode;
 using spacemit_kernels::q51_block;
 
-static kernel::gemm_context make_gemm_context(ggml::spacemit::context & ctx, const ggml_tensor * activation) {
+static gemm::gemm_context make_gemm_context(ggml::spacemit::context & ctx, const ggml_tensor * activation) {
     return {
         *ctx.runtime, ctx.ith, ctx.nth,
-        { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
-        { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+        { gemm::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+        { gemm::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
         ctx.a_reuse_src == activation,
     };
 }
 
-static kernel::gemm_shape gemm_shape_of(const ggml_tensor * op) {
+static gemm::gemm_shape gemm_shape_of(const ggml_tensor * op) {
     const auto * a = op->src[1];
     return { size_t(a->ne[1] * a->ne[2] * a->ne[3]), size_t(op->src[0]->ne[1]), size_t(a->ne[0]) };
 }
 
 template <typename Block>
-using quant_gemm_problem = kernel::gemm_problem<kernel::row_major_view<const float>, Block, kernel::row_major_view<float>>;
+using quant_gemm_problem = gemm::gemm_problem<gemm::row_major_view<const float>, Block, gemm::row_major_view<float>>;
 
 template <typename Block, typename... Metadata>
 static quant_gemm_problem<Block> make_gemm_problem(const ggml_tensor * op, Metadata... metadata) {
@@ -292,9 +292,9 @@ static quant_gemm_problem<Block> make_gemm_problem(const ggml_tensor * op, Metad
     const bool standalone = !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w);
     return {
         gemm_shape_of(op),
-        { kernel::row_major_view<const float>::from_raw(a->data), a->nb[1], ggml_is_matrix(a) },
+        { gemm::row_major_view<const float>::from_raw(a->data), a->nb[1], ggml_is_matrix(a) },
         { static_cast<const Block *>(w->data), standalone, metadata... },
-        { kernel::row_major_view<float>::from_raw(op->data), op->nb[1] },
+        { gemm::row_major_view<float>::from_raw(op->data), op->nb[1] },
     };
 }
 #endif
@@ -727,7 +727,7 @@ private:
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
                 src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
                 auto exec = make_gemm_context(ctx, src1);
-                if (kernel::gemm_dispatch(make_gemm_problem<q51_block>(op), exec)) {
+                if (gemm::gemm_dispatch(make_gemm_problem<q51_block>(op), exec)) {
                     return;
                 }
             }
@@ -1795,17 +1795,17 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
 }
 
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op,
-                                   const kernel::gemm_im2col_3x3 * col = nullptr) {
+                                   const gemm::gemm_im2col_3x3 * col = nullptr) {
     auto exec = make_gemm_context(ctx, op->src[1]);
-    using input  = kernel::row_major_view<const _Float16>;
-    using output = kernel::row_major_view<float>;
-    const kernel::gemm_problem<input, _Float16, output> problem{
+    using input  = gemm::row_major_view<const _Float16>;
+    using output = gemm::row_major_view<float>;
+    const gemm::gemm_problem<input, _Float16, output> problem{
         gemm_shape_of(op),
         { input::from_raw(op->src[1]->data), op->src[1]->nb[1] },
         { static_cast<const _Float16 *>(op->src[0]->data), op->src[0]->nb[1], col },
         { output::from_raw(op->data), op->nb[1] },
     };
-    GGML_ASSERT(kernel::gemm_dispatch(problem, exec));
+    GGML_ASSERT(gemm::gemm_dispatch(problem, exec));
 }
 
 // ggml_conv_2d is mul_mat(reshape(im2col(x)), kernel). The product packs its N panels from x and the
@@ -1829,8 +1829,8 @@ static bool conv2d_im2col_fused_supported(const ggml_tensor * mm) {
 static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor * mm) {
     const auto * col = conv2d_im2col_of(mm);
     const auto * x = col->src[1];
-    const kernel::gemm_im2col_3x3 image{
-        kernel::row_major_view<const float>::from_raw(x->data), x->ne[0], x->ne[1], x->ne[2],
+    const gemm::gemm_im2col_3x3 image{
+        gemm::row_major_view<const float>::from_raw(x->data), x->ne[0], x->ne[1], x->ne[2],
         col->ne[1], col->ne[2], x->nb[1], x->nb[2], x->nb[3],
     };
     forward_dense_f16_pair(ctx, mm, &image);
@@ -1846,7 +1846,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             case GGML_OP_MUL_MAT:
 #if defined(RISCV64_SPACEMIT_IME2)
                 if (dense_f16_pair_supported(op)) {
-                    size = kernel::dense_f16_workspace(n_threads, op->ne[1], op->src[0]->ne[0]);
+                    size = gemm::dense_f16_workspace(n_threads, op->ne[1], op->src[0]->ne[0]);
                     return true;
                 }
 #endif
@@ -2431,7 +2431,7 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        size = kernel::gemm_q41_workspace(gemm_shape_of(op), ggml_is_matrix(op->src[1]), n_threads);
+        size = gemm::gemm_q41_workspace(gemm_shape_of(op), ggml_is_matrix(op->src[1]), n_threads);
         return true;
     }
 
@@ -2440,7 +2440,7 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
             return false;
         }
         auto exec = make_gemm_context(ctx, op->src[1]);
-        const bool ok = kernel::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
+        const bool ok = gemm::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
         if (ok && exec.retain_a) {
             ctx.a_retained_src = op->src[1];
         }
@@ -2460,7 +2460,7 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
             const quant_gemm_problem<q41_block> problems[] = {
                 make_gemm_problem<q41_block>(first, Mode), make_gemm_problem<q41_block>(second, Mode),
             };
-            if (kernel::gemm_dispatch_ffn(problems, exec, trace)) {
+            if (gemm::gemm_dispatch_ffn(problems, exec, trace)) {
                 return true;
             }
         }
@@ -4039,7 +4039,7 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
 
 size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second) {
     using namespace ggml::cpu::riscv64_spacemit;
-    return ggml_spacemit_ffn_f16_eligible(first, second) ? kernel::gemm_f16_ffn_workspace(gemm_shape_of(first)) : 0;
+    return ggml_spacemit_ffn_f16_eligible(first, second) ? gemm::gemm_f16_ffn_workspace(gemm_shape_of(first)) : 0;
 }
 #else
 bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor *, const ggml_tensor *) {

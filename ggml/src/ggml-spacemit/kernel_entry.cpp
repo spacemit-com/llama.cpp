@@ -1,23 +1,683 @@
 #if defined(RISCV64_SPACEMIT_IME2)
 #define GGML_COMMON_DECL_CPP
-#include "../kernel_entry.h"
+#include "kernel_entry.h"
 
-#include "plan.h"
-#include "../repack.h"
-#include "../rvv_kernels.h"
-#include "../spe_kernels.h"
+#include "ggml-impl.h"
+#include "repack.h"
+#include "rvv_kernels.h"
+#include "spe_kernels.h"
 #include <riscv_vector.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 
-namespace spacemit_kernels::kernel {
+namespace spacemit_kernels::kernel_entry::gemm {
+
+void detail::finish_row(float * dst, size_t n, const float * up) {
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        const auto ex = rvv::detail::rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
+        auto y = __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
+        if (up) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(up + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
+
+void detail::finish_row(float * dst, size_t n, epilogue_rmsnorm norm) {
+    float sum = 0.0f;
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        sum += rvv::detail::reduce_sum_f32m2_vlen1024(__riscv_vfmul_vv_f32m2(x, x, vl), vl);
+        i += vl;
+    }
+    const float scale = 1.0f / std::sqrt(sum / float(n) + norm.eps);
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        auto y = __riscv_vfmul_vf_f32m2(__riscv_vle32_v_f32m2(dst + i, vl), scale, vl);
+        if (norm.weight) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(norm.weight + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
 
 namespace {
 
-namespace ime2 = spacemit_kernels::ime2;
 using namespace detail;
+
+using f32_input = gemm_input<row_major_view<const float>>;
+using f32_output = gemm_output<row_major_view<float>>;
+
+inline constexpr size_t m_tile = 16;
+inline constexpr size_t n_tile = 32;
+inline constexpr size_t pack_align = 64;
+
+template <typename View>
+inline constexpr bool native_output_v = std::is_same_v<View, row_major_view<float>>;
+
+template <typename Block>
+size_t quant_weight_span(const gemm_weight<Block> & weight, gemm_shape shape) {
+    constexpr size_t block_k = gemm_traits<Block>::block_k;
+    constexpr size_t block_n = gemm_traits<Block>::block_n;
+    if (!weight.data || uintptr_t(weight.data) % alignof(Block) || shape.k % block_k) {
+        return 0;
+    }
+    const size_t row_bytes = shape.k / block_k * sizeof(Block);
+    const size_t panels = (shape.n - 1) / block_n + 1;
+    return panels <= SIZE_MAX / row_bytes ? panels * row_bytes : 0;
+}
+
+template <typename Block, typename View>
+bool valid_quant_weight(const gemm_weight<Block> & weight, gemm_shape shape, const gemm_output<View> & output) {
+    const size_t bytes = quant_weight_span(weight, shape);
+    return bytes && !overlaps(weight.data, bytes, output.data.data(), span_bytes(output.data, output.stride_bytes, shape.m, shape.n));
+}
+
+inline row_major_view<float> output_tile(const f32_output & output, size_t row, size_t nt) {
+    auto * base = reinterpret_cast<uint8_t *>(output.data.data()) + row * output.stride_bytes;
+    return row_major_view<float>(reinterpret_cast<float *>(base) + nt * n_tile);
+}
+
+// A non-native store owns one completed tile, never a partial K slice.
+template <typename View, typename Compute>
+void write_tile(const gemm_output<View> & output, elementwise op, size_t row, size_t nt,
+                size_t rows, size_t cols, Compute compute) {
+    if constexpr (native_output_v<View>) {
+        compute(f32_output{ output_tile(output, row, nt), output.stride_bytes });
+    } else {
+        alignas(pack_align) float tile[m_tile * n_tile];
+        compute(f32_output{ row_major_view<float>(tile), n_tile * sizeof(float) });
+        const size_t col = nt * n_tile;
+        const size_t stride = output.stride_bytes / View::tile_bytes;
+        for (size_t r = 0; r < rows; ++r) {
+            if (op.silu) {
+                finish_row(tile + r * n_tile, cols, op.up_at(row + r, col));
+            }
+            if constexpr (View::tile_c == 1) {
+                std::copy_n(tile + r * n_tile, cols, output.data.tile_ptr_strided(row + r, col, stride));
+            } else {
+                for (size_t j = 0; j < cols; j += View::tile_c) {
+                    auto * dst = output.data.tile_ptr_strided((row + r) / View::tile_r, (col + j) / View::tile_c, stride);
+                    dst += (row + r) % View::tile_r * View::tile_c;
+                    std::copy_n(tile + r * n_tile + j, std::min(View::tile_c, cols - j), dst);
+                }
+            }
+        }
+    }
+}
+
+inline constexpr size_t q41_k = gemm_traits<q41_block>::block_k;
+inline constexpr size_t max_paired_workers = 16;
+inline constexpr size_t split_k_min = 2048;
+inline constexpr size_t split_n_m_max = 256;
+inline constexpr size_t workspace_align = 128;
+inline constexpr size_t hp_k = 64;
+inline constexpr size_t partial_tile_bytes = m_tile * n_tile * sizeof(_Float16);
+
+inline size_t scratch_bytes(size_t count, size_t stride, size_t overhead) {
+    return count <= (SIZE_MAX - overhead) / stride ? count * stride + overhead : 0;
+}
+
+inline int8_t * aligned_workspace(gemm_buffer workspace, size_t count, size_t stride) {
+    const size_t bytes = scratch_bytes(count, stride, workspace_align - 1);
+    if (!workspace.data.data() || !bytes || bytes > workspace.size) {
+        return nullptr;
+    }
+    return reinterpret_cast<int8_t *>(GGML_PAD(uintptr_t(workspace.data.data()), workspace_align));
+}
+
+inline size_t partials_bytes(size_t mt, size_t nt, size_t slices, size_t table_bytes = 0) {
+    if (!mt || !nt || mt > SIZE_MAX / nt / partial_tile_bytes) {
+        return 0;
+    }
+    return scratch_bytes(slices, mt * nt * partial_tile_bytes, pack_align + table_bytes);
+}
+
+inline bool use_m4(gemm_shape shape, bool is_2d) {
+    return is_2d && shape.m >= 2 && shape.m <= 4 && shape.k > 0 && shape.k % q41_k == 0;
+}
+
+struct small_m_plan {
+    static constexpr size_t block_bytes = q8_blk_size(q41_k, true);
+    size_t blocks;
+    size_t row_bytes;
+    size_t packed_offset;
+    size_t workspace_bytes;
+    bool expand;
+    bool copy;
+    size_t copy_offset;
+};
+
+inline small_m_plan plan_small_m(gemm_shape shape, bool is_2d, bool fixed, size_t tcm_size) {
+    const size_t blocks = div_round_up(shape.k, q41_k);
+    const size_t row_bytes = blocks * small_m_plan::block_bytes;
+    if (use_m4(shape, is_2d)) {
+        const size_t packed_offset = GGML_PAD(shape.m * row_bytes, pack_align);
+        return { blocks, row_bytes, packed_offset, packed_offset + 4 * row_bytes, false, false, 0 };
+    }
+    const bool expand = shape.k <= 2048 && shape.n >= 1024 && blocks <= tcm_size / 512;
+    const size_t offset = expand ? GGML_PAD(blocks * 512, workspace_align) : 0;
+    const bool copy = (!expand || !fixed) && shape.k >= 256 && shape.n >= 256 &&
+                      offset <= tcm_size && row_bytes <= tcm_size - offset;
+    return { blocks, row_bytes, 0, row_bytes, expand, copy, offset };
+}
+
+struct alignas(64) panel_state {
+    std::atomic<size_t> ready[2] = { { 0 }, { 0 } };  // (sequence << 1) | HP format
+    std::atomic<size_t> done{ 0 };
+};
+
+static_assert(std::atomic<size_t>::is_always_lock_free);
+static_assert(sizeof(panel_state) == 64, "Paired B panel state must fit the 64-byte TCM reservation");
+
+struct int8_q41_plan {
+    size_t    groups;
+    size_t    capacity;
+    int8_t *  shared_a;
+    bool      ping_pong;
+    int8_t *  cache;
+    int8_t ** bases;
+    size_t    state_offset;
+};
+
+struct int8_schedule {
+    gemm_shape shape;
+    size_t nth;
+    size_t tcm_size;
+    gemm_buffer workspace;
+    const size_t k = shape.k;
+    const size_t mt = shape.m / m_tile;
+    const size_t nt = shape.n / n_tile;
+    const bool k64 = k % hp_k == 0;
+    const size_t tile_bytes = m_tile * (k + sizeof(float));
+    const size_t panel_bytes = k64 ? n_tile * k + k * sizeof(_Float16) : n_tile * (k + sizeof(float));
+
+    bool supported(bool is_2d, bool standalone, size_t block_k) const {
+        return is_2d && standalone && mt && nt && k && shape.m % m_tile == 0 && shape.n % n_tile == 0 &&
+               k % block_k == 0 && k <= INT32_MAX / (127 * 127) && tcm_size >= panel_bytes + tile_bytes;
+    }
+
+    int8_t * plan_q51(bool is_2d, bool standalone) const {
+        return k64 && supported(is_2d, standalone, gemm_traits<q51_block>::block_k) ?
+               aligned_workspace(workspace, mt, tile_bytes) : nullptr;
+    }
+
+    int8_q41_plan plan_q41() const {
+        // A K32 panel can also hold the per-column FP32 fallback (K is a multiple of 64).
+        static_assert(hp_k * sizeof(_Float16) >= n_tile * sizeof(float), "K32 panel must fit fallback scales");
+        // Share B only for multiple M rounds. PP128's single-round A exchange cannot overlap it.
+        // The shared panels and their per-panel HP flags live until the graph's node barrier.
+        const size_t state_offset = (tcm_size - sizeof(panel_state)) & ~(alignof(panel_state) - 1);
+        const size_t local_tiles = (tcm_size - panel_bytes) / tile_bytes;
+        auto *       cache       = k64 && mt > local_tiles * nth ?
+                                       aligned_workspace(workspace, nt, panel_bytes + 1) : nullptr;
+        size_t       capacity    = cache ? tcm_size / tile_bytes : local_tiles;
+        const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
+        const bool   split_by_m    = k64 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
+        size_t       groups        = split_by_m ? target_groups : 1;
+        if (!split_by_m) {
+            while (groups < nth && (groups * capacity < mt || nth / groups > nt)) {
+                do {
+                    ++groups;
+                } while (nth % groups);
+            }
+        }
+        // With one M16 tile per worker, partition packing independently of GEMM.
+        const bool pp128 = nth == 8 && mt == 8 && nt >= 8;
+        auto * shared_a = pp128 && groups * capacity >= mt ? aligned_workspace(workspace, mt, tile_bytes) : nullptr;
+        if (pp128 && !shared_a && !split_by_m) {
+            groups = std::max(groups, size_t(4));
+        }
+
+        const size_t lanes = nth / groups;
+        // TCM: [one or two N32 panels][A tiles][A scales][pair state].
+        const bool can_pair = k64 && nth == 8 && groups >= 2 && nt >= 2 * lanes &&
+                              state_offset >= panel_bytes + local_tiles * tile_bytes;
+        bool ping_pong = false;
+        int8_t ** bases = nullptr;
+        if (can_pair && !cache && mt == 32 && (k == 2048 || k == 3072) && groups * capacity >= mt) {
+            bases = reinterpret_cast<int8_t **>(aligned_workspace(workspace, nth, sizeof(int8_t *)));
+        } else if (can_pair && cache && local_tiles >= 5 && mt % groups == 0 && nt % (2 * lanes) == 0) {
+            const size_t offset = (nt * (panel_bytes + 1) + 127) & ~size_t(127);
+            if (offset <= workspace.size && workspace.size - offset >= 127 + nth * sizeof(int8_t *)) {
+                const size_t tiles      = mt / groups;
+                const size_t rounds     = (tiles + local_tiles - 1) / local_tiles;
+                const size_t dual_tiles = (state_offset - 2 * panel_bytes) / tile_bytes;
+                ping_pong = dual_tiles * rounds >= tiles;
+                capacity  = ping_pong ? dual_tiles : local_tiles;
+                bases     = reinterpret_cast<int8_t **>(cache + offset);
+            }
+        }
+        return { groups, capacity, shared_a, ping_pong, cache, bases, state_offset };
+    }
+
+};
+
+enum class f16_path { split_n, split_n_blocked, split_mn, paired_k, split_k, stream_k };
+
+struct f16_plan {
+    f16_path path;
+    size_t kb;
+    size_t m_block = 0;
+    size_t m_blocks = 0;
+    size_t n_parts = 0;
+    size_t slices = 0;
+    size_t slots = 0;
+    _Float16 * partials = nullptr;
+};
+
+struct quant_f16_schedule {
+    const gemm_shape shape;
+    const size_t nth;
+    const size_t tcm_size;
+    const gemm_buffer workspace;
+    const size_t m = shape.m;
+    const size_t k = shape.k;
+    const size_t mt_count = div_round_up(m, m_tile);
+    const size_t nt_count = div_round_up(shape.n, n_tile);
+    static constexpr size_t block_k = q41_k;
+
+    size_t k_capacity(size_t rows) const {
+        const size_t capacity = tcm_size / ((rows + n_tile) * sizeof(_Float16));
+        return std::min(k, capacity / block_k * block_k);
+    }
+
+    size_t m_capacity(size_t ks, size_t slots = 1, size_t reserved = 0) const {
+        const size_t reserved_bytes = slots * n_tile * ks * sizeof(_Float16) + reserved;
+        if (!ks || tcm_size <= reserved_bytes) {
+            return 0;
+        }
+        return ((tcm_size - reserved_bytes) / (ks * sizeof(_Float16))) & ~(m_tile - 1);
+    }
+
+    _Float16 * partials(size_t slices, size_t table_bytes = 0) const {
+        const size_t bytes = partials_bytes(mt_count, nt_count, slices, table_bytes);
+        return workspace.data.data() && bytes && workspace.size >= bytes ?
+               reinterpret_cast<_Float16 *>(GGML_PAD(uintptr_t(workspace.data.data()), pack_align)) : nullptr;
+    }
+
+    bool plan_split_mn(size_t kb, f16_plan & plan) const {
+        const size_t m_fit = m_capacity(kb);
+        if (m_fit < m_tile) {
+            return false;
+        }
+        const size_t n_parts = nth >= 4 && nth % 2 == 0 && nt_count >= 2 &&
+                               GGML_PAD(div_round_up(m, nth / 2), m_tile) <= m_fit ? 2 : 1;
+        const size_t m_parts = nth / n_parts;
+        size_t count = std::max(div_round_up(m, m_fit), m_parts);
+        size_t block;
+        do {
+            block = GGML_PAD(div_round_up(m, count), m_tile);
+            if ((count - 1) * block < m) {
+                break;
+            }
+            --count;
+        } while (count > 1);
+        if (block > m_fit || block < m_tile) {
+            return false;
+        }
+        plan = { f16_path::split_mn, kb, block, count, n_parts };
+        return true;
+    }
+
+    bool plan_paired_k(f16_plan & plan) const {
+        if (nth % 2 || nth > max_paired_workers || tcm_size % alignof(uint64_t)) {
+            return false;
+        }
+        const size_t groups = nth / 2;
+        auto * shared = partials(groups, nth * sizeof(uint64_t));
+        if (k % (block_k * groups) || !shared) {
+            return false;
+        }
+        const size_t ks = k / groups;
+        const size_t chunks = div_round_up(nt_count, size_t(2));
+        const size_t fit1 = m_capacity(ks, 1, pack_align);
+        const size_t fit2 = m_capacity(ks, 2, pack_align);
+        if (fit1 < m_tile) {
+            return false;
+        }
+        const size_t passes = div_round_up(m, 2 * fit1);
+        const size_t slots = chunks > 1 && fit2 >= m_tile && div_round_up(m, 2 * fit2) == passes ? 2 : 1;
+        const size_t m_fit = slots == 2 ? fit2 : fit1;
+        if (fit1 < 128 && k % (block_k * nth) == 0) {
+            const size_t fit = m_capacity(k / nth);
+            if (fit >= m_tile && div_round_up(m, std::min(std::max(m, m_tile), fit)) < passes) {
+                return false;
+            }
+        }
+
+        plan = { f16_path::paired_k, ks, m_fit, 0, 0, groups, slots, shared };
+        return true;
+    }
+
+    f16_plan plan(bool native_output) const {
+        const size_t kb = k_capacity(m_tile);
+        if (k < split_k_min) {
+            if (m <= split_n_m_max) {
+                const size_t pitch = k_capacity(mt_count * m_tile);
+                if (!native_output && (pitch ? pitch : kb) < k) {
+                    return { f16_path::stream_k, pitch ? pitch : kb };
+                }
+                if (pitch >= block_k) {
+                    return { f16_path::split_n, pitch };
+                }
+                const size_t m_fit = m_capacity(kb);
+                if (m_fit >= m_tile) {
+                    return { f16_path::split_n_blocked, kb, m_fit };
+                }
+            } else {
+                if (!native_output && kb < k) {
+                    return { f16_path::stream_k, kb };
+                }
+                f16_plan mn{};
+                if (plan_split_mn(kb, mn)) {
+                    return mn;
+                }
+            }
+        }
+        f16_plan paired{};
+        if (plan_paired_k(paired)) {
+            return paired;
+        }
+        for (size_t slices = nth; slices; --slices) {
+            if (k % (block_k * slices)) {
+                continue;
+            }
+            const size_t ks = k / slices;
+            const size_t m_fit = m_capacity(ks);
+            auto * shared = partials(slices);
+            if (m_fit >= m_tile && shared) {
+                return { f16_path::split_k, ks, std::min(mt_count * m_tile, m_fit), 0, 0, slices, 0, shared };
+            }
+        }
+        return { f16_path::stream_k, kb };
+    }
+};
+
+inline size_t ffn_pack_bytes(gemm_shape shape) {
+    return GGML_PAD(shape.m, m_tile) * shape.k * sizeof(_Float16) + pack_align - 1;
+}
+
+struct ffn_plan {
+    size_t kb;
+    _Float16 * packed;
+};
+
+inline ffn_plan plan_ffn(const quant_f16_schedule & schedule) {
+    const size_t kb = schedule.k_capacity(schedule.mt_count * m_tile);
+    const auto & ws = schedule.workspace;
+    if (kb < q41_k || !ws.data.data() || ws.size < ffn_pack_bytes(schedule.shape)) {
+        return {};
+    }
+    return { kb, reinterpret_cast<_Float16 *>(GGML_PAD(uintptr_t(ws.data.data()), pack_align)) };
+}
+
+inline int64_t dense_f16_k_block(int64_t k, int64_t m_pad) {
+    if (k % 8 != 0) {
+        return k;
+    }
+    int64_t kc = 416 * 1024 / (int64_t) (m_pad * sizeof(_Float16));
+    kc = kc >= 72 ? kc / 72 * 72 : std::max<int64_t>(8, kc / 8 * 8);
+    return kc * 3 / 2 >= k ? k : kc;
+}
+
+struct dense_workspace_layout {
+    size_t m_pad;
+    size_t k_pad;
+    size_t worker_bytes;
+    size_t bytes;
+};
+
+inline dense_workspace_layout dense_layout(size_t nth, size_t m, size_t k) {
+    if (!nth || !m || !k || m > INT32_MAX || k > INT32_MAX) {
+        return {};
+    }
+    const size_t m_pad = GGML_PAD(m, m_tile);
+    const size_t k_pad = GGML_PAD(k, 8);
+    const size_t worker_bytes = n_tile * (k_pad * sizeof(_Float16) + m_pad * sizeof(float));
+    const size_t bytes = scratch_bytes(nth, worker_bytes, workspace_align - 1 + m_pad * k_pad * sizeof(_Float16));
+    return { m_pad, k_pad, worker_bytes, bytes };
+}
+
+struct dense_plan {
+    dense_workspace_layout layout;
+    _Float16 * a;
+    size_t kc;
+    size_t tcm_panels;
+};
+
+inline dense_plan plan_dense(gemm_shape shape, const gemm_im2col_3x3 * col, const gemm_context & ctx) {
+    const auto layout = dense_layout(ctx.nth, shape.m, shape.k);
+    if (!layout.bytes || ctx.workspace.size < layout.bytes) {
+        return {};
+    }
+    auto * a = reinterpret_cast<_Float16 *>(aligned_workspace(ctx.workspace, layout.m_pad * layout.k_pad, sizeof(_Float16)));
+    if (!a) {
+        return {};
+    }
+    size_t kc = dense_f16_k_block(layout.k_pad, layout.m_pad);
+    if (col) {
+        kc = col->channels == 1 ? layout.k_pad : std::max<size_t>(72, kc / 72 * 72);
+    }
+    const size_t panel_bytes = n_tile * kc * sizeof(_Float16);
+    const size_t tile_bytes = layout.m_pad * n_tile * sizeof(float);
+    const size_t panels = ctx.tcm.data.data() && ctx.tcm.size >= panel_bytes + tile_bytes ?
+                          (ctx.tcm.size - panel_bytes) / tile_bytes : 0;
+    return { layout, a, kc, panels };
+}
+
+// Row-major F16 rows into one [depth/8][panel][8] panel, two 64-bit words per K8 group.
+static void pack_f16_rows_k8(_Float16 * dst, const char * src, size_t row_bytes, int rows, int depth, int panel) {
+    const size_t step = (size_t) panel * 2;
+    for (int r = 0; r < rows; ++r) {
+        const char * in  = src + r * row_bytes;
+        uint64_t *   out = (uint64_t *) dst + r * 2;
+        for (int k = 0; k < depth; k += 8, in += 16, out += step) {
+            memcpy(out, in, 16);
+        }
+    }
+}
+
+// Columns [k0, k0 + kb) of rows [start, start + rows) as one zero-padded [kb/8][panel][8] panel.
+static void pack_f16_panel(_Float16 * dst, const _Float16 * src, size_t row_bytes, int64_t depth, int64_t start, int rows, int panel,
+                           int64_t k0, int64_t kb) {
+    const char * data = reinterpret_cast<const char *>(src) + start * row_bytes;
+    if (rows != panel || depth == 9) {
+        memset(dst, 0, panel * GGML_PAD(kb, 8) * sizeof(_Float16));
+    }
+    if (depth == 9) {
+        // The first single-channel 3x3 convolution needs one padded K8 block.
+        for (int r = 0; r < rows; ++r) {
+            const auto * in = (const _Float16 *) (data + r * row_bytes);
+            memcpy(dst + r * 8, in, 8 * sizeof(_Float16));
+            dst[(panel + r) * 8] = in[8];
+        }
+        return;
+    }
+    pack_f16_rows_k8(dst, data + k0 * sizeof(_Float16), row_bytes, rows, (int) kb, panel);
+}
+
+// K extent of one block: the packed rows of all M panels, m_pad * kc F16, fit the L2 of a core cluster.
+// A multiple of 72 keeps whole groups of eight 3x3 input channels together.
+// Columns [j, j + cols) of the im2col matrix (one column per output pixel), input channels
+// [c0, c0 + cn), as one zero-padded [9 * cn / 8][32][8] panel packed from the im2col input.
+// cn is a multiple of 8, or 1 for a single-channel input, whose nine taps pad to two K8 blocks.
+static void pack_im2col_3x3_panel(_Float16 * dst, const gemm_im2col_3x3 & col, int64_t j, int cols, int64_t c0, int64_t cn) {
+    const int64_t w  = col.width;
+    const int64_t h  = col.height;
+    const int64_t ow = col.out_width;
+    const int64_t oh = col.out_height;
+    // runs of output pixels that share one output row
+    struct run {
+        const char * plane;
+        int64_t      oy;
+        int          ox;
+        int          len;
+        int          at;
+    };
+    run runs[32];
+    int n_runs = 0;
+    for (int r = 0; r < cols; ) {
+        const int64_t row = (j + r) / ow;
+        const int     ox  = (int) ((j + r) % ow);
+        const int     len = (int) std::min<int64_t>(cols - r, ow - ox);
+        runs[n_runs++] = { (const char *) col.image.data() + (row / oh) * col.batch_bytes, row % oh, ox, len, r };
+        r += len;
+    }
+    // t[9 * channel + 3 * ky + kx][pixel] for eight channels, i.e. nine K8 blocks
+    alignas(64) uint16_t t[72 * 32];
+    const int group  = cn == 1 ? 1 : 8;
+    const int blocks = cn == 1 ? 2 : 9;
+    if (cols < 32 || group < 8) {
+        memset(t, 0, sizeof(t));
+    }
+    const vfloat32m2_t zero = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+    for (int64_t g = 0; g < cn; g += 8) {
+        for (int c = 0; c < group; ++c) {
+            // A large channel plane is first read here: fetch the rows of the next one early.
+            if (col.channel_bytes >= 8192 && c0 + g + c + 1 < col.channels) {
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &  s     = runs[i];
+                    const char * plane = s.plane + (c0 + g + c + 1) * col.channel_bytes;
+                    for (int64_t y = std::max<int64_t>(0, 2 * s.oy - 1); y <= std::min<int64_t>(h - 1, 2 * s.oy + 1); ++y) {
+                        const int64_t first = std::max<int64_t>(0, 2 * (int64_t) s.ox - 1);
+                        const int64_t count = std::min<int64_t>(w - first, 2 * s.len + 1);
+                        const char * row = plane + y * col.row_bytes + first * sizeof(float);
+                        for (int64_t o = 0; o < count * (int64_t) sizeof(float); o += 64) {
+                            __builtin_prefetch(row + o, 0, 3);
+                        }
+                    }
+                }
+            }
+            for (int ky = 0; ky < 3; ++ky) {
+                uint16_t * taps = t + (c * 9 + ky * 3) * 32;
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &   s = runs[i];
+                    const int64_t y = 2 * s.oy - 1 + ky;
+                    if (y < 0 || y >= h) {
+                        for (int kx = 0; kx < 3; ++kx) {
+                            memset(taps + kx * 32 + s.at, 0, s.len * sizeof(uint16_t));
+                        }
+                        continue;
+                    }
+                    // Even and odd input pixels of the run are the centre and right taps; the left tap is
+                    // the right tap of the previous output pixel.
+                    const float * in    = (const float *) (s.plane + (c0 + g + c) * col.channel_bytes + y * col.row_bytes) + 2 * s.ox;
+                    const size_t  avail = (size_t) std::min<int64_t>(2 * s.len, w - 2 * s.ox);
+                    const vfloat16m1_t v      = __riscv_vfncvt_f_f_w_f16m1(__riscv_vle32_v_f32m2_tu(zero, in, avail), 64);
+                    const vuint32m1_t  pairs  = __riscv_vreinterpret_v_u16m1_u32m1(__riscv_vreinterpret_v_f16m1_u16m1(v));
+                    const vuint16mf2_t centre = __riscv_vnsrl_wx_u16mf2(pairs, 0, s.len);
+                    const vuint16mf2_t right  = __riscv_vnsrl_wx_u16mf2(pairs, 16, s.len);
+                    uint16_t first = 0;
+                    if (s.ox > 0) {
+                        const _Float16 f = (_Float16) in[-1];
+                        memcpy(&first, &f, sizeof(first));
+                    }
+                    __riscv_vse16_v_u16mf2(taps + s.at, __riscv_vslide1up_vx_u16mf2(right, first, s.len), s.len);
+                    __riscv_vse16_v_u16mf2(taps + 32 + s.at, centre, s.len);
+                    __riscv_vse16_v_u16mf2(taps + 64 + s.at, right, s.len);
+                }
+            }
+        }
+        // each [8][32] block becomes [32][8] panel rows
+        auto * out = (uint16_t *) (dst + g / 8 * 9 * 256);
+        for (int q = 0; q < blocks; ++q) {
+            const uint16_t * tq = t + q * 8 * 32;
+            const vuint16mf2x8_t block = __riscv_vcreate_v_u16mf2x8(
+                __riscv_vle16_v_u16mf2(tq, 32), __riscv_vle16_v_u16mf2(tq + 32, 32),
+                __riscv_vle16_v_u16mf2(tq + 64, 32), __riscv_vle16_v_u16mf2(tq + 96, 32),
+                __riscv_vle16_v_u16mf2(tq + 128, 32), __riscv_vle16_v_u16mf2(tq + 160, 32),
+                __riscv_vle16_v_u16mf2(tq + 192, 32), __riscv_vle16_v_u16mf2(tq + 224, 32));
+            __riscv_vsseg8e16_v_u16mf2x8(out + q * 256, block, 32);
+        }
+    }
+}
+
+// Per-worker scratch is [K block of B][N panels of F32 sums], in TCM when possible.
+void dense_f16_blocked(const dense_problem & problem, gemm_context & ctx, const dense_plan & plan) {
+    const int64_t k = plan.layout.k_pad;
+    const int64_t kc = plan.kc;
+    auto * a = plan.a;
+    const auto & [shape, input, weight, output, epilogue] = problem;
+    const auto * col = weight.col;
+    const size_t ldc = output.stride_bytes / sizeof(float);
+    const int64_t n = shape.n;
+    const int64_t m = shape.m;
+    const int64_t m_pad = plan.layout.m_pad;
+    const size_t panel_bytes = size_t(32) * kc * sizeof(_Float16);
+    char * scratch = plan.tcm_panels ? reinterpret_cast<char *>(ctx.tcm.data.data()) :
+                      reinterpret_cast<char *>(a + m_pad * k) + ctx.ith * plan.layout.worker_bytes;
+    const int64_t nb = plan.tcm_panels ? plan.tcm_panels : 1;
+    auto * b     = (_Float16 *) scratch;
+    auto * tiles = (float *) (scratch + panel_bytes);
+    const int64_t panels = (n + 31) / 32;
+    const int64_t p_end  = panels * (ctx.ith + 1) / ctx.nth;
+    for (int64_t p = panels * ctx.ith / ctx.nth; p < p_end; p += nb) {
+        const int64_t count = std::min(nb, p_end - p);
+        for (int64_t k0 = 0; k0 < k; k0 += kc) {
+            const int64_t kb = std::min(kc, k - k0);
+            for (int64_t q = 0; q < count; ++q) {
+                const int64_t j    = (p + q) * 32;
+                const int     cols = (int) std::min<int64_t>(32, n - j);
+                if (col) {
+                    pack_im2col_3x3_panel(b, *col, j, cols, k0 / 9, col->channels == 1 ? 1 : kb / 9);
+                } else {
+                    pack_f16_panel(b, weight.data, weight.stride_bytes, shape.k, j, cols, 32, k0, kb);
+                }
+                float * tile = tiles + q * m_pad * 32;
+                for (int64_t i = 0; i < m; i += 16) {
+                    // packed A is [k/8][16][8] per M panel: 16 F16 per unit of K
+                    _Float16 *   ai   = a + i * k + k0 * 16;
+                    const size_t rows = (size_t) std::min<int64_t>(16, m - i);
+                    if (k0 == 0) {
+                        ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
+                            kb, b, ai, tile + i * 32, rows, 32, 32);
+                    } else {
+                        ime2::gemm_kernel_f16f16f32_m16_vfwmadot_add(kb, b, ai, tile + i * 32, rows, 32, 32);
+                    }
+                }
+            }
+        }
+        for (int64_t q = 0; q < count; ++q) {
+            const int64_t j     = (p + q) * 32;
+            const size_t  bytes = (size_t) std::min<int64_t>(32, n - j) * sizeof(float);
+            const float * tile  = tiles + q * m_pad * 32;
+            for (int64_t i = 0; i < m; ++i) {
+                memcpy(output.data.data() + i * ldc + j, tile + i * 32, bytes);
+            }
+        }
+    }
+}
+
+size_t image_span(const gemm_im2col_3x3 & col, gemm_shape shape) {
+    if (!col.image.data() || col.channels <= 0 || size_t(col.channels) != shape.k / 9 || shape.k % 9 ||
+        col.width <= 0 || col.height <= 0 || col.width > INT32_MAX || col.height > INT32_MAX ||
+        col.out_width <= 0 || col.out_height <= 0 || col.out_width > (col.width + 1) / 2 || col.out_height > (col.height + 1) / 2) {
+        return 0;
+    }
+    const size_t plane = span_bytes(col.image, col.row_bytes, col.height, col.width);
+    if (!plane || col.channel_bytes < plane || col.channel_bytes % sizeof(float)) {
+        return 0;
+    }
+    const size_t batch = scratch_bytes(col.channels - 1, col.channel_bytes, plane);
+    const size_t last = (shape.n - 1) / (size_t(col.out_width) * col.out_height);
+    if (!batch || (last && (col.batch_bytes < batch || col.batch_bytes % sizeof(float)))) {
+        return 0;
+    }
+    return last ? scratch_bytes(last, col.batch_bytes, batch) : batch;
+}
+
+namespace ime2 = spacemit_kernels::ime2;
 using namespace mlir::speir;
 using a_panel = ConstAlignedPackedPtr<_Float16, Tile2D<16, 8>, 64, RowMajor>;
 using b_panel = ConstAlignedPackedPtr<_Float16, Tile2D<32, 8>, 64, RowMajor>;
@@ -716,5 +1376,55 @@ template bool detail::executor<q51_block>::compute(
 template bool detail::executor<q51_block>::compute(
     gemm_shape, const f32_input &, const gemm_weight<q51_block> &, const gemm_output<tile_8x8_view<_Float16>> &, gemm_context &, elementwise);
 
-}  // namespace spacemit_kernels::kernel
+size_t dense_f16_workspace(int n_threads, size_t m, size_t k) {
+    return dense_layout(n_threads, m, k).bytes;
+}
+
+bool detail::executor<_Float16>::compute(gemm_shape shape, const gemm_input<input_view> & input,
+                                         const gemm_weight<_Float16> & weight, const f32_output & output,
+                                         gemm_context & ctx, elementwise) {
+    if (shape.k != 9 && shape.k % 8) {
+        return false;
+    }
+    const auto * col = weight.col;
+    const size_t weight_bytes = col ? image_span(*col, shape) :
+        span_bytes(row_major_view<const _Float16>(weight.data), weight.stride_bytes, shape.n, shape.k);
+    const auto * data = col ? static_cast<const void *>(col->image.data()) : weight.data;
+    const size_t dst_bytes = span_bytes(output.data, output.stride_bytes, shape.m, shape.n);
+    if (!weight_bytes || overlaps(data, weight_bytes, output.data.data(), dst_bytes)) {
+        return false;
+    }
+    const auto plan = plan_dense(shape, col, ctx);
+    if (!plan.a) {
+        return false;
+    }
+    const int64_t k = plan.layout.k_pad;
+    const int64_t m_pad = plan.layout.m_pad;
+    const int64_t n = shape.n;
+    const int64_t m = shape.m;
+    const size_t ldc = output.stride_bytes / sizeof(float);
+    auto * a = plan.a;
+    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
+        pack_f16_panel(a + i * k, input.data.data(), input.stride_bytes, shape.k, i,
+                       int(std::min<int64_t>(16, m - i)), 16, 0, shape.k);
+    }
+    ctx.runtime.sync();
+    if (col || plan.kc < size_t(k)) {
+        dense_f16_blocked({ shape, input, weight, output }, ctx, plan);
+        return true;
+    }
+    auto * b = a + (m_pad + 32 * ctx.ith) * k;
+    GGML_ASSERT((uintptr_t) (b + 32 * k) <= (uintptr_t) ctx.workspace.data.data() + ctx.workspace.size);
+    for (int64_t j = ctx.ith * 32; j < n; j += ctx.nth * 32) {
+        const int cols = int(std::min<int64_t>(32, n - j));
+        pack_f16_panel(b, weight.data, weight.stride_bytes, shape.k, j, cols, 32, 0, shape.k);
+        for (int64_t i = 0; i < m; i += 16) {
+            ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
+                k, b, a + i * k, output.data.data() + i * ldc + j, size_t(std::min<int64_t>(16, m - i)), cols, ldc);
+        }
+    }
+    return true;
+}
+
+}  // namespace spacemit_kernels::kernel_entry::gemm
 #endif  // RISCV64_SPACEMIT_IME2
