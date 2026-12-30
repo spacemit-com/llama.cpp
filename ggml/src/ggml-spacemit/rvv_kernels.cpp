@@ -3605,6 +3605,26 @@ static inline size_t repeat_row_offset(const ggml_tensor * t, int64_t ir, bool p
     return i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
 }
 
+template <typename T>
+static inline void repeat_copy_row(const T * src, T * dst, int64_t ne0, size_t stride) {
+    for (int64_t i = 0; i < ne0;) {
+        const T * p = (const T *) ((const char *) src + i * stride);
+        if constexpr (std::is_same_v<T, int32_t>) {
+            const size_t vl = __riscv_vsetvl_e32m4(ne0 - i);
+            const auto vec  = stride == sizeof(T) ? __riscv_vle32_v_i32m4(p, vl) : __riscv_vlse32_v_i32m4(p, stride, vl);
+            __riscv_vse32_v_i32m4(dst + i, vec, vl);
+            i += vl;
+        } else if constexpr (std::is_same_v<T, int16_t>) {
+            const size_t vl = __riscv_vsetvl_e16m4(ne0 - i);
+            const auto vec  = stride == sizeof(T) ? __riscv_vle16_v_i16m4(p, vl) : __riscv_vlse16_v_i16m4(p, stride, vl);
+            __riscv_vse16_v_i16m4(dst + i, vec, vl);
+            i += vl;
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+}
+
 template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;
@@ -3652,25 +3672,7 @@ template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, g
             T * src_row = (T *) ((char *) src0->data + repeat_row_offset(src0, ir, src_packed));
             T * dst_row = (T *) ((char *) dst->data + repeat_row_offset(dst, ir, dst_packed));
 
-            int64_t length = dst->ne[0];
-            int64_t idx    = 0;
-            size_t  vl     = 0;
-
-            while (length > 0) {
-                if constexpr (std::is_same_v<T, int32_t>) {
-                    vl             = __riscv_vsetvl_e32m4(length);
-                    vint32m4_t vec = __riscv_vle32_v_i32m4(src_row + idx, vl);
-                    __riscv_vse32_v_i32m4(dst_row + idx, vec, vl);
-                } else if constexpr (std::is_same_v<T, int16_t>) {
-                    vl             = __riscv_vsetvl_e16m4(length);
-                    vint16m4_t vec = __riscv_vle16_v_i16m4((src_row + idx), vl);
-                    __riscv_vse16_v_i16m4((dst_row + idx), vec, vl);
-                } else {
-                    GGML_ABORT("fatal error");
-                }
-                idx += vl;
-                length -= vl;
-            }
+            repeat_copy_row(src_row, dst_row, dst->ne[0], src0->nb[0]);
         }
     } else {
         GGML_ABORT("fatal error");
@@ -3702,27 +3704,8 @@ template <typename T> void forward_repeat_dim1(ggml::spacemit::context & ctx, gg
         T * dst_batch = (T *) ((char *) dst->data + i2 * dst->nb[2] + i3 * dst->nb[3]);
 
         for (int64_t i1 = 0; i1 < ne1; i1++) {
-            T *     dst_ptr = (T *) ((char *) dst_batch + i1 * dst->nb[1]);
-            int64_t length  = ne0;
-            int64_t idx     = 0;
-
-            while (length > 0) {
-                if constexpr (std::is_same_v<T, int32_t>) {
-                    size_t     vl  = __riscv_vsetvl_e32m4(length);
-                    vint32m4_t vec = __riscv_vle32_v_i32m4(src_base + idx, vl);
-                    __riscv_vse32_v_i32m4(dst_ptr + idx, vec, vl);
-                    idx += vl;
-                    length -= vl;
-                } else if constexpr (std::is_same_v<T, int16_t>) {
-                    size_t     vl  = __riscv_vsetvl_e16m4(length);
-                    vint16m4_t vec = __riscv_vle16_v_i16m4((src_base + idx), vl);
-                    __riscv_vse16_v_i16m4((dst_ptr + idx), vec, vl);
-                    idx += vl;
-                    length -= vl;
-                } else {
-                    GGML_ABORT("fatal error");
-                }
-            }
+            T * dst_ptr = (T *) ((char *) dst_batch + i1 * dst->nb[1]);
+            repeat_copy_row(src_base, dst_ptr, ne0, src0->nb[0]);
         }
     }
 }
