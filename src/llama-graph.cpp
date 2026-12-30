@@ -2260,7 +2260,14 @@ ggml_tensor * llm_graph_context::build_fa_packed_k(
     const int64_t padded_tokens = (tokens + 63) / 64 * 64;
     const int64_t dense_elems = depth * heads * tokens;
     const int64_t packed_elems = depth * heads * padded_tokens;
-    ggml_tensor * storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems + packed_elems);
+    ggml_tensor * storage = nullptr;
+    if (use_packed_cache) {
+        if (fa_k_scratch == nullptr) fa_k_scratch = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems);
+        GGML_ASSERT(fa_k_scratch->ne[0] == dense_elems);
+        storage = fa_k_scratch;
+    } else {
+        storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems + packed_elems);
+    }
     ggml_tensor * dense = ggml_view_3d(ctx0, storage, depth, heads, tokens,
         depth * sizeof(ggml_fp16_t), depth * heads * sizeof(ggml_fp16_t), 0);
     ggml_tensor * result = ggml_cpy(ctx0, cur, dense);
@@ -2317,7 +2324,14 @@ ggml_tensor * llm_graph_context::build_fa_packed_v(
     const int64_t padded_tokens = (tokens + 63) / 64 * 64;
     const int64_t dense_elems = depth * heads * tokens;
     const int64_t packed_elems = depth * heads * padded_tokens;
-    ggml_tensor * storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems + packed_elems);
+    ggml_tensor * storage = nullptr;
+    if (use_packed_cache) {
+        if (fa_v_scratch == nullptr) fa_v_scratch = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems);
+        GGML_ASSERT(fa_v_scratch->ne[0] == dense_elems);
+        storage = fa_v_scratch;
+    } else {
+        storage = ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, dense_elems + packed_elems);
+    }
     ggml_tensor * dense = ggml_view_3d(ctx0, storage, depth, heads, tokens,
         depth * sizeof(ggml_fp16_t), depth * heads * sizeof(ggml_fp16_t), 0);
     ggml_tensor * result = ggml_cpy(ctx0, cur, dense);

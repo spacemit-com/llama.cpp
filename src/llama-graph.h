@@ -1195,6 +1195,10 @@ struct llm_graph_context {
     llm_graph_result * res;
 
     ggml_context * ctx0 = nullptr;
+
+    // Reused only by the persistent packed KV prefill path; K and V have separate scratch.
+    mutable ggml_tensor * fa_k_scratch = nullptr;
+    mutable ggml_tensor * fa_v_scratch = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
