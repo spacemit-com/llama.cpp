@@ -1,5 +1,5 @@
+#include "ggml-hrx-common.h"
 #include "ggml-hrx-ops.h"
-#include "kernels.h"
 
 #include <climits>
 #include <string>
@@ -34,8 +34,15 @@ static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGM
 }
 
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    // Neither kernel applies the optional weight and activation scales.
+    if (op->src[2] || op->src[3]) {
+        return false;
+    }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
+    if (op->src[2] != nullptr || op->src[3] != nullptr) {
+        return false;
+    }
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
@@ -73,7 +80,11 @@ static bool ggml_hrx_mul_mat_use_wmma(const ggml_tensor * node, const int64_t xs
     return xs[0] == 1;
 }
 
-bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx,
+                         const ggml_tensor *        node,
+                         const char *               vec_kernel,
+                         const char *               tiled_kernel,
+                         const char *               wmma_kernel) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
 
@@ -95,7 +106,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const int64_t n_batch = x->ne[2] * x->ne[3];
 
     ggml_hrx_kernel_desc desc;
-    desc.symbol = wmma ? ggml_hrx_kernels::mul_mat_wmma : vec ? ggml_hrx_kernels::mul_mat_vec_xs : ggml_hrx_kernels::mul_mat_tiled;
+    desc.symbol = (wmma ? wmma_kernel : vec ? vec_kernel : tiled_kernel);
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
     if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });

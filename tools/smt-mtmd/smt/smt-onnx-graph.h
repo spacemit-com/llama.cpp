@@ -29,7 +29,6 @@ class onnx_graph {
     std::vector<Ort::ValueInfo> outputs;
 
     void insert(const std::string & type, const names & args, const names & results, node_attrs attrs);
-    std::string constant(const shape & data);
 
   public:
     explicit onnx_graph(int version) : opset(version) {}
@@ -44,6 +43,7 @@ class onnx_graph {
     std::string transpose(const std::string & x, const shape & perm);
     std::string squeeze(const std::string & x, const shape & axes);
     std::string cast(const std::string & x, ONNXTensorElementDataType type, const std::string & result = {});
+    std::string constant(const shape & data);
     std::string scalar(float value);
     Ort::Value fp16_tensor(const shape & dims);
     std::string initializer(const std::string & name, Ort::Value value);

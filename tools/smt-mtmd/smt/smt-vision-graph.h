@@ -41,6 +41,7 @@ class vision_graph : protected onnx_graph {
 };
 
 vision_import import_fastvlm(vision_weights & weights);
+vision_import import_minicpm(const vision_weights & weights);
 vision_import import_qwen(const vision_weights & weights);
 
 }  // namespace smt_media

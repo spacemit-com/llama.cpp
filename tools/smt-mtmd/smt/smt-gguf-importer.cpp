@@ -11,6 +11,9 @@ vision_import import_vision_gguf(const std::string & path) {
     if (projector == "qwen3vl_merger") {
         return import_qwen(weights);
     }
+    if (projector == "minicpmo5" || projector == "minicpmo5_5") {
+        return import_minicpm(weights);
+    }
     if (projector == "fastvlm") {
         return import_fastvlm(weights);
     }

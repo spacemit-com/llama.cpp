@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+struct mtmd_decoder_pos;
+
 struct smt_vision_context {
     smt_vision_context(const smt_vision_context &)             = delete;
     smt_vision_context & operator=(const smt_vision_context &) = delete;
@@ -26,6 +28,9 @@ struct smt_vision_context {
     std::vector<float> encode_image(const std::string & binary_path);
 
     std::vector<float> encode_image_mem(const uint8_t * data, size_t len, int32_t width = 0, int32_t height = 0);
+
+    std::vector<float> encode_minicpm(const std::vector<uint8_t> & data, const std::vector<float> & separators,
+                                      std::vector<mtmd_decoder_pos> & positions, int32_t & n_pos);
 
     // Get the hidden size (embedding dimension)
     int64_t hidden_size() const;
