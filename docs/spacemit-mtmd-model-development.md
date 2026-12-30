@@ -110,9 +110,9 @@ needs changes.
 
 ## A.3 Export the ONNX vision model
 
-Prefer a **static** image size — it is friendlier to the SpacemiT EP and makes
-warmup and profiling easier. First write a Python reference wrapper that keeps
-only the image → image-embeddings path:
+The SMT vision wrapper requires one float32 input with fixed, positive
+dimensions. Choose an image size that matches the preprocessing pipeline.
+First write a Python reference wrapper for the image-to-embedding path.
 
 ```python
 class VisionToLlmEmbedding(torch.nn.Module):
@@ -134,14 +134,15 @@ commonly name these fields `vision_tower`, `vision_model`,
 Export guidance:
 
 - Use an opset that the ORT / SpacemiT EP supports stably.
-- Use float32 NCHW input unless the SpacemiT ORT sample engine requires otherwise.
+- Use NCHW layout for the FastVLM preprocessing path.
 - FP16 weights are fine, but confirm the input/output contract.
 - Keep the output as float — the server currently receives `std::vector<float>`.
 - Prefer a fixed `1x3xHxW` input.
 
 After export, check the input/output `name`, `dtype`, `shape`, and verify:
 
-- Input shape is static and positive (warmup checks static input).
+- The model declares a static float32 input. The wrapper checks the declared
+  shape, dtype and input byte count even when ONNX warmup is disabled.
 - Output element count is divisible by `text_model.hidden_size`.
 - Output represents the final image embeddings, not logits or intermediate
   features.
@@ -265,6 +266,7 @@ tools/server/server-context.cpp
 tools/server/server-common.cpp
 tools/server/server-media.{h,cpp}
 tools/smt-mtmd/media-worker.{h,cpp}
+tools/smt-mtmd/smt/smt-media-common.{h,cpp}
 tools/smt-mtmd/smt/smt-vision-wrapper.{h,cpp}
 tools/smt-mtmd/smt/smt-vision-preprocess.{h,cpp}
 tools/smt-mtmd/CMakeLists.txt
@@ -281,20 +283,18 @@ Prefer solving it in model preparation:
 
 | Symptom | Prefer |
 | --- | --- |
-| ONNX output is not `[n_tokens, hidden_size]` | re-export ONNX with the projector/resampler included |
+| Vision output width differs from the LLM hidden size | re-export ONNX with the projector/resampler included |
 | image resize/normalize mismatch | fix the prep script or add a `vision_preprocess` config |
 | GGUF conversion fails but the text LLM is a supported arch | make the converter pick `text_config`, don't touch the C++ runtime first |
-| ORT doesn't support dynamic shape | export a static-shape ONNX |
+| The SMT vision wrapper rejects dynamic input dimensions | export a static-shape ONNX |
 | image token count varies but input can be fixed | fix the input size, fix the output token count |
 | prompt template mismatch | fix the chat template/tokenizer, not decode |
 
-Typical cases that **do** need engine work: `convert_hf_to_gguf.py` lacks the new
-text LLM architecture; the model needs special image boundary tokens; the model
-needs M-RoPE or a special position rule; existing `smt-vision-preprocess.cpp`
-cannot express the preprocessing; the SpacemiT ORT sample engine's I/O API does
-not match the model; the ONNX output needs reshape/transpose/slice/merge before
-injection; the server's media marker rules cannot express the model's
-prompt/image merge rule.
+Extend the engine when the converter lacks the text architecture or the
+server needs new image boundary tokens, position rules or media markers.
+For vision changes, check whether `smt-vision-preprocess.cpp` can produce the
+required tensor and whether `smt-vision-wrapper.cpp` can map the ONNX outputs
+to the embeddings the LLM expects.
 
 ## B.2 Existing SMT server flow
 
@@ -325,7 +325,7 @@ SMT encoding in `tools/server/server-media.cpp`:
 2. media bytes go through `server_media_encode_smt_media`
 3. image data goes through `server_media_encode_smt_image`
 4. `smt_vision_preprocess_if_image`
-5. `smt_vision_context::encode_image`
+5. `smt_vision_context::encode_image_mem`
 6. check embedding shape
 7. produce a `server_media_embd_chunk`
 
@@ -384,22 +384,29 @@ GGUF unless the runtime explicitly needs them.
 
 ## B.5 Add or adjust vision ONNX support
 
-Main files: `tools/smt-mtmd/smt/smt-vision-wrapper.{cpp,h}`.
+[The vision wrapper](../tools/smt-mtmd/smt/smt-vision-wrapper.cpp) loads
+`config.json` in `smt_vision_context::create()`, normalizes the architecture
+name and creates the local `smt_ort_vision_engine`. The engine calls
+[`smt_media::create_spacemit_session()`](../tools/smt-mtmd/smt/smt-media-common.cpp)
+to create an `Ort::Session`.
 
-`smt_vision_context::create()` loads `config.json`, normalizes the architecture
-name, initializes the ORT API, creates the `SpineVisionModelEngine`, creates the
-ONNX session, and warms up. `smt_vision_context::encode_image()` calls
-`SetInputTensor`, `RunSession`, and returns `std::vector<float>`.
+With the plugin SDK, the helper registers the SpacemiT EP library once per
+`Ort::Env` and adds the provider to the session options. The plugin defaults
+to `SPACEMIT_EP_IMPL_BACKEND=default`. In this mode, the first ONNX run uses
+real input even when server warmup is enabled. The legacy SDK path still runs
+a zero-filled input when warmup is requested.
 
-If the new ONNX output is not a 1-D float vector but can be reshaped into image
-embeddings, do that reshape centrally in the wrapper so the server always sees:
+The server passes preprocessed tensor bytes to `encode_image_mem()`.
+Use `encode_image()` for a tensor stored in a file. Both paths validate the
+input, call `Ort::Session::Run()` and return a flat `std::vector<float>`.
 
-```text
-std::vector<float> embd
-embd.size() == n_image_tokens * hidden_size
-```
-
-Do not let `server-common` understand a model's ONNX output details directly.
+For a single output, export float32 embeddings shaped `[tokens, hidden_size]`
+or `[1, tokens, hidden_size]`. For Qwen3VL DeepStack, the wrapper checks that
+all outputs have matching shapes and concatenates their features per token.
+For other architectures with multiple outputs, it warns and uses only the
+first output. Handle any new output layout in the wrapper before returning
+embeddings to the server. The flat result must satisfy
+`embd.size() == n_image_tokens * hidden_size`.
 
 ## B.6 Add image preprocessing
 
@@ -469,18 +476,31 @@ URL, base64 data URL, multi-image, and whether history images are kept.
 
 ## B.10 Build system
 
-SMT-related CMake: `CMakeLists.txt`, `tools/mtmd/CMakeLists.txt`,
-`tools/server/CMakeLists.txt`. Build switches:
+Enable the SMT backend and point `SPACEMIT_ORT_DIR` at the SDK root containing
+both ONNX Runtime and the SpacemiT EP. For example, add these options to the
+CMake configure command.
 
-```text
-LLAMA_SERVER_SMT_MTMD=ON
-SPACEMIT_ORT_DIR=/path/to/spacemit-ort
+```sh
+-DLLAMA_SERVER_SMT_MTMD=ON -DSPACEMIT_ORT_DIR=/path/to/spacemit-ort
 ```
 
-When adding source files, confirm the `tools/server` or `tools/mtmd` target
-includes them, the include path finds the SpacemiT ORT headers, linking to
-`libonnxruntime.so` or `libonnxruntime.a` works, and the install runtime can find
-the ORT shared library.
+[The `llama-media` target](../tools/smt-mtmd/CMakeLists.txt) selects the SDK
+interface at configure time.
+
+- **Plugin SDK** — CMake detects `include/spacemit_ep/onnxruntime_ep_spacemit_env.h`,
+  defines `SMT_SPACEMIT_EP_PLUGIN` and adds `include/onnxruntime` to the header
+  search path. At runtime, make `libonnxruntime_ep_spacemit.so` and its dependencies
+  available to the dynamic loader.
+- **Legacy SDK** — CMake checks for `include/spacemit_ort_env.h`. The session
+  helper loads `libspacemit_ep.so` and calls `OrtSessionOptionsSpaceMITEnvInit`.
+
+Both paths link against `lib/libonnxruntime.so` or, if absent,
+`lib/libonnxruntime.a`. When using the shared library, make it available at
+runtime too.
+
+SMT uses the ONNX Runtime C++ API directly. You can leave the EP build option
+`SPACEMIT_EP_BUILD_WITH_LLAMACPP` off. The `llama-media` target builds without
+the optional `spine_vision_engine.{cc,h}` and `spine_llm_argparser.{cc,h}` files.
 
 ## B.11 FastVLM current mapping
 

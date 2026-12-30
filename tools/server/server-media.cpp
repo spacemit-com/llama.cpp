@@ -202,7 +202,7 @@ static bool server_media_arch_is_gemma4_audio(const std::string & arch_name) {
 }
 
 struct server_media_config_modalities {
-    bool has_explicit_modality = false;
+    bool parsed = false;
     bool wants_vision = true;
     bool wants_audio = false;
 };
@@ -245,8 +245,8 @@ static server_media_config_modalities server_media_resolve_config_modalities(con
                 server_media_json_has_architecture(config, "Gemma4Audio") ||
                 server_media_json_has_architecture(config, "Qwen3ASRForConditionalGeneration");
 
-        result.has_explicit_modality = has_vision_model || has_audio_model;
-        if (result.has_explicit_modality) {
+        result.parsed = config.is_object();
+        if (has_vision_model || has_audio_model) {
             result.wants_vision = has_vision_model;
             result.wants_audio = has_audio_model;
         } else if (audio_only_arch) {
@@ -419,16 +419,13 @@ static server_media_embd_chunk server_media_encode_smt_image(
         throw std::runtime_error("SMT vision backend is not initialized");
     }
 
-    std::vector<uint8_t> smt_input = data;
     auto preproc = smt_vision_preprocess_if_image(
             data,
             impl.architecture,
             impl.smt_vision->input_width(),
             impl.smt_vision->input_height(),
             &impl.smt_vision->preprocess_config());
-    if (preproc.was_image) {
-        smt_input = std::move(preproc.tensor_bytes);
-    }
+    const auto & smt_input = preproc.was_image ? preproc.tensor_bytes : data;
 
     server_media_embd_chunk out;
     out.type = server_media_chunk_type::image;
@@ -438,7 +435,7 @@ static server_media_embd_chunk server_media_encode_smt_image(
     out.tokens_end = impl.tok_img_end;
 
     const int64_t t0 = ggml_time_us();
-    out.embd = impl.smt_vision->encode_image_mem(smt_input.data(), smt_input.size());
+    out.embd = impl.smt_vision->encode_image_mem(smt_input.data(), smt_input.size(), preproc.target_w, preproc.target_h);
     out.t_encode_ms = (ggml_time_us() - t0) / 1e3;
 
     if (impl.hidden_size <= 0 || out.embd.empty() || out.embd.size() % (size_t) impl.hidden_size != 0) {
@@ -446,7 +443,16 @@ static server_media_embd_chunk server_media_encode_smt_image(
     }
 
     const int32_t n_image_tokens = (int32_t) (out.embd.size() / (size_t) impl.hidden_size);
-    auto grid = server_media_infer_image_grid_xy(n_image_tokens);
+    std::pair<int32_t, int32_t> grid;
+    const int stride = impl.smt_vision->preprocess_config().image_stride;
+    if (stride > 0) {
+        grid = {preproc.target_w / stride, preproc.target_h / stride};
+        if ((int64_t) grid.first * grid.second != n_image_tokens) {
+            throw std::runtime_error("Image grid does not match the number of vision tokens");
+        }
+    } else {
+        grid = server_media_infer_image_grid_xy(n_image_tokens);
+    }
 
     const int32_t n_pos_img = impl.use_mrope_pos ? std::max(grid.first, grid.second) : n_image_tokens;
     out.n_tokens = (int32_t) out.tokens_begin.size() + n_image_tokens + (int32_t) out.tokens_end.size();
@@ -650,9 +656,7 @@ static int server_media_decode_embd(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
 bool server_media_context::tts_config_matches(const common_params & params) {
-    return !params.smt_config_dir.empty() &&
-           (params.media_backend == "auto" || params.media_backend == "smt") &&
-           smt_tts_context::matches(params.smt_config_dir);
+    return server_media_select(params).from_config && smt_tts_context::matches(params.smt_config_dir);
 }
 
 std::unique_ptr<server_media_context> server_media_context::init_tts(const common_params & params) {
@@ -675,6 +679,51 @@ std::unique_ptr<server_media_context> server_media_context::init_tts(const commo
 }
 #endif
 
+server_media_selection server_media_select(const common_params & params) {
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    const auto & mode = params.media_backend;
+    if (mode != "auto" && mode != "mtmd" && mode != "smt") {
+        throw std::runtime_error("media backend must be one of: auto, mtmd, smt");
+    }
+    if (mode != "mtmd" && !params.smt_config_dir.empty()) {
+        return {server_media_backend::smt, true};
+    }
+    if (mode == "mtmd") {
+        return {server_media_backend::mtmd, false};
+    }
+    if (mode == "smt") {
+        return {server_media_backend::smt, false};
+    }
+#endif
+    return {params.mmproj.path.empty() ? server_media_backend::none : server_media_backend::mtmd, false};
+}
+
+mtmd_caps server_media_offline_caps(const common_params & params) {
+    const auto selection = server_media_select(params);
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    if (selection.from_config) {
+        if (smt_tts_context::matches(params.smt_config_dir)) {
+            return {false, false, true};
+        }
+        const auto m = server_media_resolve_config_modalities(params.smt_config_dir);
+        if (!m.parsed) {
+            return {};
+        }
+        if (params.smt_multi_asr) {
+            return {false, true, false};
+        }
+        return {m.wants_vision, m.wants_audio, false};
+    }
+    if (selection.backend == server_media_backend::smt) {
+        return {!params.no_mmproj && !params.mmproj.path.empty(), false, false};
+    }
+#endif
+    if (selection.backend == server_media_backend::mtmd && !params.no_mmproj && !params.mmproj.path.empty()) {
+        return mtmd_get_cap_from_file(params.mmproj.path.c_str());
+    }
+    return {};
+}
+
 std::unique_ptr<server_media_context> server_media_context::init(
         llama_context * ctx_llama,
         llama_model * model,
@@ -682,31 +731,8 @@ std::unique_ptr<server_media_context> server_media_context::init(
         const common_params & params,
         const mtmd_context_params & mtmd_params,
         std::unique_ptr<media_worker> worker) {
-    const bool has_mmproj = !params.mmproj.path.empty();
-
-    std::string backend_pref = "auto";
-#if defined(LLAMA_SERVER_SMT_MTMD)
-    backend_pref = params.media_backend;
-    const bool has_smt_config = !params.smt_config_dir.empty();
-#else
-    const bool has_smt_config = false;
-#endif
-
-    if (backend_pref != "auto" && backend_pref != "mtmd" && backend_pref != "smt") {
-        throw std::runtime_error("media backend must be one of: auto, mtmd, smt");
-    }
-
-    server_media_backend selected = server_media_backend::none;
-    if (backend_pref == "mtmd") {
-        selected = server_media_backend::mtmd;
-    } else if (backend_pref == "smt") {
-        selected = server_media_backend::smt;
-    } else if (has_mmproj) {
-        selected = server_media_backend::mtmd;
-    } else if (has_smt_config) {
-        selected = server_media_backend::smt;
-    }
-
+    const auto selection = server_media_select(params);
+    const auto selected = selection.backend;
     if (selected == server_media_backend::none) {
         return nullptr;
     }
@@ -715,12 +741,12 @@ std::unique_ptr<server_media_context> server_media_context::init(
     ctx->pimpl->mode = selected;
     ctx->pimpl->vocab = vocab;
     if (!worker) {
-        worker.reset(new media_worker(backend_pref == "auto" ? (selected == server_media_backend::mtmd ? "mtmd" : "smt") : backend_pref));
+        worker.reset(new media_worker(selected == server_media_backend::mtmd ? "mtmd" : "smt"));
     }
     ctx->pimpl->worker = std::move(worker);
 
     if (selected == server_media_backend::mtmd) {
-        if (!has_mmproj) {
+        if (params.mmproj.path.empty()) {
             throw std::runtime_error("media backend 'mtmd' selected but --mmproj is not set");
         }
         ctx->pimpl->mtmd_ctx = ctx->pimpl->worker->invoke("mtmd_init_from_file", [&]() {
@@ -736,8 +762,8 @@ std::unique_ptr<server_media_context> server_media_context::init(
 
 #if defined(LLAMA_SERVER_SMT_MTMD)
     if (selected == server_media_backend::smt) {
-        if (!has_smt_config) {
-            throw std::runtime_error("media backend 'smt' selected but --smt-config-dir is not set");
+        if (!selection.from_config && params.mmproj.path.empty()) {
+            throw std::runtime_error("media backend 'smt' requires --smt-config-dir or --mmproj");
         }
 
         const std::string & config_dir = params.smt_config_dir;
@@ -747,7 +773,8 @@ std::unique_ptr<server_media_context> server_media_context::init(
         if (modalities.wants_vision) {
             try {
                 ctx->pimpl->smt_vision = ctx->pimpl->worker->invoke("smt_vision_init", [&]() {
-                    return smt_vision_context::create(config_dir, params.warmup);
+                    return smt_vision_context::create(config_dir, params.warmup, params.mmproj.path,
+                                                      params.image_min_tokens, params.image_max_tokens);
                 });
                 ctx->pimpl->hidden_size = (int32_t) ctx->pimpl->smt_vision->hidden_size();
                 primary_architecture = ctx->pimpl->smt_vision->architecture();
@@ -755,6 +782,9 @@ std::unique_ptr<server_media_context> server_media_context::init(
                 ctx->pimpl->tok_img_beg = std::move(boundaries.first);
                 ctx->pimpl->tok_img_end = std::move(boundaries.second);
             } catch (const std::exception & e) {
+                if (!selection.from_config) {
+                    throw;
+                }
                 SRV_WRN("[server-media] failed to initialize SMT vision backend from '%s': %s\n", config_dir.c_str(), e.what());
             }
         }
