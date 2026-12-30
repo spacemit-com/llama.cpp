@@ -13,9 +13,9 @@
 
 namespace spacemit_kernels::kernel {
 
-using gemm_activation_view = mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<1, 1>>;
-using gemm_output_view = mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>;
-using gemm_byte_view = mlir::speir::PackedPtr<int8_t, mlir::speir::Tile2D<1, 1>>;
+template <typename T> using row_major_view = mlir::speir::PackedPtr<T, mlir::speir::Tile2D<1, 1>>;
+template <typename T> using tile_8x8_view = mlir::speir::PackedPtr<T, mlir::speir::Tile2D<8, 8>>;
+using gemm_byte_view = row_major_view<int8_t>;
 
 struct gemm_shape {
     size_t m;
@@ -38,22 +38,40 @@ struct gemm_context {
     bool retain_a = false;
 };
 
-struct gemm_input {
-    gemm_activation_view activation;
-    size_t               stride_bytes;
-    gemm_shape           shape;
-    bool                 is_2d;
+template <typename View, typename T>
+inline constexpr bool is_gemm_view_v = std::is_same_v<View, row_major_view<T>> || std::is_same_v<View, tile_8x8_view<T>>;
+
+// Stride is the byte distance between rows or between 8x8 tile rows. Padding is not read or written.
+template <typename View> struct gemm_input {
+    static_assert(is_gemm_view_v<View, const float> || is_gemm_view_v<View, const _Float16>, "Unsupported GEMM input view");
+    View   data;
+    size_t stride_bytes;
+    bool   is_2d = true;
 };
 
-struct gemm_output {
-    gemm_output_view data;
-    size_t           stride_bytes;
+template <typename View> struct gemm_output {
+    static_assert(is_gemm_view_v<View, float> || is_gemm_view_v<View, _Float16>, "Unsupported GEMM output view");
+    View   data;
+    size_t stride_bytes;
 };
+
+template <typename Block> struct gemm_traits {
+    static constexpr bool supported = false;
+};
+
+template <size_t K, size_t N> struct gemm_block_layout {
+    static constexpr bool   supported = true;
+    static constexpr size_t block_k   = K;
+    static constexpr size_t block_n   = N;
+};
+
+template <> struct gemm_traits<q41_block> : gemm_block_layout<32, 32> {};
+template <> struct gemm_traits<q51_block> : gemm_block_layout<32, 32> {};
 
 template <typename Block>
-inline constexpr bool is_gemm_weight_v = std::is_same_v<Block, q41_block> || std::is_same_v<Block, q51_block>;
+inline constexpr bool is_gemm_weight_v = gemm_traits<Block>::supported || std::is_same_v<Block, _Float16>;
 
-// N32 panels, each containing K/32 consecutive blocks.
+// Each N panel contains consecutive blocks along K.
 template <typename Block> struct gemm_weight {
     static_assert(is_gemm_weight_v<Block>, "Unsupported GEMM weight block type");
 
@@ -61,41 +79,176 @@ template <typename Block> struct gemm_weight {
     bool          standalone;  // Contiguous 2D weight, not a view.
 };
 
-template <typename Block> struct gemm_problem {
-    gemm_input         input;
-    gemm_weight<Block> weight;
-    gemm_output        output;
+template <> struct gemm_weight<q41_block> {
+    const q41_block *   data;
+    bool                standalone;
+    q41_zero_point_mode mode;
+
+    gemm_weight(const q41_block * data, bool standalone, q41_zero_point_mode mode) :
+        data(data), standalone(standalone), mode(mode) {}
 };
 
-size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads);
-size_t gemm_f16_ffn_workspace(gemm_shape shape);
-
-bool gemm_dispatch(const gemm_problem<q41_block> & problem, q41_zero_point_mode mode, gemm_context & ctx);
-// False leaves the output untouched for the caller's generic integer fallback.
-bool gemm_dispatch(const gemm_problem<q51_block> & problem, gemm_context & ctx);
-bool gemm_dispatch_ffn(const gemm_problem<q41_block> (&problems)[2], q41_zero_point_mode mode,
-                       gemm_context & ctx, bool trace);
-
-using gemm_f16_view = mlir::speir::ConstPackedPtr<_Float16, mlir::speir::Tile2D<1, 1>>;
-
 struct gemm_im2col_3x3 {
-    gemm_activation_view image;
+    row_major_view<const float> image;
     int64_t width, height, channels;
     int64_t out_width, out_height;
     size_t row_bytes, channel_bytes, batch_bytes;
 };
 
-// Both F16 matrices and the F32 output are contiguous; im2col replaces rhs when present.
-struct dense_f16_problem {
-    gemm_f16_view           lhs;
-    gemm_f16_view           rhs;
-    gemm_output_view        output;
-    gemm_shape              shape;
-    const gemm_im2col_3x3 * col;
+// Im2col, when present, replaces the N x K weight matrix.
+template <> struct gemm_weight<_Float16> {
+    const _Float16 *        data;
+    size_t                  stride_bytes;
+    const gemm_im2col_3x3 * col = nullptr;
 };
 
+struct epilogue_none {};
+struct epilogue_silu {};
+
+struct epilogue_rmsnorm {
+    const float * weight;  // Optional vector of N multipliers.
+    float         eps;
+};
+
+template <typename View> struct epilogue_swiglu {
+    static_assert(std::is_same_v<View, row_major_view<const float>>, "GEMM SwiGLU requires row-major F32 up");
+    gemm_input<View> up;
+};
+
+template <typename E> inline constexpr bool is_swiglu_v = false;
+template <typename V> inline constexpr bool is_swiglu_v<epilogue_swiglu<V>> = true;
+
+template <typename Input, typename Weight, typename Output, typename Epilogue = epilogue_none>
+struct gemm_problem {
+    static constexpr bool dense = std::is_same_v<Weight, _Float16>;
+    static constexpr bool direct = std::is_same_v<Output, row_major_view<float>>;
+    static_assert(dense ? std::is_same_v<Input, row_major_view<const _Float16>> : std::is_same_v<Input, row_major_view<const float>>,
+                  "No GEMM input pack for this weight, input dtype and layout");
+    static_assert(!dense || direct, "Dense F16 GEMM requires row-major F32 output");
+    static_assert(!std::is_same_v<Epilogue, epilogue_rmsnorm> || direct,
+                  "GEMM RMSNorm requires row-major F32 output for the full-row reduction");
+    static_assert(std::is_same_v<Epilogue, epilogue_none> || std::is_same_v<Epilogue, epilogue_silu> ||
+                  std::is_same_v<Epilogue, epilogue_rmsnorm> || is_swiglu_v<Epilogue>, "Unsupported GEMM epilogue");
+
+    gemm_shape          shape;
+    gemm_input<Input>   input;
+    gemm_weight<Weight> weight;
+    gemm_output<Output> output;
+    Epilogue            epilogue{};
+};
+
+size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads);
+size_t gemm_f16_ffn_workspace(gemm_shape shape);
 size_t dense_f16_workspace(int n_threads, size_t m, size_t k);
-void gemm_dispatch(const dense_f16_problem & problem, gemm_context & ctx);
+
+namespace detail {
+
+using f32_rows = row_major_view<const float>;
+
+template <typename Block, typename Output = row_major_view<float>>
+using quant_problem = gemm_problem<f32_rows, Block, Output>;
+
+using dense_problem = gemm_problem<row_major_view<const _Float16>, _Float16, row_major_view<float>>;
+
+struct elementwise {
+    bool                         silu = false;
+    const gemm_input<f32_rows> * up = nullptr;
+
+    const float * up_at(size_t row, size_t col) const {
+        return up ? up->data.tile_ptr_strided(row, col, up->stride_bytes / sizeof(float)) : nullptr;
+    }
+};
+
+template <typename Output> struct executor {
+    static bool compute(const quant_problem<q41_block, Output> & problem, gemm_context & ctx, elementwise op);
+    static bool compute(const quant_problem<q51_block, Output> & problem, gemm_context & ctx, elementwise op);
+};
+
+bool compute(const dense_problem & problem, gemm_context & ctx);
+void finish_row(float * dst, size_t n, const float * up);
+void finish_row(float * dst, size_t n, epilogue_rmsnorm norm);
+
+template <typename View>
+size_t span_bytes(View view, size_t stride, size_t rows, size_t cols) {
+    const size_t width = ((cols - 1) / View::tile_c + 1) * View::tile_bytes;
+    const size_t last = (rows - 1) / View::tile_r;
+    if (!view.data() || !View::is_aligned(view.data()) || stride < width || stride % View::tile_bytes ||
+        last > (SIZE_MAX - width) / stride) {
+        return 0;
+    }
+    return last * stride + width;
+}
+
+inline bool overlaps(const void * a, size_t na, const void * b, size_t nb) {
+    const auto x = uintptr_t(a);
+    const auto y = uintptr_t(b);
+    return x <= y ? y - x < na : x - y < nb;
+}
+
+}  // namespace detail
+
+bool gemm_dispatch_ffn(const detail::quant_problem<q41_block> (&problems)[2], gemm_context & ctx, bool trace);
+
+// All workers use the same problem and scratch sizes. Weights and scratch must not overlap the output.
+// False means the caller can fall back without restoring the output.
+template <typename A, typename B, typename C, typename E>
+bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx) {
+    using problem_type = gemm_problem<A, B, C, E>;
+    static_assert(problem_type::dense || std::is_same_v<B, q41_block> || std::is_same_v<B, q51_block>,
+                  "No GEMM executor for this weight block type");
+    const auto & [shape, input, weight, output, epilogue] = problem;
+    const auto [m, n, k] = shape;
+    ctx.retain_a = false;
+    if (!ctx.nth || ctx.ith >= ctx.nth || !k || m > INT32_MAX || n > INT32_MAX || k > INT32_MAX) {
+        return false;
+    }
+    if (!m || !n) {
+        return true;
+    }
+    const size_t src_bytes = detail::span_bytes(input.data, input.stride_bytes, m, k);
+    const size_t dst_bytes = detail::span_bytes(output.data, output.stride_bytes, m, n);
+    if (!src_bytes || !dst_bytes || detail::overlaps(input.data.data(), src_bytes, output.data.data(), dst_bytes)) {
+        return false;
+    }
+    detail::elementwise op;
+    if constexpr (std::is_same_v<E, epilogue_rmsnorm>) {
+        if (!(epilogue.eps > 0) ||
+            (epilogue.weight && detail::overlaps(epilogue.weight, n * sizeof(float), output.data.data(), dst_bytes))) {
+            return false;
+        }
+    } else if constexpr (is_swiglu_v<E>) {
+        const auto & up = epilogue.up;
+        const size_t bytes = detail::span_bytes(up.data, up.stride_bytes, m, n);
+        if (!bytes || detail::overlaps(up.data.data(), bytes, output.data.data(), dst_bytes)) {
+            return false;
+        }
+        op = { true, &up };
+    } else if constexpr (std::is_same_v<E, epilogue_silu>) {
+        op.silu = true;
+    }
+
+    if constexpr (problem_type::dense) {
+        if (!detail::compute({ shape, input, weight, output }, ctx)) {
+            return false;
+        }
+    } else if constexpr (std::is_same_v<E, epilogue_none>) {
+        return detail::executor<C>::compute(problem, ctx, op);
+    } else if (!detail::executor<C>::compute(detail::quant_problem<B, C>{ shape, input, weight, output }, ctx, op)) {
+        return false;
+    }
+    if constexpr (problem_type::direct && !std::is_same_v<E, epilogue_none>) {
+        ctx.runtime.sync();
+        for (size_t r = ctx.ith; r < m; r += ctx.nth) {
+            float * dst = output.data.tile_ptr_strided(r, 0, output.stride_bytes / sizeof(float));
+            if constexpr (std::is_same_v<E, epilogue_rmsnorm>) {
+                detail::finish_row(dst, n, epilogue);
+            } else {
+                detail::finish_row(dst, n, op.up_at(r, 0));
+            }
+        }
+    }
+    return true;
+}
 
 }  // namespace spacemit_kernels::kernel
 #endif  // RISCV64_SPACEMIT_IME2

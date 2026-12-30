@@ -282,14 +282,19 @@ static kernel::gemm_shape gemm_shape_of(const ggml_tensor * op) {
 }
 
 template <typename Block>
-static kernel::gemm_problem<Block> make_gemm_problem(const ggml_tensor * op) {
+using quant_gemm_problem = kernel::gemm_problem<kernel::row_major_view<const float>, Block, kernel::row_major_view<float>>;
+
+template <typename Block, typename... Metadata>
+static quant_gemm_problem<Block> make_gemm_problem(const ggml_tensor * op, Metadata... metadata) {
     const auto * a = op->src[1];
     const auto * w = op->src[0];
     GGML_ASSERT(a->nb[0] == sizeof(float) && op->nb[0] == sizeof(float));
+    const bool standalone = !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w);
     return {
-        { kernel::gemm_activation_view::from_raw(a->data), a->nb[1], gemm_shape_of(op), ggml_is_matrix(a) },
-        { static_cast<const Block *>(w->data), !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w) },
-        { kernel::gemm_output_view::from_raw(op->data), op->nb[1] },
+        gemm_shape_of(op),
+        { kernel::row_major_view<const float>::from_raw(a->data), a->nb[1], ggml_is_matrix(a) },
+        { static_cast<const Block *>(w->data), standalone, metadata... },
+        { kernel::row_major_view<float>::from_raw(op->data), op->nb[1] },
     };
 }
 #endif
@@ -1792,11 +1797,15 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op,
                                    const kernel::gemm_im2col_3x3 * col = nullptr) {
     auto exec = make_gemm_context(ctx, op->src[1]);
-    const kernel::dense_f16_problem problem{
-        kernel::gemm_f16_view::from_raw(op->src[1]->data), kernel::gemm_f16_view::from_raw(op->src[0]->data),
-        kernel::gemm_output_view::from_raw(op->data), gemm_shape_of(op), col,
+    using input  = kernel::row_major_view<const _Float16>;
+    using output = kernel::row_major_view<float>;
+    const kernel::gemm_problem<input, _Float16, output> problem{
+        gemm_shape_of(op),
+        { input::from_raw(op->src[1]->data), op->src[1]->nb[1] },
+        { static_cast<const _Float16 *>(op->src[0]->data), op->src[0]->nb[1], col },
+        { output::from_raw(op->data), op->nb[1] },
     };
-    kernel::gemm_dispatch(problem, exec);
+    GGML_ASSERT(kernel::gemm_dispatch(problem, exec));
 }
 
 // ggml_conv_2d is mul_mat(reshape(im2col(x)), kernel). The product packs its N panels from x and the
@@ -1821,7 +1830,7 @@ static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor
     const auto * col = conv2d_im2col_of(mm);
     const auto * x = col->src[1];
     const kernel::gemm_im2col_3x3 image{
-        kernel::gemm_activation_view::from_raw(x->data), x->ne[0], x->ne[1], x->ne[2],
+        kernel::row_major_view<const float>::from_raw(x->data), x->ne[0], x->ne[1], x->ne[2],
         col->ne[1], col->ne[2], x->nb[1], x->nb[2], x->nb[3],
     };
     forward_dense_f16_pair(ctx, mm, &image);
@@ -2431,7 +2440,7 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
             return false;
         }
         auto exec = make_gemm_context(ctx, op->src[1]);
-        const bool ok = kernel::gemm_dispatch(make_gemm_problem<q41_block>(op), Mode, exec);
+        const bool ok = kernel::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
         if (ok && exec.retain_a) {
             ctx.a_retained_src = op->src[1];
         }
@@ -2448,10 +2457,10 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
         const bool eligible = ggml_spacemit_ffn_f16_eligible(first, second);
         if (eligible) {
             auto exec = make_gemm_context(ctx, first->src[1]);
-            const kernel::gemm_problem<q41_block> problems[] = {
-                make_gemm_problem<q41_block>(first), make_gemm_problem<q41_block>(second),
+            const quant_gemm_problem<q41_block> problems[] = {
+                make_gemm_problem<q41_block>(first, Mode), make_gemm_problem<q41_block>(second, Mode),
             };
-            if (kernel::gemm_dispatch_ffn(problems, Mode, exec, trace)) {
+            if (kernel::gemm_dispatch_ffn(problems, exec, trace)) {
                 return true;
             }
         }
