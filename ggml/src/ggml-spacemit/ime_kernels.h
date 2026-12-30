@@ -1,6 +1,10 @@
 #pragma once
 
 #include "spacemit-context.h"
+#if defined(RISCV64_SPACEMIT_IME2)
+#    include "repack.h"
+#    include "spe_kernels.h"
+#endif
 
 #include <array>
 #include <cassert>
@@ -51,6 +55,12 @@ template <int N> struct __attribute__((packed)) nrow_block_q5_1 {
 };
 
 static_assert(sizeof(nrow_block_q5_1<1>) == sizeof(uint8_t) + 22, "wrong nrow_block_q5_1 block size/padding");
+
+#if defined(RISCV64_SPACEMIT_IME2)
+using q41_block = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
+using q51_block = nrow_block_q5_1<32>;
+using mlir::speir::spekernel::ime2::q41_zero_point_mode;
+#endif
 
 template <int N> struct __attribute__((packed)) nrow_block_q5_0 {
     uint16_t scales16[N];
@@ -384,14 +394,11 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
 
 // K3 VLEN=1024, RNE. A: [K/16][16][16], B: [K/16][N][16]. Input strides in floats, output strides in bytes.
 void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, float * sa);
-// Q41Block -> signed bytes with per-K32 FP16 scales. Dynamic zp > 128 requires the per-column fallback.
-extern "C" bool pack_q41_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
-extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
-void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst);
-// Pack one INT8-prefill N32 panel; returns true when the HP layout was produced.
-bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel);
-// Pack a repacked Q5_1 N32 panel directly into the HP int8 layout.
-bool pack_q5_1_i8_hp_n32(const void * blocks, size_t k, int8_t * panel);
+#if defined(RISCV64_SPACEMIT_IME2)
+// True selects the HP layout. Q41 falls back to per-column scales for K % 64 or a zero point > 128.
+bool pack_int8_prefill_b_n32(const q41_block * blocks, size_t k, int8_t * panel, q41_zero_point_mode mode);
+bool pack_int8_prefill_b_n32(const q51_block * blocks, size_t k, int8_t * panel);
+#endif
 
 // The integer kernel takes K/32 blocks. HP takes K elements (K % 64 == 0).
 extern "C" void gemm_kernel_i8i8_m16n32(const int8_t * a,

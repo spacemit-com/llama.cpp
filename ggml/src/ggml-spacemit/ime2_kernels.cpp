@@ -47,8 +47,7 @@ asm(R"(
 )");
 #endif
 
-using q41_block = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
-using q41_byte  = ggml::cpu::riscv64_spacemit::uint4x2_t;
+using q41_byte = ggml::cpu::riscv64_spacemit::uint4x2_t;
 static_assert(std::is_standard_layout_v<q41_block> && sizeof(q41_block) == 608);
 static_assert(offsetof(q41_block, data) == 0 && offsetof(q41_block, zp) == 512 && offsetof(q41_block, scale) == 544);
 static_assert(sizeof(q41_byte) == 1 && std::is_same_v<decltype(q41_byte::val), uint8_t>);
@@ -723,19 +722,21 @@ void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, flo
     pack_q8_rows_m16_impl(src, stride, k, dst, sa);
 }
 
-// Q5_1 N32/K32 tiles -> HP B[K/16][32][16] with the original FP16 sb[K/32][32].
+// N32/K32 tiles -> HP B[K/16][32][16] with the original FP16 sb[K/32][32].
+extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
+extern "C" bool pack_q41_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 extern "C" bool pack_q51_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
-static_assert(sizeof(nrow_block_q5_1<32>) == 736);
-static_assert(offsetof(nrow_block_q5_1<32>, scales16) == 0 && offsetof(nrow_block_q5_1<32>, zp) == 64);
-static_assert(offsetof(nrow_block_q5_1<32>, qh) == 96 && offsetof(nrow_block_q5_1<32>, qs) == 224);
+static_assert(sizeof(q51_block) == 736);
+static_assert(offsetof(q51_block, scales16) == 0 && offsetof(q51_block, zp) == 64);
+static_assert(offsetof(q51_block, qh) == 96 && offsetof(q51_block, qs) == 224);
 
-bool pack_q5_1_i8_hp_n32(const void * blocks, size_t k, int8_t * panel) {
+bool pack_int8_prefill_b_n32(const q51_block * blocks, size_t k, int8_t * panel) {
     if (!blocks || !panel || k == 0 || k % 64 != 0) {
         return false;
     }
     return pack_q51_i8_hp_n32(blocks, panel, k / 32);
 }
-// Q41Block[32,K32] -> B[K/16][32][16] followed by the original FP16 sb[K/32][32].
+
 asm(R"(
 .text
 .macro pack_i8_n32 name,fixed8,q51=0
@@ -869,9 +870,8 @@ static inline void pack_q41_i8_block(const uint8_t * packed, int zp, float ratio
     __riscv_vse8_v_i8m1(high, __riscv_vslidedown_vx_i8m1(panel, 16, 16), 16);
 }
 
-void pack_q41_i8_n32(const void * data, size_t k, int8_t * panel) {
-    const auto * blocks = static_cast<const q41_block *>(data);
-    auto *       scales = reinterpret_cast<float *>(panel + 32 * k);
+static void pack_q41_i8_n32(const q41_block * blocks, size_t k, int8_t * panel) {
+    auto * scales = reinterpret_cast<float *>(panel + 32 * k);
     for (size_t col = 0; col < 32; ++col) {
         float peak = 0;
         for (size_t t = 0; t < k / 32; ++t) {
@@ -895,9 +895,9 @@ void pack_q41_i8_n32(const void * data, size_t k, int8_t * panel) {
     }
 }
 
-bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel) {
-    const bool direct = k > 0 && k % 64 == 0 &&
-                        (q40 ? pack_q40_i8_hp_n32 : pack_q41_i8_hp_n32)(blocks, panel, k / 32);
+bool pack_int8_prefill_b_n32(const q41_block * blocks, size_t k, int8_t * panel, q41_zero_point_mode mode) {
+    const auto pack = mode == q41_zero_point_mode::fixed_8 ? pack_q40_i8_hp_n32 : pack_q41_i8_hp_n32;
+    const bool direct = k > 0 && k % 64 == 0 && pack(blocks, panel, k / 32);
     if (!direct) {
         pack_q41_i8_n32(blocks, k, panel);
     }

@@ -263,6 +263,9 @@ static gemm_path_i8 resolve_gemm_i8() {
 
 #if defined(RISCV64_SPACEMIT_IME2)
 namespace kernel = spacemit_kernels::kernel;
+using spacemit_kernels::q41_block;
+using spacemit_kernels::q41_zero_point_mode;
+using spacemit_kernels::q51_block;
 
 static kernel::gemm_context make_gemm_context(ggml::spacemit::context & ctx, const ggml_tensor * activation) {
     return {
@@ -270,6 +273,23 @@ static kernel::gemm_context make_gemm_context(ggml::spacemit::context & ctx, con
         { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
         { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
         ctx.a_reuse_src == activation,
+    };
+}
+
+static kernel::gemm_shape gemm_shape_of(const ggml_tensor * op) {
+    const auto * a = op->src[1];
+    return { size_t(a->ne[1] * a->ne[2] * a->ne[3]), size_t(op->src[0]->ne[1]), size_t(a->ne[0]) };
+}
+
+template <typename Block>
+static kernel::gemm_problem<Block> make_gemm_problem(const ggml_tensor * op) {
+    const auto * a = op->src[1];
+    const auto * w = op->src[0];
+    GGML_ASSERT(a->nb[0] == sizeof(float) && op->nb[0] == sizeof(float));
+    return {
+        { kernel::gemm_activation_view::from_raw(a->data), a->nb[1], gemm_shape_of(op), ggml_is_matrix(a) },
+        { static_cast<const Block *>(w->data), !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w) },
+        { kernel::gemm_output_view::from_raw(op->data), op->nb[1] },
     };
 }
 #endif
@@ -698,35 +718,11 @@ private:
         const int64_t gemm_n = ne01;
 
 #if defined(RISCV64_SPACEMIT_IME2)
-        // Q5_K is repacked as Q5_1 N32/K32 tiles. Prefill can run the same
-        // M16xN32 INT8 HP microkernel as dense Q4 by centering q-zp in int8
-        // and keeping the original FP16 per-block scales.
         if constexpr (std::is_same_v<BLOC_TYPE, block_q5_K> && INTER_SIZE == 32 && NB_COLS == 32) {
-            static const bool int8_prefill_enabled = [] {
-                const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
-                return value && std::strcmp(value, "1") == 0;
-            }();
-            if (int8_prefill_enabled && global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
-                !src0->view_src && ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
-                src1->ne[2] == 1 && src1->ne[3] == 1 && gemm_m >= 16 && gemm_m % 16 == 0 &&
-                gemm_n > 0 && gemm_n % 32 == 0 && gemm_k > 0 && gemm_k % 64 == 0 &&
-                src0->ne[0] <= INT32_MAX / (127 * 127) && src1->nb[0] == sizeof(float) &&
-                dst->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
-                dst->nb[1] % sizeof(float) == 0) {
-                const auto activation = kernel::gemm_activation_view::from_raw(src1->data);
-                const auto weight     = kernel::gemm_weight_view::from_raw(src0->data);
-                const auto output     = kernel::gemm_output_view::from_raw(dst->data);
-                auto gemm_exec = make_gemm_context(ctx, src1);
-                const size_t weight_stride =
-                    static_cast<size_t>(gemm_k / 32) * sizeof(spacemit_kernels::nrow_block_q5_1<32>);
-                if (kernel::gemm_kernel<kernel::isa::IME2>(
-                        activation, src1->nb[1] / sizeof(float), weight, weight_stride,
-                        kernel::gemm_weight_kind::q5_1, output, dst->nb[1] / sizeof(float),
-                        { static_cast<size_t>(gemm_m), static_cast<size_t>(gemm_n), static_cast<size_t>(gemm_k) },
-                        gemm_exec)) {
-                    if (gemm_exec.retain_a) {
-                        ctx.a_retained_src = src1;
-                    }
+            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
+                src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
+                auto exec = make_gemm_context(ctx, src1);
+                if (kernel::gemm_dispatch(make_gemm_problem<q51_block>(op), exec)) {
                     return;
                 }
             }
@@ -1796,10 +1792,11 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op,
                                    const kernel::gemm_im2col_3x3 * col = nullptr) {
     auto exec = make_gemm_context(ctx, op->src[1]);
-    kernel::gemm_kernel_dense_f16<kernel::isa::IME2>(
+    const kernel::dense_f16_problem problem{
         kernel::gemm_f16_view::from_raw(op->src[1]->data), kernel::gemm_f16_view::from_raw(op->src[0]->data),
-        kernel::gemm_output_view::from_raw(op->data),
-        { size_t(op->ne[1]), size_t(op->ne[0]), size_t(op->src[0]->ne[0]) }, exec, col);
+        kernel::gemm_output_view::from_raw(op->data), gemm_shape_of(op), col,
+    };
+    kernel::gemm_dispatch(problem, exec);
 }
 
 // ggml_conv_2d is mul_mat(reshape(im2col(x)), kernel). The product packs its N panels from x and the
@@ -2404,8 +2401,8 @@ class tensor_traits_bf16 : public tensor_traits_common {
 
 static const tensor_traits_bf16 bf16_impl;
 
-// Dense 2-D Q4 uses Q41Block/F16; MoE experts retain the integer path.
-static bool use_f16_link(const ggml_tensor * cur) {
+// Dense 2-D Q4 uses Q41Block; MoE experts retain the integer path.
+static bool use_q41_layout(const ggml_tensor * cur) {
 #if defined(RISCV64_SPACEMIT_IME2)
     if (!global_spine_env_info.use_ime2 || cur->ne[2] != 1 || cur->ne[3] != 1 || cur->ne[1] % 32 != 0 ||
         cur->ne[0] % 32 != 0) {
@@ -2419,45 +2416,13 @@ static bool use_f16_link(const ggml_tensor * cur) {
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-// INT8 and F16 share the same resident Q41Block weights.
-static bool use_int8_prefill(const ggml_tensor * t) {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
-           t->ne[0] > 0 && t->ne[0] <= INT32_MAX / (127 * 127) && t->ne[1] > 0;
-}
-
-static kernel::gemm_shape f16_shape(const ggml_tensor * op) {
-    const auto * a = op->src[1];
-    return { size_t(a->ne[1] * a->ne[2] * a->ne[3]), size_t(op->src[0]->ne[1]), size_t(a->ne[0]) };
-}
-
-static bool f16_input_is_2d(const ggml_tensor * a) {
-    return a->ne[2] == 1 && a->ne[3] == 1;
-}
-
-static kernel::gemm_f16_input f16_input(const ggml_tensor * op) {
-    const auto * a = op->src[1];
-    GGML_ASSERT(a->nb[0] == sizeof(float));
-    return { kernel::gemm_activation_view::from_raw(a->data), a->nb[1], f16_shape(op), f16_input_is_2d(a) };
-}
-
-static kernel::gemm_f16_projection f16_projection(ggml_tensor * op) {
-    GGML_ASSERT(op->nb[0] == sizeof(float));
-    return { kernel::gemm_weight_view::from_raw(op->src[0]->data), kernel::gemm_output_view::from_raw(op->data),
-             op->nb[1] };
-}
-
-// Q4_1/Q4_K retain nibbles but round offsets to uint8 zero points; the 608B mapping is lossy.
-template <kernel::gemm_weight_kind Kind>
-class tensor_traits_f16 : public ggml::spacemit::tensor_traits_base {
+template <q41_zero_point_mode Mode>
+class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        size = kernel::gemm_f16_workspace(f16_shape(op), f16_input_is_2d(op->src[1]), n_threads);
+        size = kernel::gemm_q41_workspace(gemm_shape_of(op), ggml_is_matrix(op->src[1]), n_threads);
         return true;
     }
 
@@ -2466,9 +2431,7 @@ class tensor_traits_f16 : public ggml::spacemit::tensor_traits_base {
             return false;
         }
         auto exec = make_gemm_context(ctx, op->src[1]);
-        const auto input = f16_input(op);
-        const bool try_int8 = input.shape.m >= 16 && input.is_2d && use_int8_prefill(op->src[0]);
-        const bool ok = kernel::gemm_kernel_f16<kernel::isa::IME2>(input, f16_projection(op), Kind, try_int8, exec);
+        const bool ok = kernel::gemm_dispatch(make_gemm_problem<q41_block>(op), Mode, exec);
         if (ok && exec.retain_a) {
             ctx.a_retained_src = op->src[1];
         }
@@ -2485,8 +2448,10 @@ class tensor_traits_f16 : public ggml::spacemit::tensor_traits_base {
         const bool eligible = ggml_spacemit_ffn_f16_eligible(first, second);
         if (eligible) {
             auto exec = make_gemm_context(ctx, first->src[1]);
-            const kernel::gemm_f16_projection projections[] = { f16_projection(first), f16_projection(second) };
-            if (kernel::gemm_kernel_f16_ffn<kernel::isa::IME2>(f16_input(first), projections, exec, trace)) {
+            const kernel::gemm_problem<q41_block> problems[] = {
+                make_gemm_problem<q41_block>(first), make_gemm_problem<q41_block>(second),
+            };
+            if (kernel::gemm_dispatch_ffn(problems, Mode, exec, trace)) {
                 return true;
             }
         }
@@ -2971,9 +2936,9 @@ static const auto & i8_traits() {
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-template <kernel::gemm_weight_kind Kind>
-static const auto & f16_traits() {
-    return traits_instance<tensor_traits_f16<Kind>>();
+template <q41_zero_point_mode Mode>
+static const auto & q41_traits() {
+    return traits_instance<tensor_traits_q41<Mode>>();
 }
 #endif
 
@@ -3086,8 +3051,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
     }
 #endif
 #if defined(RISCV64_SPACEMIT_IME2)
-    using ggml::cpu::riscv64_spacemit::f16_traits;
-    using spacemit_kernels::kernel::gemm_weight_kind;
+    using ggml::cpu::riscv64_spacemit::q41_traits;
+    using spacemit_kernels::q41_zero_point_mode;
 #endif
     using ggml::cpu::riscv64_spacemit::i8_traits;
     using ggml::cpu::riscv64_spacemit::traits_instance;
@@ -3126,8 +3091,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_0:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<gemm_weight_kind::q4_fixed8>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::fixed_8>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -3150,8 +3115,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_1:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<gemm_weight_kind::q4_dynamic>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::per_row>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -3174,8 +3139,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<gemm_weight_kind::q4_dynamic>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::per_row>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -3329,7 +3294,7 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
     switch (tensor->type) {
         case GGML_TYPE_Q4_K:
             // Q41Block needs 19 B per row/K32; each Q4_K block contains eight K32 windows.
-            if (ggml::cpu::riscv64_spacemit::use_f16_link(tensor)) {
+            if (ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)) {
                 nbytes = remap_block_nbytes(sizeof(block_q4_K),
                                            8 * sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32);
             } else if (tensor->ne[2] > 1 || ggml_spacemit_get_optimal_repack_type(tensor)) {
@@ -3377,12 +3342,12 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             break;
         case GGML_TYPE_Q4_0:
             // Q41Block needs 19 B per row/K32, padded to 32 rows.
-            nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
+            nbytes = ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)
                          ? remap_block_nbytes(sizeof(block_q4_0), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
         case GGML_TYPE_Q4_1:
-            nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
+            nbytes = ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)
                          ? remap_block_nbytes(sizeof(block_q4_1), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
@@ -4026,15 +3991,15 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     if (w0->ne[0] != x->ne[0] || w0->ne[1] != first->ne[0] || first->ne[1] != x->ne[1]) {
         FFN_REJECT("shape chain mismatch");
     }
-    if (!use_f16_link(w0) || !use_f16_link(w1)) {
-        FFN_REJECT("use_f16_link");
+    if (!use_q41_layout(w0) || !use_q41_layout(w1)) {
+        FFN_REJECT("use_q41_layout");
     }
-    const auto * expected = &f16_traits<kernel::gemm_weight_kind::q4_fixed8>();
+    const auto * expected = &q41_traits<q41_zero_point_mode::fixed_8>();
     if (w0->extra != static_cast<const void *>(expected) || w1->extra != static_cast<const void *>(expected)) {
-        FFN_REJECT("weight traits not f16 fixed_8");
+        FFN_REJECT("weight traits not q41 fixed_8");
     }
     if (ggml_spacemit_get_tensor_traits(first) != expected || ggml_spacemit_get_tensor_traits(second) != expected) {
-        FFN_REJECT("mul_mat traits not f16 fixed_8");
+        FFN_REJECT("mul_mat traits not q41 fixed_8");
     }
     const ggml_tensor * tensors[] = { first, second, x, w0, w1 };
     uintptr_t            begin[5];
@@ -4065,7 +4030,7 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
 
 size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second) {
     using namespace ggml::cpu::riscv64_spacemit;
-    return ggml_spacemit_ffn_f16_eligible(first, second) ? kernel::gemm_f16_ffn_workspace(f16_shape(first)) : 0;
+    return ggml_spacemit_ffn_f16_eligible(first, second) ? kernel::gemm_f16_ffn_workspace(gemm_shape_of(first)) : 0;
 }
 #else
 bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor *, const ggml_tensor *) {
