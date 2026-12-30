@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace spacemit_kernels::kernel {
 
@@ -49,8 +50,13 @@ struct gemm_output {
     size_t           stride_bytes;
 };
 
+template <typename Block>
+inline constexpr bool is_gemm_weight_v = std::is_same_v<Block, q41_block> || std::is_same_v<Block, q51_block>;
+
 // N32 panels, each containing K/32 consecutive blocks.
 template <typename Block> struct gemm_weight {
+    static_assert(is_gemm_weight_v<Block>, "Unsupported GEMM weight block type");
+
     const Block * data;
     bool          standalone;  // Contiguous 2D weight, not a view.
 };

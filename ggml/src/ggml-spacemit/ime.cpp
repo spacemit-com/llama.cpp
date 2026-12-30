@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>  // for GGML_ASSERT
@@ -36,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
@@ -118,6 +118,8 @@ static bool spacemit_cont_transpose_supported(const ggml_tensor * op) {
 
 namespace ggml::cpu::riscv64_spacemit {
 
+template <typename> inline constexpr bool always_false_v = false;
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0>) {
         return sizeof(block_q8_0);
@@ -134,8 +136,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr siz
     } else if constexpr (std::is_same_v<BLOC_TYPE, block_q5_0>) {
         return sizeof(spacemit_kernels::nrow_block_q5_0<1>);
     } else {
-        assert(false);
-        return 0;
+        static_assert(always_false_v<BLOC_TYPE>, "Unsupported repacked block type");
     }
 }
 
@@ -149,8 +150,7 @@ template <typename BLOC_TYPE> constexpr bool block_type_has_zp() {
                          std::is_same_v<BLOC_TYPE, block_q5_K>) {
         return true;
     } else {
-        assert(false);
-        return false;
+        static_assert(always_false_v<BLOC_TYPE>, "Unsupported zero-point block type");
     }
 }
 
