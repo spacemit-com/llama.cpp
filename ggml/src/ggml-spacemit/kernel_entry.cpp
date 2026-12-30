@@ -19,15 +19,12 @@ namespace spacemit_kernels::kernel_entry::gemm {
 
 namespace {
 
-using detail::f32_rows;
-using detail::post_ops;
-
 template <typename Block, typename Output = row_major_view<float>>
-using quant_problem = gemm_problem<f32_rows, Block, Output>;
+using quant_problem = gemm_problem<row_major_view<const float>, Block, Output>;
 
 using dense_problem = gemm_problem<row_major_view<const _Float16>, _Float16, row_major_view<float>>;
 
-using f32_input  = gemm_input<f32_rows>;
+using f32_input  = gemm_input<row_major_view<const float>>;
 using f32_output = gemm_output<row_major_view<float>>;
 
 constexpr size_t m_tile = 16;
@@ -151,13 +148,13 @@ size_t image_span(const gemm_im2col_3x3 & col, gemm_shape shape) {
     return last ? scratch_bytes(last, col.batch_bytes, batch) : batch;
 }
 
-bool epilogue(post_ops op, gemm_shape shape, const void * dst, size_t dst_bytes) {
-    if (op.norm) {
-        return op.norm->eps > 0 && !overlaps(op.norm->weight, shape.n * sizeof(float), dst, dst_bytes);
+bool epilogue(detail::epilogue_params params, gemm_shape shape, const void * dst, size_t dst_bytes) {
+    if (params.norm) {
+        return params.norm->eps > 0 && !overlaps(params.norm->weight, shape.n * sizeof(float), dst, dst_bytes);
     }
-    if (op.up) {
-        const size_t bytes = span_bytes(op.up->data, op.up->stride_bytes, shape.m, shape.n);
-        return bytes && !overlaps(op.up->data.data(), bytes, dst, dst_bytes);
+    if (params.up) {
+        const size_t bytes = span_bytes(params.up->data, params.up->stride_bytes, shape.m, shape.n);
+        return bytes && !overlaps(params.up->data.data(), bytes, dst, dst_bytes);
     }
     return true;
 }
@@ -602,7 +599,7 @@ namespace {
 
 namespace output {
 
-void finish(gemm_shape shape, const f32_output & output, post_ops op, gemm_context & ctx);
+void finish(gemm_shape shape, const f32_output & output, detail::epilogue_params params, gemm_context & ctx);
 
 }  // namespace output
 
@@ -612,7 +609,8 @@ template <typename View> struct int8_gemm;
 template <typename View> struct f16_gemm;
 
 template <typename View>
-void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx, post_ops op, const planning::small_m_plan & plan);
+void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
+             detail::epilogue_params params, const planning::small_m_plan & plan);
 void dense_f16(const dense_problem & problem, gemm_context & ctx, const planning::dense_plan & plan);
 void ffn(const quant_problem<q41_block> (&problems)[2], gemm_context & ctx, const planning::ffn_plan & plan, bool trace);
 
@@ -627,7 +625,7 @@ bool int8_prefill_enabled() {
 }
 
 template <typename View>
-bool route(const quant_problem<q41_block, View> & problem, gemm_context & ctx, post_ops op) {
+bool route(const quant_problem<q41_block, View> & problem, gemm_context & ctx, detail::epilogue_params params) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     const auto mode = weight.mode;
     if (!ctx.tcm.data.data() || !ctx.tcm.size ||
@@ -639,14 +637,14 @@ bool route(const quant_problem<q41_block, View> & problem, gemm_context & ctx, p
         if (!ctx.workspace.data.data() || ctx.workspace.size < plan.workspace_bytes) {
             return false;
         }
-        execute::small_m(problem, ctx, op, plan);
+        execute::small_m(problem, ctx, params, plan);
         return true;
     }
     if (int8_prefill_enabled()) {
         const planning::int8_schedule schedule{ shape, ctx.nth, ctx.tcm.size, ctx.workspace };
         if (schedule.supported(input.is_2d, weight.standalone, q41_k) && __riscv_vlenb() == 128) {
             const auto plan = schedule.plan_q41();
-            execute::int8_gemm<View>{ input, output, ctx, op, schedule }.run(weight, plan);
+            execute::int8_gemm<View>{ input, output, ctx, params, schedule }.run(weight, plan);
             return true;
         }
     }
@@ -655,12 +653,12 @@ bool route(const quant_problem<q41_block, View> & problem, gemm_context & ctx, p
         return false;
     }
     const auto plan = schedule.plan(native_output_v<View>);
-    execute::f16_gemm<View>{ problem, ctx, op }.run(plan);
+    execute::f16_gemm<View>{ problem, ctx, params }.run(plan);
     return true;
 }
 
 template <typename View>
-bool route(const quant_problem<q51_block, View> & problem, gemm_context & ctx, post_ops op) {
+bool route(const quant_problem<q51_block, View> & problem, gemm_context & ctx, detail::epilogue_params params) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     if (!ctx.tcm.data.data() || !int8_prefill_enabled()) {
         return false;
@@ -670,11 +668,11 @@ bool route(const quant_problem<q51_block, View> & problem, gemm_context & ctx, p
     if (!plan || __riscv_vlenb() != 128) {
         return false;
     }
-    execute::int8_gemm<View>{ input, output, ctx, op, schedule }.run(weight, plan);
+    execute::int8_gemm<View>{ input, output, ctx, params, schedule }.run(weight, plan);
     return true;
 }
 
-bool route(const dense_problem & problem, gemm_context & ctx, post_ops) {
+bool route(const dense_problem & problem, gemm_context & ctx, detail::epilogue_params) {
     const auto plan = planning::plan_dense(problem.shape, problem.weight.col, ctx);
     if (!plan.a) {
         return false;
@@ -686,7 +684,7 @@ bool route(const dense_problem & problem, gemm_context & ctx, post_ops) {
 }  // namespace
 
 template <typename A, typename B, typename C>
-bool detail::dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, post_ops op) {
+bool detail::dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, detail::epilogue_params params) {
     const auto & shape = problem.shape;
     const auto & dst = problem.output;
     ctx.retain_a = false;
@@ -697,14 +695,14 @@ bool detail::dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx,
         return true;
     }
     const size_t bytes = validate::checked_output_span(shape, problem.input, dst, ctx.workspace);
-    if (!bytes || !validate::weight(problem, bytes) || !validate::epilogue(op, shape, dst.data.data(), bytes)) {
+    if (!bytes || !validate::weight(problem, bytes) || !validate::epilogue(params, shape, dst.data.data(), bytes)) {
         return false;
     }
-    if (!route(problem, ctx, op)) {
+    if (!route(problem, ctx, params)) {
         return false;
     }
     if constexpr (native_output_v<C>) {
-        output::finish(shape, dst, op, ctx);
+        output::finish(shape, dst, params, ctx);
     }
     return true;
 }
@@ -760,8 +758,8 @@ void finish_row(float * dst, size_t n, epilogue_rmsnorm norm) {
     }
 }
 
-const float * up_at(const post_ops & op, size_t row, size_t col) {
-    return op.up ? op.up->data.tile_ptr_strided(row, col, op.up->stride_bytes / sizeof(float)) : nullptr;
+const float * up_at(const detail::epilogue_params & params, size_t row, size_t col) {
+    return params.up ? params.up->data.tile_ptr_strided(row, col, params.up->stride_bytes / sizeof(float)) : nullptr;
 }
 
 inline row_major_view<float> output_tile(const f32_output & output, size_t row, size_t nt) {
@@ -771,7 +769,7 @@ inline row_major_view<float> output_tile(const f32_output & output, size_t row, 
 
 // A non-native store owns one completed tile, never a partial K slice.
 template <typename View, typename Compute>
-void write_tile(const gemm_output<View> & output, const post_ops & op, size_t row, size_t nt,
+void write_tile(const gemm_output<View> & output, const detail::epilogue_params & params, size_t row, size_t nt,
                 size_t rows, size_t cols, Compute compute) {
     if constexpr (native_output_v<View>) {
         compute(f32_output{ output_tile(output, row, nt), output.stride_bytes });
@@ -781,8 +779,8 @@ void write_tile(const gemm_output<View> & output, const post_ops & op, size_t ro
         const size_t col = nt * n_tile;
         const size_t stride = output.stride_bytes / View::tile_bytes;
         for (size_t r = 0; r < rows; ++r) {
-            if (op.silu) {
-                finish_row(tile + r * n_tile, cols, up_at(op, row + r, col));
+            if (params.silu) {
+                finish_row(tile + r * n_tile, cols, up_at(params, row + r, col));
             }
             if constexpr (View::tile_c == 1) {
                 std::copy_n(tile + r * n_tile, cols, output.data.tile_ptr_strided(row + r, col, stride));
@@ -797,17 +795,17 @@ void write_tile(const gemm_output<View> & output, const post_ops & op, size_t ro
     }
 }
 
-void finish(gemm_shape shape, const f32_output & output, post_ops op, gemm_context & ctx) {
-    if (!op.silu && !op.norm) {
+void finish(gemm_shape shape, const f32_output & output, detail::epilogue_params params, gemm_context & ctx) {
+    if (!params.silu && !params.norm) {
         return;
     }
     ctx.runtime.sync();
     for (size_t row = ctx.ith; row < shape.m; row += ctx.nth) {
         float * dst = output.data.tile_ptr_strided(row, 0, output.stride_bytes / sizeof(float));
-        if (op.norm) {
-            finish_row(dst, shape.n, *op.norm);
+        if (params.norm) {
+            finish_row(dst, shape.n, *params.norm);
         } else {
-            finish_row(dst, shape.n, up_at(op, row, 0));
+            finish_row(dst, shape.n, up_at(params, row, 0));
         }
     }
 }
@@ -815,8 +813,6 @@ void finish(gemm_shape shape, const f32_output & output, post_ops op, gemm_conte
 }  // namespace output
 
 namespace ukernel {
-
-namespace ime2 = spacemit_kernels::ime2;
 
 using rvv::quantize_a_i8_r1;
 using ime2::expand_q8_gemv_a;
@@ -1038,18 +1034,9 @@ void dense_f16(size_t k, _Float16 * a, _Float16 * b, float * dst, size_t rows, s
 
 namespace execute {
 
-using planning::small_m_plan;
-using planning::panel_state;
-using planning::int8_schedule;
-using planning::int8_q41_plan;
-using planning::f16_plan;
-using planning::f16_path;
-using planning::ffn_plan;
-using planning::dense_plan;
-using output::write_tile;
-
 template <typename View>
-void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx, post_ops op, const small_m_plan & plan) {
+void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
+             detail::epilogue_params params, const planning::small_m_plan & plan) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     const auto [m, n, k] = shape;
     const size_t ith = ctx.ith;
@@ -1058,7 +1045,7 @@ void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
     const size_t blocks = plan.blocks;
     const size_t row_bytes = plan.row_bytes;
     const size_t packed_offset = plan.packed_offset;
-    constexpr size_t block_bytes = small_m_plan::block_bytes;
+    constexpr size_t block_bytes = planning::small_m_plan::block_bytes;
     auto * quant_a = reinterpret_cast<uint8_t *>(ctx.workspace.data.data());
 
     if (packed_offset) {
@@ -1086,7 +1073,7 @@ void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
             const size_t col = nt * n_tile;
             const auto * weights = reinterpret_cast<const uint8_t *>(weight_panel(weight, nt, k));
             const size_t cols = std::min(n_tile, n - col);
-            write_tile(output, op, 0, nt, m, cols, [&](f32_output tile) {
+            output::write_tile(output, params, 0, nt, m, cols, [&](f32_output tile) {
                 kernels.m4(packed, weights, tile.data.data(), problem.shape.m, cols, blocks, tile.stride_bytes / sizeof(float));
             });
         }
@@ -1115,7 +1102,7 @@ void small_m(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
         const size_t col = nt * n_tile;
         const auto * weights = reinterpret_cast<const uint8_t *>(weight_panel(weight, nt, k));
         const size_t cols = std::min(n_tile, n - col);
-        write_tile(output, op, 0, nt, 1, cols, [&](f32_output tile) {
+        output::write_tile(output, params, 0, nt, 1, cols, [&](f32_output tile) {
             if (expanded) {
                 kernels.m1_expanded(gemv_a, weights, tile.data.data(), cols, blocks, expanded);
             } else {
@@ -1129,8 +1116,8 @@ template <typename View> struct int8_gemm {
     const f32_input & input;
     const gemm_output<View> & dst;
     gemm_context & ctx;
-    post_ops op;
-    const int8_schedule & schedule;
+    detail::epilogue_params params;
+    const planning::int8_schedule & schedule;
     const size_t k = schedule.k;
     const size_t mt = schedule.mt;
     const size_t nt = schedule.nt;
@@ -1145,7 +1132,7 @@ template <typename View> struct int8_gemm {
     }
 
     void multiply(const int8_t * a, const int8_t * b, const float * sa, size_t m, size_t n, bool direct) const {
-        write_tile(dst, op, m * m_tile, n, m_tile, n_tile, [&](f32_output tile) {
+        output::write_tile(dst, params, m * m_tile, n, m_tile, n_tile, [&](f32_output tile) {
             ukernel::int8(a, b, sa, k, tile, direct);
         });
     }
@@ -1178,7 +1165,7 @@ template <typename View> struct int8_gemm {
         }
     }
 
-    void run(const gemm_weight<q41_block> & weight, const int8_q41_plan & plan) const {
+    void run(const gemm_weight<q41_block> & weight, const planning::int8_q41_plan & plan) const {
         const auto pack_b = [&](size_t n, int8_t * panel) {
             return ukernel::pack_int8_prefill_b_n32(weight_panel(weight, n, k), k, panel, weight.mode);
         };
@@ -1191,12 +1178,12 @@ template <typename View> struct int8_gemm {
         const size_t side = ith & 1;
         auto * b = tcm;
 
-        panel_state * self    = nullptr;
-        panel_state * peer    = nullptr;
-        int8_t *      sibling = nullptr;
+        planning::panel_state * self    = nullptr;
+        planning::panel_state * peer    = nullptr;
+        int8_t *                sibling = nullptr;
         if (plan.bases) {
             plan.bases[ith] = b;
-            self = new (b + plan.state_offset) panel_state{};
+            self = new (b + plan.state_offset) planning::panel_state{};
         }
         if (plan.cache) {
             for (size_t n = nt * ith / nth; n < nt * (ith + 1) / nth; ++n) {
@@ -1208,7 +1195,7 @@ template <typename View> struct int8_gemm {
         }
         if (plan.bases) {
             sibling = plan.bases[ith ^ 1];
-            peer    = reinterpret_cast<panel_state *>(sibling + plan.state_offset);
+            peer    = reinterpret_cast<planning::panel_state *>(sibling + plan.state_offset);
         }
         size_t seq = 0;
         for (size_t m = part.m_first; m < part.m_end; m += plan.capacity) {
@@ -1269,7 +1256,7 @@ template <typename View> struct f16_gemm {
     static constexpr size_t block_k = gemm_traits<q41_block>::block_k;
     const quant_problem<q41_block, View> & problem;
     gemm_context & ctx;
-    post_ops op;
+    detail::epilogue_params params;
     const ukernel::f16_packs & packs = ukernel::get_f16_packs(problem.weight.mode);
     const size_t m = problem.shape.m;
     const size_t n = problem.shape.n;
@@ -1293,7 +1280,7 @@ template <typename View> struct f16_gemm {
                     size_t row, size_t nt, size_t k0, size_t kk) const {
         const size_t rows = std::min(m_tile, m - row);
         const size_t cols = std::min(n_tile, n - nt * n_tile);
-        write_tile(output, op, row, nt, rows, cols, [&](f32_output tile) {
+        output::write_tile(output, params, row, nt, rows, cols, [&](f32_output tile) {
             ukernel::quant_f16(a, b, tile.data, ukernel::output_stride(tile), rows, cols, kk, k0 != 0);
         });
     }
@@ -1332,7 +1319,7 @@ template <typename View> struct f16_gemm {
         }
     }
 
-    void split_mn(const f16_plan & plan) const {
+    void split_mn(const planning::f16_plan & plan) const {
         const size_t block = plan.m_block;
         const size_t n_parts = plan.n_parts;
         const size_t m_parts = nth / n_parts;
@@ -1372,14 +1359,14 @@ template <typename View> struct f16_gemm {
                 const size_t nt = t % nt_count;
                 const size_t rows = std::min(m_tile, m - row);
                 const size_t cols = std::min(n_tile, n - nt * n_tile);
-                write_tile(problem.output, op, row, nt, rows, cols, [&](f32_output tile) {
+                output::write_tile(problem.output, params, row, nt, rows, cols, [&](f32_output tile) {
                     ukernel::reduce(partials.tile_ptr(t * slices), partial_stride(slices), tile, slices, rows, cols);
                 });
             }
         }
     }
 
-    void paired_k(const f16_plan & plan) const {
+    void paired_k(const planning::f16_plan & plan) const {
         const size_t groups = plan.slices;
         const size_t ks = plan.kb;
         const size_t chunks = div_round_up(nt_count, size_t(2));
@@ -1463,7 +1450,7 @@ template <typename View> struct f16_gemm {
             const size_t nt = t % nt_count;
             const size_t rows = std::min(m_tile, m - row);
             const size_t cols = std::min(n_tile, n - nt * n_tile);
-            write_tile(problem.output, op, row, nt, rows, cols, [&](f32_output tile) {
+            output::write_tile(problem.output, params, row, nt, rows, cols, [&](f32_output tile) {
                 for (size_t k0 = 0; k0 < k; k0 += kb) {
                     const size_t kk = std::min(kb, k - k0);
                     pack_a(tcm, row, rows, k0, kk, kb);
@@ -1474,7 +1461,7 @@ template <typename View> struct f16_gemm {
         }
     }
 
-    void split_k(const f16_plan & plan) const {
+    void split_k(const planning::f16_plan & plan) const {
         const size_t slices = plan.slices;
         const size_t ks = plan.kb;
         const size_t m_block = plan.m_block;
@@ -1500,18 +1487,18 @@ template <typename View> struct f16_gemm {
         reduce(plan.partials, slices, slices);
     }
 
-    void run(const f16_plan & plan) const {
+    void run(const planning::f16_plan & plan) const {
         switch (plan.path) {
-            case f16_path::split_n:         resident_a(0, m, plan.kb, ith, nt_count, nth); break;
-            case f16_path::split_n_blocked: split_n_blocked(plan.kb, plan.m_block);        break;
-            case f16_path::split_mn:        split_mn(plan);                               break;
-            case f16_path::paired_k:        paired_k(plan);                               break;
-            case f16_path::split_k:         split_k(plan);                                break;
-            case f16_path::stream_k:        stream_k(plan.kb);                            break;
+            case planning::f16_path::split_n:         resident_a(0, m, plan.kb, ith, nt_count, nth); break;
+            case planning::f16_path::split_n_blocked: split_n_blocked(plan.kb, plan.m_block);        break;
+            case planning::f16_path::split_mn:        split_mn(plan);                               break;
+            case planning::f16_path::paired_k:        paired_k(plan);                               break;
+            case planning::f16_path::split_k:         split_k(plan);                                break;
+            case planning::f16_path::stream_k:        stream_k(plan.kb);                            break;
         }
     }
 
-    void ffn(const quant_problem<q41_block> & second, const ffn_plan & plan, bool trace) const {
+    void ffn(const quant_problem<q41_block> & second, const planning::ffn_plan & plan, bool trace) const {
         const size_t padded = mt_count * m_tile;
         const auto [kb, packed] = plan;
         if (trace && ith == 0) {
@@ -1542,12 +1529,12 @@ template <typename View> struct f16_gemm {
     }
 };
 
-void ffn(const quant_problem<q41_block> (&problems)[2], gemm_context & ctx, const ffn_plan & plan, bool trace) {
+void ffn(const quant_problem<q41_block> (&problems)[2], gemm_context & ctx, const planning::ffn_plan & plan, bool trace) {
     f16_gemm<row_major_view<float>>{ problems[0], ctx, {} }.ffn(problems[1], plan, trace);
 }
 
 // Per-worker scratch is [K block of B][N panels of F32 sums], in TCM when possible.
-void dense_f16_blocked(const dense_problem & problem, gemm_context & ctx, const dense_plan & plan) {
+void dense_f16_blocked(const dense_problem & problem, gemm_context & ctx, const planning::dense_plan & plan) {
     const int64_t k = plan.layout.k_pad;
     const int64_t kc = plan.kc;
     auto * a = plan.a;
@@ -1597,7 +1584,7 @@ void dense_f16_blocked(const dense_problem & problem, gemm_context & ctx, const 
     }
 }
 
-void dense_f16(const dense_problem & problem, gemm_context & ctx, const dense_plan & plan) {
+void dense_f16(const dense_problem & problem, gemm_context & ctx, const planning::dense_plan & plan) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     const int64_t k = plan.layout.k_pad;
     const int64_t m_pad = plan.layout.m_pad;
@@ -1630,15 +1617,19 @@ void dense_f16(const dense_problem & problem, gemm_context & ctx, const dense_pl
 
 }  // namespace
 
-template bool detail::dispatch(const quant_problem<q41_block, row_major_view<float>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q41_block, row_major_view<_Float16>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q41_block, tile_8x8_view<float>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q41_block, tile_8x8_view<_Float16>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q51_block, row_major_view<float>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q51_block, row_major_view<_Float16>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q51_block, tile_8x8_view<float>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const quant_problem<q51_block, tile_8x8_view<_Float16>> &, gemm_context &, post_ops);
-template bool detail::dispatch(const dense_problem &, gemm_context &, post_ops);
+namespace detail {
+
+template bool dispatch(const quant_problem<q41_block, row_major_view<float>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q41_block, row_major_view<_Float16>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q41_block, tile_8x8_view<float>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q41_block, tile_8x8_view<_Float16>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q51_block, row_major_view<float>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q51_block, row_major_view<_Float16>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q51_block, tile_8x8_view<float>> &, gemm_context &, epilogue_params);
+template bool dispatch(const quant_problem<q51_block, tile_8x8_view<_Float16>> &, gemm_context &, epilogue_params);
+template bool dispatch(const dense_problem &, gemm_context &, epilogue_params);
+
+}  // namespace detail
 
 }  // namespace spacemit_kernels::kernel_entry::gemm
 #endif  // RISCV64_SPACEMIT_IME2

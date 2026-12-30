@@ -120,15 +120,13 @@ template <typename V> inline constexpr bool is_swiglu_v<epilogue_swiglu<V>> = tr
 
 namespace detail {
 
-using f32_rows = row_major_view<const float>;
-
 template <typename Block> struct support {
     static constexpr bool available = false;
 };
 
 struct quant_support {
     static constexpr bool available = true;
-    using input_view = f32_rows;
+    using input_view = row_major_view<const float>;
     template <typename View> static constexpr bool supports_output =
         is_gemm_view_v<View, float> || is_gemm_view_v<View, _Float16>;
 };
@@ -182,14 +180,14 @@ bool gemm_dispatch_ffn(const gemm_problem<row_major_view<const float>, q41_block
 
 namespace detail {
 
-struct post_ops {
-    bool                         silu = false;
-    const gemm_input<f32_rows> * up   = nullptr;
-    const epilogue_rmsnorm *     norm = nullptr;
+struct epilogue_params {
+    bool                                            silu = false;
+    const gemm_input<row_major_view<const float>> * up   = nullptr;
+    const epilogue_rmsnorm *                        norm = nullptr;
 };
 
 template <typename A, typename B, typename C>
-bool dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, post_ops op);
+bool dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, epilogue_params params);
 
 }  // namespace detail
 
@@ -200,16 +198,16 @@ bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx)
     if constexpr (std::is_same_v<E, epilogue_none>) {
         return detail::dispatch(problem, ctx, {});
     } else {
-        detail::post_ops op;
+        detail::epilogue_params params;
         if constexpr (std::is_same_v<E, epilogue_rmsnorm>) {
-            op.norm = &problem.epilogue;
+            params.norm = &problem.epilogue;
         } else {
-            op.silu = true;
+            params.silu = true;
             if constexpr (is_swiglu_v<E>) {
-                op.up = &problem.epilogue.up;
+                params.up = &problem.epilogue.up;
             }
         }
-        return detail::dispatch<A, B, C>({ problem.shape, problem.input, problem.weight, problem.output }, ctx, op);
+        return detail::dispatch<A, B, C>({ problem.shape, problem.input, problem.weight, problem.output }, ctx, params);
     }
 }
 
