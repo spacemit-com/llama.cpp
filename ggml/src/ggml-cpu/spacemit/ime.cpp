@@ -780,7 +780,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         int ith_n  = (ith / nth_es) % nth_n;
 
         if (valid_ep_count_t % nth == 0 && tcm_buffer != nullptr && valid_ep_count_t == n_as &&
-            valid_act_count_t == n_as && per_nb_cols_wsize <= tcm_buffer_size) {
+            valid_act_count_t == n_as && per_nb_cols_wsize <= static_cast<size_t>(tcm_buffer_size)) {
             const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
 
             for (int64_t valid_id = ith; valid_id < valid_ep_count_t; valid_id += nth) {
@@ -800,7 +800,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
                 uint8_t * a_row = src1_col;
                 uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
-                if ((nbw1 + per_nb_cols_wsize) <= tcm_buffer_size) {
+                if ((nbw1 + per_nb_cols_wsize) <= static_cast<size_t>(tcm_buffer_size)) {
                     a_row = (uint8_t *) tcm_buffer;
                     b_col = reinterpret_cast<uint8_t *>(tcm_buffer) + nbw1;
                 }
@@ -872,7 +872,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 size_t extra_tcm_buffer_size = tcm_buffer_size;
                 void * extra_tcm_buffer      = tcm_buffer;
                 if (tcm_buffer != nullptr && (src1_cur_end - src1_cur_start) >= 4 &&
-                    (src0_cur_end - src0_cur_start) * row_stride_b <= tcm_buffer_size) {
+                    (src0_cur_end - src0_cur_start) * row_stride_b <= static_cast<size_t>(tcm_buffer_size)) {
                     spacemit_kernels::rvv::memcpy1d(tcm_buffer, src0_cur,
                                                     (src0_cur_end - src0_cur_start) * row_stride_b);
                     src0_cur = reinterpret_cast<uint8_t *>(tcm_buffer);

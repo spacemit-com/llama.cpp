@@ -599,8 +599,8 @@ static struct ggml_state g_state = {0};
 void ggml_barrier(struct ggml_threadpool * tp) {
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     // Spert path: redirect to ctx->sync() via thread-local context
+    UNUSED(tp);
     spacemit_spert_grid_sync();
-    return;
 #else
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
