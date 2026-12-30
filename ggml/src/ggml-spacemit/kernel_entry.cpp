@@ -1,6 +1,6 @@
 #if defined(RISCV64_SPACEMIT_IME2)
 #define GGML_COMMON_DECL_CPP
-#include "kernel_dispatch.h"
+#include "kernel_entry.h"
 
 #include "ggml-impl.h"
 #include "ime_kernels.h"

@@ -10,7 +10,7 @@
 #include "ime_kernels.h"
 #include "repack.h"
 #if defined(RISCV64_SPACEMIT_IME2)
-#    include "kernel_dispatch.h"
+#    include "kernel_entry.h"
 #endif
 #include "rvv_kernels.h"
 #include "scalar_kernels.h"
