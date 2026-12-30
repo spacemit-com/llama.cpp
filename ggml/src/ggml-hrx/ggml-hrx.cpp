@@ -333,9 +333,8 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel,
     if (!GGML_HRX_CHECK(ggml_hrx_loom_launch_program_eval(kernel->launch, workload.data(), workload.size(), &launch))) {
         return false;
     }
-    const uint32_t max_yz = ctx->device->arch->max_workgroups_yz;
-    if (launch.workgroup_count[1] > max_yz || launch.workgroup_count[2] > max_yz) {
-        GGML_LOG_ERROR("%s: workgroup count y or z is above %u\n", __func__, max_yz);
+    if (!ggml_hrx_launch_fits(ctx->device, launch.workgroup_count[0], launch.workgroup_count[1], launch.workgroup_count[2])) {
+        GGML_LOG_ERROR("%s: workgroup count is above the limit of the device\n", __func__);
         return false;
     }
 
@@ -532,11 +531,12 @@ static void ggml_backend_hrx_event_wait(ggml_backend_t backend, ggml_backend_eve
 }
 
 // llama.cpp runs FILL in place on recurrent state in device buffers. The CPU cannot run it there.
-static bool ggml_hrx_supports_fill(const ggml_tensor * op) {
+bool ggml_hrx_supports_fill(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
     return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
 }
 
-static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const size_t size = ggml_nbytes(node);
     if (size == 0) {
         return true;
@@ -556,18 +556,6 @@ static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor *
         hrx_stream_fill_buffer(ctx->stream, bctx->buffer, ggml_hrx_tensor_offset(node), size, &pattern, pattern_size));
 }
 
-static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
-    switch (node->op) {
-        case GGML_OP_FILL:     return ggml_hrx_op_fill(ctx, node);
-        case GGML_OP_CPY:
-        case GGML_OP_DUP:
-        case GGML_OP_CONT:     return ggml_hrx_op_cpy(ctx, node);
-        case GGML_OP_SET_ROWS: return ggml_hrx_op_set_rows(ctx, node);
-        case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
-        default:               return false;
-    }
-}
-
 static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto *                ctx       = (ggml_backend_hrx_context *) backend->context;
     const ggml_hrx_tune * tune      = ctx->device->tune;
@@ -579,12 +567,13 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
         return GGML_STATUS_FAILED;
     }
 
+    const auto & registry = ggml_hrx_kernels::kernels();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_hrx_compute_node(ctx, node)) {
+        if (!registry.compute(ctx, node)) {
             GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
             return GGML_STATUS_FAILED;
         }
@@ -683,20 +672,7 @@ static ggml_backend_buffer_type_t ggml_backend_hrx_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     const ggml_hrx_device_context * ctx = ggml_hrx_dev_ctx(dev);
-    switch (op->op) {
-        case GGML_OP_NONE:
-        case GGML_OP_VIEW:
-        case GGML_OP_RESHAPE:
-        case GGML_OP_PERMUTE:
-        case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_FILL:      return ggml_hrx_supports_fill(op);
-        case GGML_OP_CPY:
-        case GGML_OP_DUP:
-        case GGML_OP_CONT:      return ggml_hrx_supports_cpy(ctx, op);
-        case GGML_OP_SET_ROWS:  return ggml_hrx_supports_set_rows(ctx, op);
-        case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
-        default:                return false;
-    }
+    return ggml_op_is_empty(op->op) || ggml_hrx_kernels::kernels().supports(ctx, op);
 }
 
 static bool ggml_backend_hrx_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -903,7 +879,33 @@ static const ggml_backend_reg_i ggml_backend_hrx_reg_interface = {
 };
 
 ggml_backend_reg_t ggml_backend_hrx_reg(void) {
+#if defined(_WIN32) && defined(GGML_BACKEND_SHARED)
+    // Leak to avoid deadlock. HRX signals worker threads during teardown and
+    // waits for them to finish pending work. During Windows process shutdown,
+    // those threads are terminated before DLL static destructors run. The
+    // registry destructor can then deadlock in hrx_device_group_release()
+    // while waiting for workers that can no longer respond. Linux tears things
+    // down in a different order, so this isn't an issue there.
+    //
+    // A hook such as ggml_backend_reg_free() could let backends release their
+    // resources before Windows starts shutting down the process. But that
+    // doesn't exist at the moment.
+    //
+    // This is actually what Microsoft recommends for DLLs during process
+    // termination:
+    //    When handling DLL_PROCESS_DETACH, a DLL should free resources such as
+    //    heap memory only if the DLL is being unloaded dynamically... If the
+    //    process is terminating ... all threads in the process except the
+    //    current thread either have exited already or have been explicitly
+    //    terminated by a call to the ExitProcess function, which might leave
+    //    some process resources such as heaps in an inconsistent state. In this
+    //    case, it is not safe for the DLL to clean up the resources. Instead,
+    //    the DLL should allow the operating system to reclaim the memory.
+    // https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#remarks
+    static auto & reg_ctx = *new ggml_hrx_reg_context();
+#else
     static ggml_hrx_reg_context reg_ctx;
+#endif
     static ggml_backend_reg     reg = { GGML_BACKEND_API_VERSION, ggml_backend_hrx_reg_interface, &reg_ctx };
 
     static std::once_flag once;

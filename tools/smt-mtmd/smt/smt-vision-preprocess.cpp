@@ -1,7 +1,7 @@
 #include "smt-vision-preprocess.h"
 
 #include "mtmd-image.h"
-#include "stb/stb_image.h"
+#include "wuffs/wuffs-image.h"
 
 #include <algorithm>
 #include <cctype>
@@ -523,9 +523,9 @@ smt_vision_preprocess_result smt_vision_preprocess_if_image(const std::vector<ui
         return out;
     }
 
-    int       src_w = 0, src_h = 0, src_c = 0;
-    std::unique_ptr<uint8_t, decltype(&stbi_image_free)> pixels(
-        stbi_load_from_memory(input.data(), static_cast<int>(input.size()), &src_w, &src_h, &src_c, 3), stbi_image_free);
+    int src_w = 0, src_h = 0;
+    std::unique_ptr<uint8_t, decltype(&wuffs_image_free)> pixels(
+        wuffs_image_load_rgb_from_memory(input.data(), input.size(), &src_w, &src_h), wuffs_image_free);
     if (!pixels) {
         return out;
     }
@@ -611,12 +611,11 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             throw std::invalid_argument("Invalid LingBot-MAP image payload");
         }
 
-        int       src_w = 0, src_h = 0, src_c = 0;
-        uint8_t * pixels = stbi_load_from_memory(input.data(), (int) input.size(), &src_w, &src_h, &src_c,
-                                                 /* desired_channels */ 4);
+        int src_w = 0, src_h = 0;
+        uint8_t * pixels = wuffs_image_load_rgba_from_memory(input.data(), input.size(), &src_w, &src_h);
         if (pixels == nullptr || src_w <= 0 || src_h <= 0) {
             if (pixels != nullptr) {
-                stbi_image_free(pixels);
+                wuffs_image_free(pixels);
             }
             throw std::invalid_argument("LingBot-MAP input is not a supported image");
         }
@@ -628,7 +627,7 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             out.resized_heights.push_back(resized_h);
 
             const auto rgb = rgba_u8_to_rgb_u8_white(pixels, src_w, src_h);
-            stbi_image_free(pixels);
+            wuffs_image_free(pixels);
             pixels = nullptr;
 
             const auto resized = resize_rgb_u8_pillow_bicubic(rgb, src_w, src_h, target_w, resized_h);
@@ -652,7 +651,7 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             }
         } catch (...) {
             if (pixels != nullptr) {
-                stbi_image_free(pixels);
+                wuffs_image_free(pixels);
             }
             throw;
         }

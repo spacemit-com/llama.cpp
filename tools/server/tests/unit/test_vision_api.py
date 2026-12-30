@@ -3,6 +3,8 @@ from utils import *
 import base64
 import requests
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 def get_img_url(id: str) -> str:
@@ -102,6 +104,31 @@ def test_vision_chat_completion(prompt, image_url, success, re_content):
         assert res.status_code != 200
 
 
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_vision_chat_completion_input_special(chat_input_special):
+    global server
+    server.jinja = True
+    server.chat_input_special = chat_input_special
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:\n"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                }},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+    choice = res.body["choices"][0]
+    assert match_regex("(cat)+", choice["message"]["content"])
+    # the prompt has no special tokens in user input, both paths must give the same tokens
+    assert res.body["usage"]["prompt_tokens"] == 272
+
+
 def test_vision_chat_completion_token_count():
     global server
     server.start()
@@ -119,6 +146,27 @@ def test_vision_chat_completion_token_count():
     })
     assert res.status_code == 200
     assert res.body["input_tokens"] > 10
+
+
+def test_vision_apply_template_completion():
+    global server
+    server.start()
+    image = get_img_url("IMG_BASE64_0")
+    res = server.make_request("POST", "/apply-template", data={
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this:\n"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}},
+        ]}],
+    })
+    assert res.status_code == 200, res.body
+    prompt = res.body["prompt"]
+    assert prompt.count(server.make_request("GET", "/props").body["media_marker"]) == 1
+    res = server.make_request("POST", "/completion", data={
+        "prompt": {"prompt_string": prompt, "multimodal_data": [image]},
+        "n_predict": 1,
+    })
+    assert res.status_code == 200, res.body
+    assert res.body["tokens_evaluated"] > 256
 
 
 @pytest.mark.parametrize("n_images", [0, 1, 2])
