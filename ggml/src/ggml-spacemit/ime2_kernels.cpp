@@ -6463,9 +6463,9 @@ void fa_pack_sparse_k_256(_Float16 * dst, const char * keys, size_t row_bytes, c
             "vl2r.v          v10, (%[k1])               \n\t"
             "vl2r.v          v12, (%[k2])               \n\t"
             "vl2r.v          v14, (%[k3])               \n\t"
-            "vssseg4e16.v    v0, (%[out]), %[stride]       \n\t"
-            "add             %[out], %[out], %[step]        \n\t"
-            "vssseg4e16.v    v8, (%[out]), %[stride]       \n\t"
+            "vssseg4e16.v    v0, (%[out]), %[stride]    \n\t"
+            "add             %[out], %[out], %[step]    \n\t"
+            "vssseg4e16.v    v8, (%[out]), %[stride]    \n\t"
             : [out] "+&r"(out), [k0] "+&r"(k0), [k1] "+&r"(k1), [k2] "+&r"(k2), [k3] "+&r"(k3)
             : [stride] "r"(tile * sizeof(_Float16)), [step] "r"(128 * tile * sizeof(_Float16))
             : "t0", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
