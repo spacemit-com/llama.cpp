@@ -175,7 +175,6 @@ void forward_clamp_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         for (int64_t i = nr * ctx.ith / ctx.nth; i < end;) {
             const size_t vl = __riscv_vsetvl_e32m4(end - i);
             auto v = __riscv_vle32_v_f32m4(x + i, vl);
-            // Match std::min and std::max on signed zeros and unordered values.
             v = __riscv_vfmerge_vfm_f32m4(v, mx, __riscv_vmfgt_vf_f32m4_b8(v, mx, vl), vl);
             v = __riscv_vfmerge_vfm_f32m4(v, mn, __riscv_vmflt_vf_f32m4_b8(v, mn, vl), vl);
             __riscv_vse32_v_f32m4(y + i, v, vl);
@@ -1036,7 +1035,6 @@ void forward_ssm_conv_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
 static bool top_k_threshold(const float * values, int32_t n, int32_t top_k, float * work, int32_t * out) {
-    // Keep just the scores on the side containing the cutoff. A split tie uses partial_sort below.
     const float * src = values;
     int32_t remaining = n;
     int32_t want      = top_k;
@@ -1155,8 +1153,6 @@ static inline float indexer_dot_128(vfloat32m4_t q, vfloat32m4_t k, vfloat32m1_t
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-// Keep all four queries in registers across keys. Form two products at a time
-// to avoid spilling a 128-element query while preserving each reduction tree.
 static void indexer_single_4x128(const char * q, size_t qs, const char * k, size_t ks,
                                 const float * w, const ggml_fp16_t * mask, float * out, size_t steps) {
     asm volatile(
@@ -1231,7 +1227,6 @@ static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
     constexpr int lanes = 64;
     const bool batched = n_tokens >= 32 && n_kv % lanes == 0 && ctx.shared.data &&
                          ctx.shared.size >= lanes * 128 * sizeof(float);
-    // Decode has just one query. Split the keys evenly and load the four heads once.
     const bool single = n_tokens == 1 && q->ne[3] == 1 && n_kv >= ctx.nth;
     const int64_t block = single ? (n_kv + ctx.nth - 1) / ctx.nth : (batched ? lanes : 32);
 #else
@@ -1270,7 +1265,6 @@ static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
             auto score = __riscv_vfmv_v_f_f32m2(0.0f, lanes);
             for (int j = 0; j < 4; ++j) {
                 const float * row = (const float *) (query + j * q->nb[1]);
-                // Match the four interleaved sums and final pairings of A100 vfredusum.
                 auto s0 = __riscv_vfmv_v_f_f32m2(0.0f, lanes);
                 auto s1 = s0;
                 auto s2 = s0;

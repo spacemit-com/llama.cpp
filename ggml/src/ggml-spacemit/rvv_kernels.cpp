@@ -3716,7 +3716,6 @@ template <typename T> void forward_repeat_dim1(ggml::spacemit::context & ctx, gg
     const int64_t ne2 = dst->ne[2];
     const int64_t ne3 = dst->ne[3];
 
-    // A single broadcast row can span the full context in the attention mask.
     if (ne2 == 1 && ne3 == 1 && ne1 >= nth && src0->nb[0] == sizeof(T) && dst->nb[0] == sizeof(T)) {
         for (int64_t row = ne1 * ith / nth; row < ne1 * (ith + 1) / nth; ++row) {
             memcpy1d(static_cast<char *>(dst->data) + row * dst->nb[1], src0->data, ne0 * sizeof(T));
@@ -3787,8 +3786,6 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
         return;
     }
 
-    // The pooled indexer gathers individual scores or four consecutive token indices.
-    // Stage each source plane once per worker before the irregular reads.
     if (ne10 >= 512 && ne12 == 1 && ne01 <= INT32_MAX / 16 && src1->type == GGML_TYPE_I32 &&
         ((nc == 1 && src0->type == GGML_TYPE_F32) || (nc == 4 && src0->type == GGML_TYPE_I32)) &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
@@ -3835,8 +3832,6 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
         auto store = [&](int64_t i, vfloat32m4_t v) {
             __riscv_vse32_v_f32m4(reinterpret_cast<float *>(out + i * nb1), v, 128);
         };
-        // Keep each half of the gathered rows on one cluster. Stripe short groups
-        // of rows across that cluster so adjacent workers make independent reads.
         const int64_t first = ith < 4 ? 0 : nr / 2;
         const int64_t limit = ith < 4 ? nr / 2 : nr;
         for (int64_t start = first + 8 * (ith % 4); start < limit; start += 8 * 4) {
@@ -3849,8 +3844,6 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
                 const int64_t j3 = ids[i + 3];
                 GGML_ASSERT(j0 >= 0 && j0 < ne01 && j1 >= 0 && j1 < ne01 &&
                             j2 >= 0 && j2 < ne01 && j3 >= 0 && j3 < ne01);
-                // Load four full FP16 rows before converting them, so the independent
-                // reads can overlap even for irregular indices.
                 char * y = out + i * nb1;
                 asm volatile(
                     "vsetvli         t0, zero, e16, m2, ta, ma  \n\t"
@@ -4926,7 +4919,7 @@ void forward_scale_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t ir0   = dr * ith;
     const int64_t ir1   = MIN(ir0 + dr, nrows);
 
-    // The pooled mask stores one element per row. Process each contiguous slice as a vector.
+    // The pooled mask stores one element per row.
     const int64_t step = ne0 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) ? dr : 1;
     for (int64_t ir = ir0; ir < ir1; ir += step) {
         const int64_t i3 = ir / (ne1 * ne2);
@@ -5970,7 +5963,6 @@ void forward_set_rows(ggml::spacemit::context & ctx, ggml_tensor * op) {
             const int32_t * indices = (const int32_t *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]);
             const ggml_fp16_t * src = (const ggml_fp16_t *) src0->data + plane * nr;
             ggml_fp16_t * out = (ggml_fp16_t *) dst->data + plane * dst->ne[1];
-            // Keep repeated indices in source order within each independent plane.
             for (int64_t i = 0; i < nr; ++i) {
                 const int32_t idx = indices[i];
                 GGML_ASSERT(idx >= 0 && idx < dst->ne[1]);
