@@ -1207,8 +1207,8 @@ private:
 #else
         constexpr bool q4k_tiles = false;
 #endif
-        const bool local_tiles = q4k_tiles && global_spine_env_info.use_ime2 && quantize_a_i8_r4 &&
-                                 gemm_rows_kernel_m2 && __riscv_vlenb() == 128 && nth == 8 && n_ids == 8 &&
+        const bool local_tiles = __riscv_vlenb() == 128 && q4k_tiles && global_spine_env_info.use_ime2 &&
+                                 quantize_a_i8_r4 && gemm_rows_kernel_m2 && nth == 8 && n_ids == 8 &&
                                  n_as == 256 && ne12 == 512 && ids->ne[1] == ne12 &&
                                  ((ne00 == 2048 && ne01 == 512 && ne11 == 1) ||
                                   (ne00 == 512 && ne01 == 2048 && ne11 == n_ids));
@@ -1243,8 +1243,8 @@ private:
         mmid_row_mapping * matrix_rows             = (mmid_row_mapping *) (valid_matrix_row_counts + n_as);
 
         if constexpr (q4k_tiles) {
-            if (global_spine_env_info.use_ime2 && nth == 8 && n_as == 256 && n_ids == 8 && ne12 == 1 &&
-                ne13 == 1 && ids->ne[1] == 1 && __riscv_vlenb() == 128 &&
+            if (__riscv_vlenb() == 128 && global_spine_env_info.use_ime2 && nth == 8 && n_as == 256 &&
+                n_ids == 8 && ne12 == 1 && ne13 == 1 && ids->ne[1] == 1 &&
                 ((ne00 == 2048 && ne01 == 512 && ne11 == 1) || (ne00 == 512 && ne01 == 2048 && ne11 == n_ids))) {
                 uint64_t seen[4] = {};
                 int32_t  expert[8];
