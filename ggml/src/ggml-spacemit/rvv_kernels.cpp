@@ -5195,7 +5195,6 @@ static inline vfloat32m4_t gate_128(const float * src, bool silu, bool rne) {
     constexpr size_t vl = 128;
     const auto x = __riscv_vle32_v_f32m4(src, vl);
     const auto mag = __riscv_vreinterpret_v_f32m4_u32m4(__riscv_vfabs_v_f32m4(x, vl));
-    // The quotient correction is used for 2^-22 <= |x| <= 80. The sigmoid includes zero.
     const uint32_t low = silu ? UINT32_C(0x34800000) : 0;
     const auto offset = __riscv_vsub_vx_u32m4(mag, low, vl);
     const auto other = __riscv_vmsgtu_vx_u32m4_b8(offset, UINT32_C(0x42a00000) - low, vl);
@@ -5219,7 +5218,6 @@ static inline vfloat32m4_t gate_128(const float * src, bool silu, bool rne) {
         inv = __riscv_vfmacc_vv_f32m4(inv, inv, err, vl);
     }
     if (!silu) {
-        // Correct the last significand below each power of two before rounding the quotient.
         const auto bits = __riscv_vreinterpret_v_f32m4_u32m4(den);
         const auto frac = __riscv_vsll_vx_u32m4(bits, 9, vl);
         const auto edge = __riscv_vmseq_vx_u32m4_b8(frac, UINT32_C(0xfffffe00), vl);
@@ -6186,7 +6184,6 @@ void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor *
 
 static inline vfloat32m2_t sigmoid_inverse(vfloat32m2_t den, size_t vl) {
 #if defined(RISCV64_SPACEMIT_IME2)
-    // The largest significand below a power of two is a rounding boundary for the last correction.
     const auto bits  = __riscv_vreinterpret_v_f32m2_u32m2(den);
     const auto frac  = __riscv_vsll_vx_u32m2(bits, 9, vl);
     const auto edge  = __riscv_vmseq_vx_u32m2_b16(frac, UINT32_C(0xfffffe00), vl);
@@ -6282,7 +6279,6 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
     };
     const uintptr_t src = (uintptr_t) residual->data;
     const uintptr_t dst = (uintptr_t) mul->data;
-    // An exact or whole worker-cycle shift reuses a row after its owner has read it.
     const bool shifted = src != dst && !(dst < src && (src - dst) % (ctx.nth * residual->nb[2]) == 0);
     const auto conflict = [&](const void * data, size_t bytes) {
         return overlaps(data, bytes, post->src[0]) || overlaps(data, bytes, post->src[2]) ||
@@ -6315,11 +6311,11 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
             __riscv_vse32_v_f32m8(y + i, __riscv_vfmul_vv_f32m8(x, __riscv_vle32_v_f32m8(gamma + i, vl), vl), vl);
         }
     };
-    memcpy1d(weights, w->data, 4 * n * sizeof(float));
+    memcpy(weights, w->data, 4 * n * sizeof(float));
     auto compute = [&](float * pending) __attribute__((always_inline)) {
         for (int64_t token = ctx.ith; token < tokens; token += ctx.nth) {
             const bool save = pending && delayed(token);
-            memcpy1d(block, (const float *) post->src[0]->data + token * n, n * sizeof(float));
+            memcpy(block, (const float *) post->src[0]->data + token * n, n * sizeof(float));
             for (int j = 0; j < 4; ++j) {
                 const int64_t r = token * 4 + j;
                 const float * res   = (const float *) residual->data + r * n;
@@ -6347,7 +6343,7 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
                 }
             }
             if (stage) {
-                memcpy1d((float *) post->data + 4 * token * n, tmp, 4 * n * sizeof(float));
+                memcpy((float *) post->data + 4 * token * n, tmp, 4 * n * sizeof(float));
             }
         }
     };
@@ -6357,7 +6353,6 @@ void forward_hc_post_rms_f32(ggml::spacemit::context & ctx, ggml_tensor * post, 
     }
     compute(scales);
 
-    // Only the normalized output can overwrite a live input. Reuse the saved scale and the required POST output.
     ctx.sync();
     for (int64_t token = ctx.ith; token < tokens; token += ctx.nth) {
         if (delayed(token)) {
@@ -6464,7 +6459,6 @@ void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rm
         const bool contiguous = ggml_is_contiguous(z);
         const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
         const auto weight = __riscv_vle32_v_f32m4(w, 128);
-        // Distribute complete groups of 32 rows cyclically to balance strided gate reads.
         const int64_t tile = !contiguous && rows % 32 == 0 ? 32 : rows;
         for (int64_t first = ctx.ith * tile; first < rows * ctx.nth; first += tile * ctx.nth) {
             for (int64_t row = first; row < first + tile; ++row) {

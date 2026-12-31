@@ -161,7 +161,6 @@ void forward_argsort_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
                     y[r0] = i;
                     y[r1] = i + 1;
                 }
-                // Every unordered pair contributes one rank count unless tied or unordered by NaN.
                 if (total == 256 * 255 / 2) {
                     continue;
                 }
