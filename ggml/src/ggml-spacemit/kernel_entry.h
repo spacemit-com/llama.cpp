@@ -54,19 +54,19 @@ template <typename Producer, typename Chain> struct fused_tile_kernel {
     static constexpr bool supported = false;
 };
 
-template <typename Tile, typename... Stages> class tile_chain {
+template <typename Tile, typename... Stages> class kernel_chain {
     static_assert((std::is_same_v<Tile, typename Stages::input_tile> && ...),
-                  "Tile chain stage input must match the producer tile type, layout and scope");
+                  "Kernel chain stage input must match the producer tile type, layout and scope");
     static_assert((std::is_same_v<Tile, typename Stages::output_tile> && ...),
-                  "Tile chain stage output must preserve its input tile for in-place execution");
+                  "Kernel chain stage output must preserve its input tile for in-place execution");
 
     std::tuple<Stages...> stages;
 
 public:
-    explicit tile_chain(Stages... steps) : stages(std::move(steps)...) {}
+    explicit kernel_chain(Stages... steps) : stages(std::move(steps)...) {}
 
     template <typename Producer>
-    static constexpr bool has_fused_kernel = fused_tile_kernel<Producer, tile_chain>::supported;
+    static constexpr bool has_fused_kernel = fused_tile_kernel<Producer, kernel_chain>::supported;
 
     // Scratch is a private TCM slice reserved by the caller, disjoint from the producer's other buffers.
     template <typename Produce, typename Store>
@@ -76,7 +76,7 @@ public:
                       std::is_same_v<std::invoke_result_t<Store, const Tile &>, void>,
                       "Tile chain producer and store must complete synchronously without a status result");
         static_assert((std::is_same_v<decltype(std::declval<const Stages &>().run(std::declval<const Tile &>())), void> && ...),
-                      "Each TCM tile stage must implement void run(const Tile &) const");
+                      "Each TCM kernel-chain stage must implement void run(const Tile &) const");
         if (!scratch || bytes < Tile::storage_bytes || reinterpret_cast<uintptr_t>(scratch) % alignof(T) ||
             !Tile::supports(region)) {
             return false;
@@ -94,7 +94,7 @@ public:
         static_assert(has_fused_kernel<Producer>, "No fused kernel registered for this producer and tile chain");
         if constexpr (has_fused_kernel<Producer>) {
             if (Tile::supports(region)) {
-                using kernel = fused_tile_kernel<Producer, tile_chain>;
+                using kernel = fused_tile_kernel<Producer, kernel_chain>;
                 return std::apply([&](const Stages &... steps) { return kernel::run(producer, region, steps...); }, stages);
             }
         }
@@ -103,8 +103,8 @@ public:
 };
 
 template <typename Tile, typename... Stages>
-auto make_tile_chain(Stages... stages) {
-    return tile_chain<Tile, Stages...>(std::move(stages)...);
+auto make_kernel_chain(Stages... stages) {
+    return kernel_chain<Tile, Stages...>(std::move(stages)...);
 }
 
 }  // namespace spacemit_kernels::kernel_entry
@@ -313,7 +313,24 @@ bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx)
 template <typename A, typename B, typename C, typename E>
 bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx);
 
-// Q8_0 completes whole row groups in private TCM. The shared path consumes any remaining rows.
+// The IME adapter selects this Q8_0 execution plan; the kernel executor only consumes it.
+struct q8_ime2_plan {
+    static constexpr int64_t gemv_rows    = 1;
+    static constexpr int64_t workers      = 8;
+    static constexpr int64_t kernel_rows  = 8;
+    static constexpr int64_t panel_cols   = 32;
+    static constexpr int64_t shared_a     = 0;
+    static constexpr int64_t unsplit_n    = 1;
+
+    int64_t n_parts       = unsplit_n;
+    int64_t tile_m        = shared_a;  // Use the shared activation workspace until a private tile is selected.
+    int64_t tile_n        = panel_cols;
+    bool    direct_b      = false;
+    bool    overlap_first = false;
+    bool    overlap_tail  = false;
+};
+
+// Reports private-TCM row groups completed before the caller continues the shared path.
 struct q8_ime2_result {
     int64_t completed_rows;
     int64_t staged_n_cols;
@@ -322,8 +339,9 @@ struct q8_ime2_result {
     bool    overlap_tail;
 };
 
-q8_ime2_result gemm_q8_ime2(gemm_shape shape, const float * input, const uint8_t * weight, float * output,
-                            int64_t row_stride_a, int64_t row_stride_b, const gemm_context & ctx);
+q8_ime2_result gemm_q8_ime2(gemm_shape shape, const q8_ime2_plan & plan, const float * input,
+                            const uint8_t * weight, float * output, int64_t row_stride_a, int64_t row_stride_b,
+                            const gemm_context & ctx);
 
 // The output is M rows of consecutive 128-channel heads. A single position broadcasts over M.
 struct rmsnorm_rope_params {

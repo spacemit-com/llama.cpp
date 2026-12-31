@@ -340,6 +340,164 @@ static gemm::gemm_shape gemm_shape_of(const ggml_tensor * op) {
     return { size_t(a->ne[1] * a->ne[2] * a->ne[3]), size_t(op->src[0]->ne[1]), size_t(a->ne[0]) };
 }
 
+// K3 estimates for the critical worker. Time is in ns unless marked ps.
+struct q8_ime2_cost_model {
+    static constexpr int64_t bytes_per_kib                = 1024;
+    static constexpr int64_t half_ns_per_ns               = 2;
+    static constexpr int64_t ps_per_ns                    = 1000;
+    static constexpr int64_t excess_bytes_per_ns          = 32;
+    static constexpr int64_t pair_barrier_ns              = 109;
+
+    static constexpr int64_t tg_quant_ns_per_k32          = 64;
+    static constexpr int64_t tg_copy_ns_per_k32           = 283;
+    static constexpr int64_t tg_dot_ns_per_k32            = 52;
+    static constexpr int64_t tg_dot_fixed_ns              = 30;
+    static constexpr int64_t tg_direct_ns_per_k32         = 314;
+    static constexpr int64_t tg_direct_fixed_ns           = 90;
+    static constexpr int64_t tg_launch_ns                 = 190;
+    static constexpr int64_t tg_startup_fixed_ns          = 1600;
+    static constexpr int64_t tg_startup_ns_per_k32        = 35;
+    static constexpr int64_t tg_overlap_ns_per_k32        = 1;
+    static constexpr int64_t tg_burst_bytes               = 32 * bytes_per_kib;
+
+    static constexpr int64_t pp_quant_ns_per_k32          = 36;
+    static constexpr int64_t pp_tcm_ns_per_k32            = 86;
+    static constexpr int64_t pp_direct_half_ns_per_k32    = 197;
+    static constexpr int64_t pp_dot_fixed_ns              = 120;
+    static constexpr int64_t pp_scan_ns_per_k32           = 26;
+    static constexpr int64_t pp_copy_fixed_ns             = 610;
+    static constexpr int64_t pp_copy_ps_per_byte          = 90;
+    static constexpr int64_t pp_extra_stream_ps_per_byte  = 12;
+    static constexpr int64_t pp_startup_ns_per_stream     = 12000;
+    static constexpr int64_t pp_burst_bytes               = 256 * bytes_per_kib;
+};
+
+static __attribute__((noinline)) gemm::q8_ime2_plan plan_q8_ime2(
+        int64_t m, int64_t n, int64_t k_blocks, int64_t nth,
+        int64_t a_stride, int64_t b_stride, int64_t workspace, int64_t tcm) {
+    using model = q8_ime2_cost_model;
+    constexpr int64_t panel        = gemm::q8_ime2_plan::panel_cols;
+    constexpr int64_t growth       = 2;
+    constexpr int     single_panel = 1;
+    const int64_t wave        = nth * panel;
+    const int64_t panel_bytes = panel * b_stride;
+    gemm::q8_ime2_plan plan;
+    if (nth != gemm::q8_ime2_plan::workers || tcm <= 0 || n <= 0 || k_blocks <= 0) {
+        return plan;
+    }
+
+    if (m == gemm::q8_ime2_plan::gemv_rows) {
+        if (workspace > tcm) {
+            return plan;
+        }
+        const int64_t available = tcm - workspace;
+        if (n % wave != 0) {
+            plan.overlap_tail  = n > wave && n < wave + panel && panel_bytes <= available;
+            plan.overlap_first = plan.overlap_tail;
+            return plan;
+        }
+
+        const int64_t panels  = n / wave;
+        const int64_t quant   = model::tg_quant_ns_per_k32 * spacemit_kernels::div_round_up(k_blocks, nth);
+        const int64_t copy    = model::tg_copy_ns_per_k32 * k_blocks;
+        const int64_t dot     = model::tg_dot_ns_per_k32 * k_blocks + model::tg_dot_fixed_ns;
+        const int64_t stream  = panels * std::max(copy, dot);
+        const int64_t startup = model::tg_startup_fixed_ns + dot + model::tg_startup_ns_per_k32 * k_blocks;
+        int64_t best = quant + panels * (model::tg_direct_ns_per_k32 * k_blocks + model::tg_direct_fixed_ns);
+        plan.direct_b = true;
+        if (panel_bytes > available) {
+            return plan;
+        }
+
+        // One worker per pair quantizes while its partner stages the first panel.
+        constexpr int64_t workers_per_pair = 2;
+        constexpr int64_t panels_per_sync  = 2;
+        const int64_t waits   = spacemit_kernels::div_round_up(panels, panels_per_sync);
+        const int64_t overlap = std::max(workers_per_pair * quant, copy) + stream - copy + startup +
+                                panels * (model::tg_launch_ns + model::tg_overlap_ns_per_k32 * k_blocks) +
+                                waits * model::pair_barrier_ns;
+        if (overlap < best) {
+            best = overlap;
+            plan = { gemm::q8_ime2_plan::unsplit_n, gemm::q8_ime2_plan::shared_a, panel, false, true };
+        }
+
+        const int64_t burst = std::max<int64_t>(model::tg_burst_bytes, panel_bytes);
+        constexpr int64_t round_ns = model::tg_launch_ns + model::pair_barrier_ns;
+        int64_t rounds = panels;
+        for (int64_t width = single_panel; ; width *= growth) {
+            const int64_t extra = std::max<int64_t>(0, width * panel_bytes - burst);
+            const int64_t cost  = quant + stream + startup + (width - single_panel) * copy +
+                                  rounds * (round_ns + extra / model::excess_bytes_per_ns);
+            if (cost < best) {
+                best = cost;
+                plan = { gemm::q8_ime2_plan::unsplit_n, gemm::q8_ime2_plan::shared_a, width * panel };
+            }
+            if (rounds % growth != 0 || growth * width * panel_bytes > available ||
+                width * copy >= (rounds / growth) * round_ns) {
+                break;
+            }
+            rounds /= growth;
+        }
+        return plan;
+    }
+
+    constexpr int64_t mr               = gemm::q8_ime2_plan::kernel_rows;
+    constexpr int64_t max_tile_m       = 64;
+    constexpr int64_t direct_a_divisor = 2;
+    constexpr int     direct_width     = 0;
+    constexpr int     double_panel     = 2;
+    constexpr int     quad_panel       = 4;
+    if (m % (nth * mr) != 0 || m <= 0) {
+        return plan;
+    }
+
+    const int64_t rows   = m / nth;
+    const int64_t panels = spacemit_kernels::div_round_up(n, panel);
+    const int64_t calls  = (rows / mr) * panels;
+    int64_t best = INT64_MAX;
+    for (int64_t n_parts = gemm::q8_ime2_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
+        const int64_t local_m = rows * n_parts;
+        for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
+            const bool    direct = width == direct_width;
+            const int64_t tile_n = direct ? panel : width * panel;
+            if (direct ? n_parts != gemm::q8_ime2_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
+                continue;
+            }
+            const int64_t b_bytes = width * panel_bytes;
+            if (mr * a_stride + b_bytes > tcm) {
+                continue;
+            }
+            const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
+            int64_t tile_m = mr;
+            while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
+                tile_m *= growth;
+            }
+            const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
+            const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
+            int64_t cost;
+            if (direct) {
+                const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
+                cost = quant + calls * (dot + model::pp_dot_fixed_ns) + sweeps * model::pp_scan_ns_per_k32 * k_blocks;
+            } else {
+                const int64_t burst  = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
+                const int64_t excess = std::max<int64_t>(0, b_bytes - burst);
+                const int64_t extra_streams = n_parts - gemm::q8_ime2_plan::unsplit_n;
+                const int64_t ps_per_byte = model::pp_copy_ps_per_byte + model::pp_extra_stream_ps_per_byte * extra_streams;
+                const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
+                                     excess / model::excess_bytes_per_ns;
+                const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
+                const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
+                cost = quant + calls * dot + startup + sweeps / width * copy;
+            }
+            if (cost < best) {
+                best = cost;
+                plan = { n_parts, tile_m, tile_n, direct };
+            }
+        }
+    }
+    return plan;
+}
+
 template <typename Block>
 using quant_gemm_problem = gemm::gemm_problem<gemm::row_major_view<const float>, Block, gemm::row_major_view<float>>;
 
@@ -670,7 +828,12 @@ private:
 #if defined(RISCV64_SPACEMIT_IME2)
         if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> && NB_COLS == 32 && INTER_SIZE == QK8_0) {
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && quantize_a_i8_r4 && tcm_buffer) {
-                const auto result = gemm::gemm_q8_ime2(gemm_shape_of(op), feature, static_cast<const uint8_t *>(w_data),
+                const auto shape = gemm_shape_of(op);
+                constexpr int64_t group = gemm::q8_ime2_plan::workers * gemm::q8_ime2_plan::kernel_rows;
+                const int64_t head_m = shape.m > group ? shape.m - shape.m % group : shape.m;
+                const auto plan = plan_q8_ime2(head_m, shape.n, shape.k / QK8_0, ctx.nth, row_stride_a, row_stride_b,
+                                               GGML_PAD(shape.m * row_stride_a, alignof(int64_t)), ctx.shared.size);
+                const auto result = gemm::gemm_q8_ime2(shape, plan, feature, static_cast<const uint8_t *>(w_data),
                                                        output, row_stride_a, row_stride_b, make_gemm_context(ctx, ctx.shared.size));
                 if (result.completed_rows == gemm_m) {
                     return;
