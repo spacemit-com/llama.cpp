@@ -9,7 +9,105 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <tuple>
 #include <type_traits>
+#include <utility>
+
+namespace spacemit_kernels::kernel_entry {
+
+enum class tile_scope { block, full_row };
+
+struct tile_region {
+    size_t row;
+    size_t col;
+    size_t rows;
+    size_t cols;
+    size_t matrix_rows;
+    size_t matrix_cols;
+};
+
+template <typename T, size_t Rows, size_t Cols, tile_scope Scope = tile_scope::block>
+struct row_major_tile {
+    static_assert(std::is_trivially_copyable_v<T> && !std::is_const_v<T> && !std::is_volatile_v<T>,
+                  "Tile elements must be mutable and trivially copyable");
+    static_assert(Rows && Cols && Cols <= std::numeric_limits<size_t>::max() / sizeof(T) / Rows,
+                  "Invalid tile storage size");
+
+    using value_type = T;
+    static constexpr size_t stride_bytes = Cols * sizeof(T);
+    static constexpr size_t storage_bytes = Rows * stride_bytes;
+
+    T * data;
+    tile_region region;
+
+    static constexpr bool supports(tile_region r) {
+        return r.rows && r.cols && r.rows <= Rows && r.cols <= Cols &&
+               r.row <= r.matrix_rows && r.rows <= r.matrix_rows - r.row &&
+               r.col <= r.matrix_cols && r.cols <= r.matrix_cols - r.col &&
+               (Scope != tile_scope::full_row || (r.col == 0 && r.cols == r.matrix_cols));
+    }
+};
+
+// Specialize for a producer and the exact chain implemented by a fused kernel.
+template <typename Producer, typename Chain> struct fused_tile_kernel {
+    static constexpr bool supported = false;
+};
+
+template <typename Tile, typename... Stages> class tile_chain {
+    static_assert((std::is_same_v<Tile, typename Stages::input_tile> && ...),
+                  "Tile chain stage input must match the producer tile type, layout and scope");
+    static_assert((std::is_same_v<Tile, typename Stages::output_tile> && ...),
+                  "Tile chain stage output must preserve its input tile for in-place execution");
+
+    std::tuple<Stages...> stages;
+
+public:
+    explicit tile_chain(Stages... steps) : stages(std::move(steps)...) {}
+
+    template <typename Producer>
+    static constexpr bool has_fused_kernel = fused_tile_kernel<Producer, tile_chain>::supported;
+
+    // Scratch is a private TCM slice reserved by the caller, disjoint from the producer's other buffers.
+    template <typename Produce, typename Store>
+    bool run_in_tcm(void * scratch, size_t bytes, tile_region region, Produce && produce, Store && store) const {
+        using T = typename Tile::value_type;
+        static_assert(std::is_same_v<std::invoke_result_t<Produce, const Tile &>, void> &&
+                      std::is_same_v<std::invoke_result_t<Store, const Tile &>, void>,
+                      "Tile chain producer and store must complete synchronously without a status result");
+        static_assert((std::is_same_v<decltype(std::declval<const Stages &>().run(std::declval<const Tile &>())), void> && ...),
+                      "Each TCM tile stage must implement void run(const Tile &) const");
+        if (!scratch || bytes < Tile::storage_bytes || reinterpret_cast<uintptr_t>(scratch) % alignof(T) ||
+            !Tile::supports(region)) {
+            return false;
+        }
+
+        const Tile tile{static_cast<T *>(scratch), region};
+        std::forward<Produce>(produce)(tile);
+        std::apply([&](const Stages &... steps) { (steps.run(tile), ...); }, stages);
+        std::forward<Store>(store)(tile);
+        return true;
+    }
+
+    template <typename Producer>
+    bool run_fused(const Producer & producer, tile_region region) const {
+        static_assert(has_fused_kernel<Producer>, "No fused kernel registered for this producer and tile chain");
+        if constexpr (has_fused_kernel<Producer>) {
+            if (Tile::supports(region)) {
+                using kernel = fused_tile_kernel<Producer, tile_chain>;
+                return std::apply([&](const Stages &... steps) { return kernel::run(producer, region, steps...); }, stages);
+            }
+        }
+        return false;
+    }
+};
+
+template <typename Tile, typename... Stages>
+auto make_tile_chain(Stages... stages) {
+    return tile_chain<Tile, Stages...>(std::move(stages)...);
+}
+
+}  // namespace spacemit_kernels::kernel_entry
 
 namespace spacemit_kernels::kernel_entry::gemm {
 
