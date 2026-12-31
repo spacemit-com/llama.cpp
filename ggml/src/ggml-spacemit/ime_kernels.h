@@ -96,6 +96,24 @@ void quantize_a_i8_r4(size_t blk_len, const float * a_ptr, size_t count_k, uint8
 
 namespace ime2 {
 
+#if defined(RISCV64_SPACEMIT_IME2)
+constexpr int gdn_prefill_tile_rows = 16;
+constexpr size_t gdn_prefill_workspace_alignment = 128;
+
+struct gdn_prefill_args {
+    const ggml_tensor *src_q, *src_k, *src_v, *src_g, *src_beta;
+    int64_t            n_heads, n_tokens;
+    float              scale;
+};
+
+size_t gdn_prefill_workspace_size();
+
+// The caller supplies aligned per-worker TCM and runs the fallback if the head is rejected.
+bool gdn_prefill(const gdn_prefill_args & a,
+                 int64_t iq1, int64_t ik1, int64_t iv1, int64_t iq3, int64_t ik3, int64_t iv3,
+                 const float * state, float * state_out, float * out, void * workspace);
+#endif // RISCV64_SPACEMIT_IME2
+
 // Concrete implementations accept the minimum alignment and equivalent layouts.
 namespace detail {
 // Single-tile implementation; the public entry keeps layout checking in the types.

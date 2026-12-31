@@ -4544,6 +4544,23 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const bool pipeline = transposed && !replay_counts && S_v == 128 && __riscv_vsetvlmax_e32m2() == 64 &&
                           tcm_bytes + S_v * sizeof(float) <= ctx.shared.size - tcm_offset;
 
+#if defined(RISCV64_SPACEMIT_IME2)
+    static_assert(GDN_TCM_ALIGNMENT >= ime2::gdn_prefill_workspace_alignment);
+    static const bool gdn_ime2_enabled = [] {
+        const char * env = getenv("GGML_SPACEMIT_GDN_IME2");
+        return !env || strcmp(env, "0") != 0;
+    }();
+    const bool use_ime2 = pipeline && gdn_ime2_enabled && n_tokens >= 2 * ime2::gdn_prefill_tile_rows &&
+        n_tokens % ime2::gdn_prefill_tile_rows == 0 &&
+        ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && src_g->ne[0] == 1 && src_beta->ne[0] == 1 &&
+        src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
+        src_g->type == GGML_TYPE_F32 && src_beta->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src_q) &&
+        ggml_is_contiguous_rows(src_k) && ggml_is_contiguous_rows(src_v) &&
+        (reinterpret_cast<uintptr_t>(state_in_base) | reinterpret_cast<uintptr_t>(state_out_base) | src_state->nb[3]) % sizeof(uint64_t) == 0 &&
+        ime2::gdn_prefill_workspace_size() <= ctx.shared.size - tcm_offset;
+    const ime2::gdn_prefill_args ime2_args = { src_q, src_k, src_v, src_g, src_beta, H, n_tokens, scale };
+#endif // RISCV64_SPACEMIT_IME2
+
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
     const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
         src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
@@ -4599,6 +4616,11 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
         }
         // With keep set, the output is the state before the current ubatch.
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (use_ime2 && ime2::gdn_prefill(ime2_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, state_dst, attn_data, tcm_state)) {
+            continue;
+        }
+#endif // RISCV64_SPACEMIT_IME2
         if (chunked) {
             gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, keep ? nullptr : state_dst, attn_data);
             continue;
