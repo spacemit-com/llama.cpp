@@ -772,8 +772,8 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
     }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
-        vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && __riscv_vlenb() == 128 && nth == 8 &&
+    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+        vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && nth == 8 &&
         ne00 == 2048 && ne01 == 64 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
         ne11 >= 64 && ne11 % 64 == 0 && src1_cont && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
         ctx.shared.data && ctx.shared.size >= (32 + 16) * 2048 * sizeof(float)) {
@@ -797,7 +797,7 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
         }
         return;
     }
-    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 &&
+    if (__riscv_vlenb() == 128 && repacked_weights && src0->type == GGML_TYPE_F32 &&
         src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && ne11 == 1) {
         if (const auto * packed = f32_repacked_weights(src0)) {
             rvv::forward_mul_mat_f32_rvv(ctx, dst, packed);

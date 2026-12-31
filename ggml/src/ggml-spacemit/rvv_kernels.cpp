@@ -4527,7 +4527,7 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     float * staged    = transposed ? tcm_state + S_v * S_v : nullptr;
 
     // Two alternating K buffers, Q and a deferred delta. Replay uses the original state path.
-    const bool pipeline = transposed && !replay_counts && S_v == 128 && __riscv_vsetvlmax_e32m2() == 64 &&
+    const bool pipeline = __riscv_vlenb() == 128 && transposed && !replay_counts && S_v == 128 &&
                           tcm_bytes + S_v * sizeof(float) <= ctx.shared.size - tcm_offset;
 
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
@@ -4561,8 +4561,8 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
     const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
 
-    const bool split = state_output && !replay_counts && n_tokens == 1 && !kda &&
-                       n_seqs == 1 && H == 32 && S_v == 128 && ctx.nth == 8 && __riscv_vsetvlmax_e32m4() == 128;
+    const bool split = __riscv_vlenb() == 128 && state_output && !replay_counts && n_tokens == 1 && !kda &&
+                       n_seqs == 1 && H == 32 && S_v == 128 && ctx.nth == 8;
     const int64_t jobs = split ? H / 2 : ir1 - ir0;
     for (int64_t job = 0; job < jobs; ++job) {
         const int64_t ir  = split ? job * 2 + ctx.ith / 4 : ir0 + job;
@@ -6335,8 +6335,7 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
     const int64_t count       = c1 - c0;
     const float * state_src   = old + 3 * c0;
     const float * weights_src = (const float *) w->data + 4 * c0;
-#if defined(RISCV64_SPACEMIT_IME2)
-    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && ctx.shared.data && count >= 256 &&
+    if (__riscv_vlenb() == 128 && ctx.shared.data && count >= 256 &&
         (size_t) count <= ctx.shared.size / (7 * sizeof(float))) {
         auto * tmp = static_cast<float *>(ctx.shared.data);
         memcpy1d(tmp, weights_src, 4 * count * sizeof(float));
@@ -6344,7 +6343,6 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
         weights_src = tmp;
         state_src = tmp + 4 * count;
     }
-#endif
     const float * input = (const float *) q->data + c0;
     float * output      = (float *) ssm->data + c0;
     float * state_dst   = (float *) copy->data + 3 * c0;
@@ -6367,7 +6365,6 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
     }
 }
 
-#if defined(RISCV64_SPACEMIT_IME2)
 template <int tile_rows, int channels>
 static void ssm_conv_tile(const float * x, ptrdiff_t step, const float * w, float * state, float * out) {
     constexpr int vl = 128;
@@ -6402,7 +6399,6 @@ static void ssm_conv_tile(const float * x, ptrdiff_t step, const float * w, floa
         __riscv_vsse32_v_f32m4(state + 3 * c + 2, 3 * sizeof(float), x2, vl);
     }
 }
-#endif
 
 template <bool tiled>
 static bool ssm_conv_concat_f32_impl(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
@@ -6454,13 +6450,12 @@ static bool ssm_conv_concat_f32_impl(ggml::spacemit::context & ctx, ggml_tensor 
         return true;
     }
 
-#if defined(RISCV64_SPACEMIT_IME2)
     constexpr int tile_rows = 16;
     constexpr int channels = 1024;
     constexpr size_t row_bytes = channels * sizeof(float);
     if (tiled && nr == 8192 && n_t == 512 && ctx.nth == 8 &&
         ss == 3 * sizeof(float) && ws == 4 * sizeof(float) && ts % sizeof(float) == 0 &&
-        ctx.shared.data && ctx.shared.size >= (tile_rows + 7) * row_bytes && __riscv_vlenb() == 128) {
+        ctx.shared.data && ctx.shared.size >= (tile_rows + 7) * row_bytes) {
         auto * state = static_cast<float *>(ctx.shared.data);
         auto * weights = state + 3 * channels;
         auto * out = weights + 4 * channels;
@@ -6481,7 +6476,6 @@ static bool ssm_conv_concat_f32_impl(ggml::spacemit::context & ctx, ggml_tensor 
         memcpy1d(saved, state, 3 * row_bytes);
         return true;
     }
-#endif
 
     constexpr int64_t tile = 32;
     const int64_t     jobs = tiled ? (n_t + tile - 1) / tile : n_s;
@@ -6535,12 +6529,9 @@ static bool ssm_conv_concat_f32_impl(ggml::spacemit::context & ctx, ggml_tensor 
 }
 
 static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
-#if defined(RISCV64_SPACEMIT_IME2)
-    if (state_output && dst->ne[2] == 1 && dst->ne[1] >= 128 && dst->ne[0] >= 8192 &&
-        ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2) {
+    if (__riscv_vlenb() == 128 && state_output && dst->ne[2] == 1 && dst->ne[1] >= 128 && dst->ne[0] >= 8192) {
         return ssm_conv_concat_f32_impl<true>(ctx, dst, state_output);
     }
-#endif
     return ssm_conv_concat_f32_impl<false>(ctx, dst, state_output);
 }
 
