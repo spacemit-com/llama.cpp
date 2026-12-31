@@ -5161,7 +5161,7 @@ bool gemm_q8_0_tiled(const float * x, const uint8_t * weights, float * dst, size
         const size_t blocks = k / 32;
         const size_t a_size = blocks * 512;
         const size_t b_size = blocks * 1536;
-        if (tcm_size < rows_per_worker / 8 * a_size + batch * b_size || __riscv_vlenb() != 128) {
+        if (__riscv_vlenb() != 128 || tcm_size < rows_per_worker / 8 * a_size + batch * b_size) {
             return false;
         }
 
@@ -5194,7 +5194,7 @@ bool gemm_q8_0_tiled(const float * x, const uint8_t * weights, float * dst, size
     // Each K32 in TCM stores two registers of scales and two of data for A, four and eight for B.
     constexpr size_t a_size = blocks * 512;
     constexpr size_t b_size = blocks * 1536;
-    if (tcm_size < rows / 8 * a_size + b_size + rows * cols * sizeof(float) || __riscv_vlenb() != 128) {
+    if (__riscv_vlenb() != 128 || tcm_size < rows / 8 * a_size + b_size + rows * cols * sizeof(float)) {
         return false;
     }
 

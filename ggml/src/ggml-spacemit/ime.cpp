@@ -795,8 +795,8 @@ private:
                     return;
                 }
                 constexpr int64_t packed_row = 2048 + (2048 / QK8_0) * sizeof(float);
-                if (gemm_m == 1 && tcm_buffer_size >= packed_row && gemm_workspace_size >= packed_row &&
-                    __riscv_vlenb() == 128) {
+                if (__riscv_vlenb() == 128 && gemm_m == 1 && tcm_buffer_size >= packed_row &&
+                    gemm_workspace_size >= packed_row) {
                     spacemit_kernels::ime2::gemm_q8_0_m1_split(ctx, feature, weights, output, quant_a_buffer, gemm_k);
                     return;
                 }
@@ -812,8 +812,8 @@ private:
                     return;
                 }
                 constexpr int64_t packed_row = 4096 + (4096 / QK8_0) * sizeof(float);
-                if (gemm_m == 1 && gemm_k == 4096 && gemm_n == 2048 && tcm_buffer_size >= packed_row &&
-                    gemm_workspace_size >= packed_row + (int64_t) sizeof(int32_t) && __riscv_vlenb() == 128 &&
+                if (__riscv_vlenb() == 128 && gemm_m == 1 && gemm_k == 4096 && gemm_n == 2048 &&
+                    tcm_buffer_size >= packed_row && gemm_workspace_size >= packed_row + (int64_t) sizeof(int32_t) &&
                     ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
                     spacemit_kernels::ime2::gemm_q8_0_m1_split(ctx, feature, static_cast<const uint8_t *>(w_data),
                                                               output, quant_a_buffer, gemm_k);
@@ -871,7 +871,7 @@ private:
                     staged_n_cols = plan.tile_n;
 
                     if (gemm_m == 1 && gemm_n % (nth * NB_COLS) == 0 && gemm_workspace_size <= tcm_buffer_size) {
-                        if (gemm_k == 512 && gemm_n == 2048 && __riscv_vlenb() == 128) {
+                        if (__riscv_vlenb() == 128 && gemm_k == 512 && gemm_n == 2048) {
                             constexpr int64_t readers = 3;
                             const int64_t rank = 2 * (ith % 4) + ith / 4;
                             if (rank < readers) {

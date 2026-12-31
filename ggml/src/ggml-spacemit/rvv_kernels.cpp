@@ -6673,7 +6673,7 @@ void quantize_q8_0_m8(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr
 }
 
 void quantize_a_i8_r4_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
-    GGML_ASSERT(blk_len == 32 && __riscv_vlenb() == 128);
+    GGML_ASSERT(__riscv_vlenb() == 128 && blk_len == 32);
     for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += q8_m4al_blk_size) {
         float *   scale_a_ptr = reinterpret_cast<float *>(quant_a_ptr);
         int16_t * a_sum_ptr   = reinterpret_cast<int16_t *>(quant_a_ptr + sizeof(float) * 4);
