@@ -3818,9 +3818,9 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
         return;
     }
 
-    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
-        nc == 128 && nr == ne10 && nr >= 512 && nb00 == sizeof(_Float16) && nb10 == sizeof(int32_t) &&
-        nb0 == sizeof(float) && nth == 8 && __riscv_vlenb() == 128) {
+    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_I32 &&
+        dst->type == GGML_TYPE_F32 && nc == 128 && nr == ne10 && nr >= 512 && nth == 8 &&
+        nb00 == sizeof(_Float16) && nb10 == sizeof(int32_t) && nb0 == sizeof(float)) {
         const auto * ids = static_cast<const int32_t *>(src1->data);
         const auto * src = static_cast<const char *>(src0->data);
         auto *       out = static_cast<char *>(dst->data);
@@ -3938,6 +3938,16 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
 
     const int cr0 = dc * cols_ith;
     const int cr1 = MIN(cr0 + dc, nc);
+
+    if (__riscv_vlenb() == 128 && nr > 1 && ne00 >= 128 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        for (int64_t i = ir0; i < ir1; ++i) {
+            auto * row = static_cast<char *>(dst->data) + i * nb1;
+            memcpy1d(row, static_cast<const char *>(src0->data) + i * ne00 * sizeof(T), ne00 * sizeof(T));
+            memcpy1d(row + ne00 * sizeof(T), static_cast<const char *>(src1->data) + i * ne10 * sizeof(T), ne10 * sizeof(T));
+        }
+        return;
+    }
 
     int64_t o[4] = { 0, 0, 0, 0 };
     o[dim]       = src0->ne[dim];
@@ -5560,6 +5570,46 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t r0 = ith * dr;
     const int64_t r1 = MIN(r0 + dr, nr);
 
+    if (__riscv_vlenb() == 128 && K == 4 && M == 1 && ne02 == bn2 && ne03 == bn3 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        auto dot = [](const float * x, vfloat32m8_t w, float * y, size_t vl) {
+            const auto p = __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(x, 4 * vl), w, 4 * vl);
+            const auto pairs = __riscv_vreinterpret_v_u32m8_u64m8(__riscv_vreinterpret_v_f32m8_u32m8(p));
+            const auto even = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vnsrl_wx_u32m4(pairs,  0, 2 * vl));
+            const auto odd  = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vnsrl_wx_u32m4(pairs, 32, 2 * vl));
+            const auto sums = __riscv_vfadd_vv_f32m4(even, odd, 2 * vl);
+            const auto half = __riscv_vreinterpret_v_u32m4_u64m4(__riscv_vreinterpret_v_f32m4_u32m4(sums));
+            const auto lo = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vnsrl_wx_u32m2(half,  0, vl));
+            const auto hi = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vnsrl_wx_u32m2(half, 32, vl));
+            const auto sum = __riscv_vfadd_vv_f32m2(lo, hi, vl);
+            __riscv_vse32_v_f32m2(y, __riscv_vfadd_vf_f32m2(sum, 0.0f, vl), vl);
+        };
+        const auto * w = static_cast<const _Float16 *>(src0->data);
+        const auto * x = static_cast<const float *>(src1->data);
+        auto * y = static_cast<float *>(dst->data);
+        if (N == 1) {
+            for (int64_t r = r0; r < r1;) {
+                const size_t vl = __riscv_vsetvl_e32m2(r1 - r);
+                const auto weights = __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(w + r * 4, 4 * vl), 4 * vl);
+                dot(x + r * 4, weights, y + r, vl);
+                r += vl;
+            }
+        } else {
+            for (int64_t r = r0; r < r1; ++r) {
+                uint64_t packed;
+                memcpy(&packed, w + 4 * r, sizeof(packed));
+                const auto lanes = __riscv_vreinterpret_v_u64m4_u16m4(__riscv_vmv_v_x_u64m4(packed, 64));
+                const auto weights = __riscv_vfwcvt_f_f_v_f32m8(__riscv_vreinterpret_v_u16m4_f16m4(lanes), 256);
+                for (int64_t i = 0; i < N;) {
+                    const size_t vl = __riscv_vsetvl_e32m2(N - i);
+                    dot(x + (r * N + i) * 4, weights, y + r * N + i, vl);
+                    i += vl;
+                }
+            }
+        }
+        return;
+    }
+
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t i3 = r / (M * bn2);
         const int64_t i2 = (r - i3 * M * bn2) / M;
@@ -6618,6 +6668,44 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
     const int64_t dc = (ne1 + (int64_t) ctx.nth - 1) / (int64_t) ctx.nth;
     const int64_t c0 = dc * (int64_t) ctx.ith;
     const int64_t c1 = std::min(c0 + dc, ne1);
+
+    constexpr int64_t row_tile = 32;
+    if (__riscv_vlenb() == 128 && col0 == 0 &&
+        ne00 > 0 && ne10 >= 64 && ne10 <= 512 && ne10 % 8 == 0 && ne1 >= 32 &&
+        ne2 == 1 && ne3 == 1 && ne0 == ne00 + ne10 && nb01 >= (size_t) ne00 * sizeof(float) &&
+        nb10 >= (size_t) ne1 * sizeof(float) && nb10 % sizeof(float) == 0 && ggml_is_contiguous(op) &&
+        ctx.shared.data && (size_t) ne0 <= ctx.shared.size / (row_tile * sizeof(uint32_t))) {
+        const int64_t stride = nb10 / sizeof(uint32_t);
+        const auto *  state  = static_cast<const char *>(src0->data);
+        const auto *  x      = static_cast<const uint32_t *>(src1->data);
+        auto *        y      = static_cast<uint32_t *>(dst->data);
+        auto *        tmp    = static_cast<uint32_t *>(ctx.shared.data);
+        for (int64_t row = c0; row < c1; row += row_tile) {
+            const int64_t rows = std::min(row_tile, c1 - row);
+            for (int64_t r = 0; r < rows;) {
+                const size_t vl = __riscv_vsetvl_e32m1(rows - r);
+                for (int64_t j = 0; j < ne10; j += 8) {
+                    const uint32_t * p = x + j * stride + row + r;
+                    vuint32m1x8_t    v = {};
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 0, __riscv_vle32_v_u32m1(p, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 1, __riscv_vle32_v_u32m1(p + 1 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 2, __riscv_vle32_v_u32m1(p + 2 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 3, __riscv_vle32_v_u32m1(p + 3 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 4, __riscv_vle32_v_u32m1(p + 4 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 5, __riscv_vle32_v_u32m1(p + 5 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 6, __riscv_vle32_v_u32m1(p + 6 * stride, vl));
+                    v = __riscv_vset_v_u32m1_u32m1x8(v, 7, __riscv_vle32_v_u32m1(p + 7 * stride, vl));
+                    __riscv_vssseg8e32_v_u32m1x8(tmp + r * ne0 + ne00 + j, ne0 * sizeof(uint32_t), v, vl);
+                }
+                r += vl;
+            }
+            for (int64_t i = 0; i < rows; ++i) {
+                memcpy1d(tmp + i * ne0, state + (row + i) * nb01, ne00 * sizeof(uint32_t));
+            }
+            memcpy1d(y + row * ne0, tmp, rows * ne0 * sizeof(uint32_t));
+        }
+        return true;
+    }
 
     // The existing channel-vectorized copy scatters each token over many dst
     // cache lines. Instead transpose small channel/token tiles: a vector loads
