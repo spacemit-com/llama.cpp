@@ -3642,6 +3642,26 @@ template <typename T> void forward_repeat_nrows(ggml::spacemit::context & ctx, g
     int64_t ir_start         = ith * nrows_per_thread;
     int64_t ir_end           = std::min(ir_start + nrows_per_thread, nrows);
 
+    if constexpr (std::is_same_v<T, int32_t>) {
+        if (src0->ne[0] == 1 && dst->ne[0] == 4 && nrows >= 512 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+            const auto * x = static_cast<const int32_t *>(src0->data);
+            auto *       y = static_cast<int32_t *>(dst->data);
+            for (int64_t i = ir_start; i < ir_end;) {
+                const size_t vl = __riscv_vsetvl_e32m2(ir_end - i);
+                const auto v = __riscv_vle32_v_i32m2(x + i, vl);
+                vint32m2x4_t rows;
+                rows = __riscv_vset_v_i32m2_i32m2x4(rows, 0, v);
+                rows = __riscv_vset_v_i32m2_i32m2x4(rows, 1, v);
+                rows = __riscv_vset_v_i32m2_i32m2x4(rows, 2, v);
+                rows = __riscv_vset_v_i32m2_i32m2x4(rows, 3, v);
+                __riscv_vsseg4e32_v_i32m2x4(y + 4 * i, rows, vl);
+                i += vl;
+            }
+            return;
+        }
+    }
+
     const bool src_packed = repeat_rows_packed(src0);
     const bool dst_packed = repeat_rows_packed(dst);
 
@@ -3695,6 +3715,13 @@ template <typename T> void forward_repeat_dim1(ggml::spacemit::context & ctx, gg
     const int64_t ne1 = dst->ne[1];
     const int64_t ne2 = dst->ne[2];
     const int64_t ne3 = dst->ne[3];
+
+    if (ne2 == 1 && ne3 == 1 && ne1 >= nth && src0->nb[0] == sizeof(T) && dst->nb[0] == sizeof(T)) {
+        for (int64_t row = ne1 * ith / nth; row < ne1 * (ith + 1) / nth; ++row) {
+            memcpy1d(static_cast<char *>(dst->data) + row * dst->nb[1], src0->data, ne0 * sizeof(T));
+        }
+        return;
+    }
 
     const int64_t total_batches      = ne2 * ne3;
     const int64_t batches_per_thread = (total_batches + nth - 1) / nth;
@@ -3756,6 +3783,96 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
     const int cr1 = MIN(cr0 + dc, nc);
 
     if (ir0 >= ir1 || cr0 >= cr1) {
+        return;
+    }
+
+    if (ne10 >= 512 && ne12 == 1 && ne01 <= INT32_MAX / 16 && src1->type == GGML_TYPE_I32 &&
+        ((nc == 1 && src0->type == GGML_TYPE_F32) || (nc == 4 && src0->type == GGML_TYPE_I32)) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const size_t bytes = ne01 * nc * sizeof(int32_t);
+        for (int64_t i = ir0; i < ir1;) {
+            const int64_t batch = i / ne10;
+            const int64_t end   = std::min<int64_t>(ir1, (batch + 1) * ne10);
+            const void *  plane = static_cast<const char *>(src0->data) + batch * bytes;
+            if (ctx.shared.data && bytes <= ctx.shared.size && (nc == 1 || ne10 > 512)) {
+                memcpy1d(ctx.shared.data, plane, bytes);
+                plane = ctx.shared.data;
+            }
+            while (i < end) {
+                const size_t vl = __riscv_vsetvl_e32m2(end - i);
+                const auto * ids = static_cast<const uint32_t *>(src1->data) + i;
+                const auto id = __riscv_vle32_v_u32m2(ids, vl);
+                GGML_ASSERT(__riscv_vfirst_m_b16(__riscv_vmsgeu_vx_u32m2_b16(id, ne01, vl), vl) < 0);
+                if (nc == 1) {
+                    const auto off = __riscv_vsll_vx_u32m2(id, 2, vl);
+                    const auto val = __riscv_vluxei32_v_f32m2(static_cast<const float *>(plane), off, vl);
+                    __riscv_vse32_v_f32m2(static_cast<float *>(dst->data) + i, val, vl);
+                } else {
+                    const auto off = __riscv_vsll_vx_u32m2(id, 4, vl);
+                    const auto val = __riscv_vluxseg4ei32_v_i32m2x4(static_cast<const int32_t *>(plane), off, vl);
+                    __riscv_vsseg4e32_v_i32m2x4(static_cast<int32_t *>(dst->data) + i * 4, val, vl);
+                }
+                i += vl;
+            }
+        }
+        return;
+    }
+
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
+        nc == 128 && nr == ne10 && nr >= 512 && nb00 == sizeof(_Float16) && nb10 == sizeof(int32_t) &&
+        nb0 == sizeof(float) && nth == 8 && __riscv_vlenb() == 128) {
+        const auto * ids = static_cast<const int32_t *>(src1->data);
+        const auto * src = static_cast<const char *>(src0->data);
+        auto *       out = static_cast<char *>(dst->data);
+        auto load = [&](int64_t i) {
+            const int64_t j = ids[i];
+            GGML_ASSERT(j >= 0 && j < ne01);
+            return __riscv_vle16_v_f16m2(reinterpret_cast<const _Float16 *>(src + j * nb01), 128);
+        };
+        auto store = [&](int64_t i, vfloat32m4_t v) {
+            __riscv_vse32_v_f32m4(reinterpret_cast<float *>(out + i * nb1), v, 128);
+        };
+        const int64_t first = ith < 4 ? 0 : nr / 2;
+        const int64_t limit = ith < 4 ? nr / 2 : nr;
+        for (int64_t start = first + 8 * (ith % 4); start < limit; start += 8 * 4) {
+            const int64_t end = std::min(start + 8, limit);
+            int64_t i = start;
+            for (; i + 4 <= end; i += 4) {
+                const int64_t j0 = ids[i + 0];
+                const int64_t j1 = ids[i + 1];
+                const int64_t j2 = ids[i + 2];
+                const int64_t j3 = ids[i + 3];
+                GGML_ASSERT(j0 >= 0 && j0 < ne01 && j1 >= 0 && j1 < ne01 &&
+                            j2 >= 0 && j2 < ne01 && j3 >= 0 && j3 < ne01);
+                char * y = out + i * nb1;
+                asm volatile(
+                    "vsetvli         t0, zero, e16, m2, ta, ma  \n\t"
+                    "vl2r.v          v0, (%[x0])                \n\t"
+                    "vl2r.v          v2, (%[x1])                \n\t"
+                    "vl2r.v          v4, (%[x2])                \n\t"
+                    "vl2r.v          v6, (%[x3])                \n\t"
+                    "vfwcvt.f.f.v    v16, v0                    \n\t"
+                    "vs4r.v          v16, (%[y])                \n\t"
+                    "add             %[y], %[y], %[pitch]       \n\t"
+                    "vfwcvt.f.f.v    v20, v2                    \n\t"
+                    "vs4r.v          v20, (%[y])                \n\t"
+                    "add             %[y], %[y], %[pitch]       \n\t"
+                    "vfwcvt.f.f.v    v24, v4                    \n\t"
+                    "vs4r.v          v24, (%[y])                \n\t"
+                    "add             %[y], %[y], %[pitch]       \n\t"
+                    "vfwcvt.f.f.v    v28, v6                    \n\t"
+                    "vs4r.v          v28, (%[y])                \n\t"
+                    : [y] "+&r"(y)
+                    : [pitch] "r"(nb1), [x0] "r"(src + j0 * nb01), [x1] "r"(src + j1 * nb01),
+                      [x2] "r"(src + j2 * nb01), [x3] "r"(src + j3 * nb01)
+                    : "memory", "t0", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                      "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+            }
+            for (; i < end; ++i) {
+                store(i, __riscv_vfwcvt_f_f_v_f32m4(load(i), 128));
+            }
+        }
         return;
     }
 
@@ -4802,7 +4919,9 @@ void forward_scale_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t ir0   = dr * ith;
     const int64_t ir1   = MIN(ir0 + dr, nrows);
 
-    for (int64_t ir = ir0; ir < ir1; ir++) {
+    // The pooled mask stores one element per row.
+    const int64_t step = ne0 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) ? dr : 1;
+    for (int64_t ir = ir0; ir < ir1; ir += step) {
         const int64_t i3 = ir / (ne1 * ne2);
         const int64_t i2 = (ir - i3 * ne1 * ne2) / ne1;
         const int64_t i1 = ir % ne1;
@@ -4812,7 +4931,7 @@ void forward_scale_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         float * dst_row = (float *)((char *)dst->data
             + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
 
-        int64_t remaining = ne0;
+        int64_t remaining = ne0 * MIN(step, ir1 - ir);
         while (remaining > 0) {
             const size_t vl = __riscv_vsetvl_e32m4(remaining);
             vfloat32m4_t v  = __riscv_vle32_v_f32m4(src_row, vl);
@@ -5829,6 +5948,29 @@ void forward_set_rows(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const uintptr_t db = reinterpret_cast<uintptr_t>(dst->data);
         return sb < db ? db - sb >= ggml_nbytes(src) : sb - db >= ggml_nbytes(dst);
     };
+
+    if (nc == 1 && nr > 0 && src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16 &&
+        dst->ne[0] == 1 && dst->ne[2] == src0->ne[2] && dst->ne[3] == src0->ne[3] &&
+        src1->type == GGML_TYPE_I32 && src1->nb[0] == sizeof(int32_t) && src1->ne[0] == nr &&
+        src1->ne[1] > 0 && src1->ne[2] > 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+        disjoint_from_dst(src0) && disjoint_from_dst(src1)) {
+        const int64_t planes = src0->ne[2] * src0->ne[3];
+        const int64_t chunk = (planes + ctx.nth - 1) / ctx.nth;
+        const int64_t end = MIN(planes, chunk * (ctx.ith + 1));
+        for (int64_t plane = ctx.ith * chunk; plane < end; ++plane) {
+            const int64_t i11 = plane % src0->ne[2] % src1->ne[1];
+            const int64_t i12 = plane / src0->ne[2] % src1->ne[2];
+            const int32_t * indices = (const int32_t *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]);
+            const ggml_fp16_t * src = (const ggml_fp16_t *) src0->data + plane * nr;
+            ggml_fp16_t * out = (ggml_fp16_t *) dst->data + plane * dst->ne[1];
+            for (int64_t i = 0; i < nr; ++i) {
+                const int32_t idx = indices[i];
+                GGML_ASSERT(idx >= 0 && idx < dst->ne[1]);
+                out[idx] = src[i];
+            }
+        }
+        return;
+    }
 
     // Convolution rollback windows contain three adjacent F32 fields per
     // channel, with the snapshot slots outside the channel/sequence planes.
