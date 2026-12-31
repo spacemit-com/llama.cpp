@@ -61,7 +61,8 @@ bool needs_spacemit_warmup(const std::unordered_map<std::string, std::string> & 
 Ort::Session create_spacemit_session(Ort::Env &                                           env,
                                       const std::string &                                  model_path,
                                       Ort::SessionOptions &                                options,
-                                      const std::unordered_map<std::string, std::string> & provider_options) {
+                                      const std::unordered_map<std::string, std::string> & provider_options,
+                                      const Ort::Model *                                   model) {
 #if defined(SMT_SPACEMIT_EP_PLUGIN)
     // The first session also initializes the EP's process-wide operator registry.
     static std::mutex session_mutex;
@@ -100,6 +101,9 @@ Ort::Session create_spacemit_session(Ort::Env &                                 
 
     Ort::ThrowOnError(ep_init(options, keys.data(), values.data(), keys.size()));
 #endif
+    if (model) {
+        return Ort::Session(env, *model, options);
+    }
     return Ort::Session(env, model_path.c_str(), options);
 }
 

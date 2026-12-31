@@ -1,12 +1,14 @@
 #include "smt-vision-preprocess.h"
 
-#include "stb/stb_image.h"
+#include "mtmd-image.h"
+#include "wuffs/wuffs-image.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -521,43 +523,63 @@ smt_vision_preprocess_result smt_vision_preprocess_if_image(const std::vector<ui
         return out;
     }
 
-    int       src_w = 0, src_h = 0, src_c = 0;
-    uint8_t * pixels = stbi_load_from_memory(input.data(), (int) input.size(), &src_w, &src_h, &src_c,
-                                             /* desired_channels */ 3);
-    if (pixels == nullptr) {
+    int src_w = 0, src_h = 0;
+    std::unique_ptr<uint8_t, decltype(&wuffs_image_free)> pixels(
+        wuffs_image_load_rgb_from_memory(input.data(), input.size(), &src_w, &src_h), wuffs_image_free);
+    if (!pixels) {
         return out;
     }
 
-    try {
-        const ep_preproc_spec spec = resolve_preproc_spec(architecture, input_width, input_height);
-        if (spec.target_w <= 0 || spec.target_h <= 0) {
-            stbi_image_free(pixels);
-            throw std::runtime_error("SMT image preprocessing for architecture '" + architecture +
-                                     "' is not configured yet; please provide preprocessed .bin");
+    out.was_image = true;
+    if (config && config->image_stride > 0) {
+        const int stride     = config->image_stride;
+        const int max_tokens = config->image_max_tokens;
+        if (config->image_min_tokens <= 0 || config->image_min_tokens > max_tokens ||
+            max_tokens > INT32_MAX / stride / stride ||
+            (int64_t(src_w) + stride / 2) * (int64_t(src_h) + stride / 2) > INT32_MAX) {
+            throw std::runtime_error("Invalid image dimensions or token limits");
         }
-
-        const auto resized_u8 = resize_rgb_u8_antialias(pixels, src_w, src_h, spec.target_w, spec.target_h,
-                                                        spec.quantize_to_u8_after_resize);
-        const auto preprocess_config = config != nullptr ? *config : smt_vision_preprocess_config();
-        const auto f32 =
-            spec.qwen2vl_patch_flatten ?
-                rgb_u8_to_qwen2vl_patch_f32_with_config(resized_u8, spec.target_w, spec.target_h, preprocess_config) :
-            spec.apply_rescale_and_normalize ?
-                rgb_u8_to_chw_f32_with_config(resized_u8, spec.target_w, spec.target_h, preprocess_config) :
-                rgb_u8_to_chw_f32(resized_u8, spec.target_w, spec.target_h, spec.normalize_to_01);
-        stbi_image_free(pixels);
-
-        out.was_image       = true;
-        out.target_w        = spec.target_w;
-        out.target_h        = spec.target_h;
-        out.normalize_to_01 = spec.normalize_to_01;
-        out.tensor_bytes    = pack_f32_bytes(f32);
+        mtmd_hparams hp;
+        hp.patch_size            = stride;
+        hp.n_merge               = 1;
+        hp.image_round_half_even = true;
+        hp.set_limit_image_tokens(config->image_min_tokens, config->image_max_tokens);
+        const auto target = mtmd_image_preprocessor_dyn_size::get_target_size(hp, {src_w, src_h});
+        int grid_w = target.width / stride;
+        int grid_h = target.height / stride;
+        // Rounding up to the minimum or clamping a narrow side can exceed the budget.
+        if (grid_w >= grid_h) {
+            grid_w = std::min(grid_w, max_tokens / grid_h);
+        } else {
+            grid_h = std::min(grid_h, max_tokens / grid_w);
+        }
+        out.target_w     = grid_w * stride;
+        out.target_h     = grid_h * stride;
+        out.tensor_bytes = resize_rgb_u8_antialias(pixels.get(), src_w, src_h, out.target_w, out.target_h, true);
         return out;
-
-    } catch (...) {
-        stbi_image_free(pixels);
-        throw;
     }
+
+    const auto spec = resolve_preproc_spec(architecture, input_width, input_height);
+    if (spec.target_w <= 0 || spec.target_h <= 0) {
+        throw std::runtime_error("SMT image preprocessing for architecture '" + architecture +
+                                 "' is not configured yet; please provide preprocessed .bin");
+    }
+
+    auto resized = resize_rgb_u8_antialias(pixels.get(), src_w, src_h, spec.target_w, spec.target_h,
+                                          spec.quantize_to_u8_after_resize);
+    out.target_w = spec.target_w;
+    out.target_h = spec.target_h;
+
+    const auto preprocess_config = config ? *config : smt_vision_preprocess_config();
+    const auto f32 =
+        spec.qwen2vl_patch_flatten ?
+            rgb_u8_to_qwen2vl_patch_f32_with_config(resized, spec.target_w, spec.target_h, preprocess_config) :
+        spec.apply_rescale_and_normalize ?
+            rgb_u8_to_chw_f32_with_config(resized, spec.target_w, spec.target_h, preprocess_config) :
+            rgb_u8_to_chw_f32(resized, spec.target_w, spec.target_h, spec.normalize_to_01);
+    out.normalize_to_01 = spec.normalize_to_01;
+    out.tensor_bytes    = pack_f32_bytes(f32);
+    return out;
 }
 
 
@@ -589,12 +611,11 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             throw std::invalid_argument("Invalid LingBot-MAP image payload");
         }
 
-        int       src_w = 0, src_h = 0, src_c = 0;
-        uint8_t * pixels = stbi_load_from_memory(input.data(), (int) input.size(), &src_w, &src_h, &src_c,
-                                                 /* desired_channels */ 4);
+        int src_w = 0, src_h = 0;
+        uint8_t * pixels = wuffs_image_load_rgba_from_memory(input.data(), input.size(), &src_w, &src_h);
         if (pixels == nullptr || src_w <= 0 || src_h <= 0) {
             if (pixels != nullptr) {
-                stbi_image_free(pixels);
+                wuffs_image_free(pixels);
             }
             throw std::invalid_argument("LingBot-MAP input is not a supported image");
         }
@@ -606,7 +627,7 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             out.resized_heights.push_back(resized_h);
 
             const auto rgb = rgba_u8_to_rgb_u8_white(pixels, src_w, src_h);
-            stbi_image_free(pixels);
+            wuffs_image_free(pixels);
             pixels = nullptr;
 
             const auto resized = resize_rgb_u8_pillow_bicubic(rgb, src_w, src_h, target_w, resized_h);
@@ -630,7 +651,7 @@ smt_lingbot_map_preprocess_result smt_lingbot_map_preprocess_images(
             }
         } catch (...) {
             if (pixels != nullptr) {
-                stbi_image_free(pixels);
+                wuffs_image_free(pixels);
             }
             throw;
         }

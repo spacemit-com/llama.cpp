@@ -54,6 +54,15 @@ if(LLAMA_SERVER_SMT_MTMD)
         smt/multi-asr/multi-asr-orchestrator.h
         smt/multi-asr/multi-asr-service.cpp
         smt/multi-asr/multi-asr-service.h
+        smt/smt-gguf-importer.cpp
+        smt/smt-gguf-importer.h
+        smt/smt-gguf-weights.h
+        smt/smt-onnx-graph.cpp
+        smt/smt-onnx-graph.h
+        smt/smt-vision-graph.h
+        smt/smt-vision-fastvlm.cpp
+        smt/smt-vision-minicpm.cpp
+        smt/smt-vision-qwen.cpp
         smt/smt-media-common.cpp
         smt/smt-media-common.h
         smt/smt-profile.h
@@ -82,7 +91,7 @@ if(LLAMA_SERVER_SMT_MTMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/smt/qwen3-tts
         ${SPACEMIT_ORT_INC_DIR}
     )
-    target_link_libraries(${TARGET} PRIVATE mtmd llama ggml-cpu ${ONNXRUNTIME_LIB})
+    target_link_libraries(${TARGET} PRIVATE mtmd llama ggml-cpu vendor::wuffs ${ONNXRUNTIME_LIB})
     if(CMAKE_DL_LIBS)
         target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS})
     endif()

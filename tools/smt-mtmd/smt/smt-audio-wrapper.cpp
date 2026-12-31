@@ -409,8 +409,8 @@ std::unique_ptr<smt_audio_context> smt_audio_context::create(const std::string &
     }
 
     if (gemma4_single_encoder) {
-        if (d.config.hidden_size <= 0) {
-            throw std::runtime_error("Invalid Gemma4 audio single-encoder hidden_size");
+        if (d.config.hidden_size <= 0 || d.config.sample_rate <= 0) {
+            throw std::runtime_error("Invalid Gemma4 audio single-encoder hidden_size or sample_rate");
         }
     } else {
         if (d.config.frontend_model_path.empty() || d.config.backend_model_path.empty()) {
@@ -552,6 +552,81 @@ std::unique_ptr<smt_audio_context> smt_audio_context::create(const std::string &
     return ctx;
 }
 
+static void append_gemma4_audio(const smt_audio_config & config, gemma4_encoder_session & encoder,
+                                const float * samples, size_t n_samples, std::vector<float> & audio_embd) {
+    std::vector<float> features;
+    int                n_feature_frames = 0;
+    ggml_trace_log_begin("compute_gemma4_features", "Audio", NULL);
+    if (!mtmd_audio_compute_gemma4_features(samples, n_samples, config.sample_rate,
+                                            config.num_mel_bins, config.n_fft, config.window_len,
+                                            config.hop_len, features, n_feature_frames)) {
+        ggml_trace_log_end("compute_gemma4_features", "Audio", NULL);
+        throw std::runtime_error("failed to compute Gemma4 audio features");
+    }
+    ggml_trace_log_end("compute_gemma4_features", "Audio", NULL);
+
+    const int32_t encoder_feature_frames =
+        encoder.input_shape.dynamic_feature_frames() ? n_feature_frames : encoder.input_shape.feature_frames;
+    if (encoder_feature_frames <= 0) {
+        throw std::runtime_error("Gemma4 audio feature length must be positive");
+    }
+
+    if (!encoder.input_shape.dynamic_feature_frames() && n_feature_frames > encoder_feature_frames) {
+        throw std::runtime_error("Gemma4 audio feature length " + std::to_string(n_feature_frames) +
+                                 " exceeds ONNX static feature_frames " + std::to_string(encoder_feature_frames) +
+                                 " for " + encoder.model_path);
+    }
+
+    features.resize((size_t) encoder_feature_frames * config.num_mel_bins, 0.0f);
+    std::vector<uint8_t> feature_mask((size_t) encoder_feature_frames, 0);
+    std::fill(feature_mask.begin(), feature_mask.begin() + n_feature_frames, (uint8_t) 1);
+
+    const std::vector<int64_t> feature_shape  = { 1, encoder_feature_frames, config.num_mel_bins };
+    const std::vector<int64_t> mask_shape     = { 1, encoder_feature_frames };
+    auto                       feature_tensor = make_tensor_f32(feature_shape, features);
+    auto                       mask_tensor    = make_tensor_bool(mask_shape, feature_mask);
+    std::array<Ort::Value, 2>  inputs         = { std::move(feature_tensor), std::move(mask_tensor) };
+
+    ggml_trace_log_begin("encoder_session_run", "Audio", NULL);
+    auto outputs =
+        encoder.session.Run(Ort::RunOptions{ nullptr }, encoder.input_names_raw.data(), inputs.data(),
+                            inputs.size(), encoder.output_names_raw.data(), encoder.output_names_raw.size());
+    ggml_trace_log_end("encoder_session_run", "Audio", NULL);
+
+    if (outputs.size() < 2) {
+        throw std::runtime_error("Gemma4 audio encoder returned fewer than 2 outputs");
+    }
+
+    const auto embd_info = outputs[0].GetTensorTypeAndShapeInfo();
+    if (embd_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        throw std::runtime_error("Gemma4 audio_embeddings output must be float32");
+    }
+    const int64_t embd_elems = embd_info.GetElementCount();
+    if (embd_elems <= 0 || embd_elems % config.hidden_size != 0) {
+        throw std::runtime_error("invalid Gemma4 audio_embeddings shape");
+    }
+    const int n_audio_tokens = (int) (embd_elems / config.hidden_size);
+
+    const auto mask_info = outputs[1].GetTensorTypeAndShapeInfo();
+    if (mask_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL ||
+        mask_info.GetElementCount() < (size_t) n_audio_tokens) {
+        throw std::runtime_error("invalid Gemma4 audio_token_mask shape");
+    }
+
+    if (audio_embd.empty()) {
+        audio_embd.reserve((size_t) embd_elems);
+    }
+    const float * embd = outputs[0].GetTensorData<float>();
+    const bool *  mask = outputs[1].GetTensorData<bool>();
+    for (int token = 0; token < n_audio_tokens; ++token) {
+        if (!mask[token]) {
+            continue;
+        }
+        const float * src = embd + (size_t) token * (size_t) config.hidden_size;
+        audio_embd.insert(audio_embd.end(), src, src + config.hidden_size);
+    }
+}
+
 std::vector<float> smt_audio_context::encode_audio(const std::string & audio_path) {
     auto & d = *pimpl_;
 
@@ -568,106 +643,22 @@ std::vector<float> smt_audio_context::encode_audio(const std::string & audio_pat
     ggml_trace_log_end("decode_audio_file", "Audio", NULL);
 
     if (uses_gemma4_single_encoder(d.config, d.arch_name)) {
-        std::vector<float> features;
-        int                n_feature_frames = 0;
-        ggml_trace_log_begin("compute_gemma4_features", "Audio", NULL);
-        if (!mtmd_audio_compute_gemma4_features(samples.data(), samples.size(), d.config.sample_rate,
-                                                d.config.num_mel_bins, d.config.n_fft, d.config.window_len,
-                                                d.config.hop_len, features, n_feature_frames)) {
-            ggml_trace_log_end("compute_gemma4_features", "Audio", NULL);
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("failed to compute Gemma4 audio features");
-        }
-        ggml_trace_log_end("compute_gemma4_features", "Audio", NULL);
-
-        const std::string & encoder_model_path = d.config.encoder_model_path;
-        if (encoder_model_path.empty()) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("Gemma4 audio encoder_model_path is empty");
-        }
-
         std::lock_guard<std::mutex> encoder_lock(d.encoder_session_mutex);
-        auto &                      encoder = d.get_gemma4_encoder_session(encoder_model_path);
+        auto & encoder = d.get_gemma4_encoder_session(d.config.encoder_model_path);
 
-        const int32_t encoder_feature_frames =
-            encoder.input_shape.dynamic_feature_frames() ? n_feature_frames : encoder.input_shape.feature_frames;
-        if (encoder_feature_frames <= 0) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("Gemma4 audio feature length must be positive");
-        }
-
-        if (!encoder.input_shape.dynamic_feature_frames() && n_feature_frames > encoder_feature_frames) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("Gemma4 audio feature length " + std::to_string(n_feature_frames) +
-                                     " exceeds ONNX static feature_frames " + std::to_string(encoder_feature_frames) +
-                                     " for " + encoder.model_path);
-        }
-
-        std::vector<float> feature_data((size_t) encoder_feature_frames * d.config.num_mel_bins, 0.0f);
-        for (int frame = 0; frame < n_feature_frames; ++frame) {
-            std::memcpy(feature_data.data() + (size_t) frame * d.config.num_mel_bins,
-                        features.data() + (size_t) frame * d.config.num_mel_bins,
-                        (size_t) d.config.num_mel_bins * sizeof(float));
-        }
-        std::vector<uint8_t> feature_mask((size_t) encoder_feature_frames, 0);
-        std::fill(feature_mask.begin(), feature_mask.begin() + n_feature_frames, (uint8_t) 1);
-
-        const std::vector<int64_t> feature_shape  = { 1, encoder_feature_frames, d.config.num_mel_bins };
-        const std::vector<int64_t> mask_shape     = { 1, encoder_feature_frames };
-        auto                       feature_tensor = make_tensor_f32(feature_shape, feature_data);
-        auto                       mask_tensor    = make_tensor_bool(mask_shape, feature_mask);
-        std::array<Ort::Value, 2>  inputs         = { std::move(feature_tensor), std::move(mask_tensor) };
-
-        ggml_trace_log_begin("encoder_session_run", "Audio", NULL);
-        auto outputs =
-            encoder.session.Run(Ort::RunOptions{ nullptr }, encoder.input_names_raw.data(), inputs.data(),
-                                inputs.size(), encoder.output_names_raw.data(), encoder.output_names_raw.size());
-        ggml_trace_log_end("encoder_session_run", "Audio", NULL);
-
-        if (outputs.size() < 2) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("Gemma4 audio encoder returned fewer than 2 outputs");
-        }
-
-        const auto embd_info = outputs[0].GetTensorTypeAndShapeInfo();
-        if (embd_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("Gemma4 audio_embeddings output must be float32");
-        }
-        const int64_t embd_elems = embd_info.GetElementCount();
-        if (embd_elems <= 0 || embd_elems % d.config.hidden_size != 0) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("invalid Gemma4 audio_embeddings shape");
-        }
-        const int n_audio_tokens = (int) (embd_elems / d.config.hidden_size);
-
-        const auto mask_info = outputs[1].GetTensorTypeAndShapeInfo();
-        if (mask_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL ||
-            mask_info.GetElementCount() < (size_t) n_audio_tokens) {
-            ggml_trace_log_end("encode_audio", "Audio", NULL);
-            ggml_profile_flush_tls();
-            throw std::runtime_error("invalid Gemma4 audio_token_mask shape");
-        }
-
-        const float *      embd = outputs[0].GetTensorData<float>();
-        const bool *       mask = outputs[1].GetTensorData<bool>();
+        // The Gemma4 feature extractor accepts at most 480000 samples per call.
+        const size_t sample_rate = std::min(d.config.sample_rate, 16000);
+        const size_t segment     = mtmd_audio_preprocessor_gemma4a::segment_seconds * sample_rate;
         std::vector<float> audio_embd;
-        audio_embd.reserve((size_t) n_audio_tokens * (size_t) d.config.hidden_size);
-        for (int token = 0; token < n_audio_tokens; ++token) {
-            if (!mask[token]) {
-                continue;
+        for (size_t offset = 0; offset < samples.size();) {
+            const size_t remaining = samples.size() - offset;
+            size_t count = std::min(remaining, segment);
+            if (remaining > segment && remaining - segment <= (size_t) d.config.window_len / 2) {
+                count -= sample_rate;
             }
-            const float * src = embd + (size_t) token * (size_t) d.config.hidden_size;
-            audio_embd.insert(audio_embd.end(), src, src + d.config.hidden_size);
+            append_gemma4_audio(d.config, encoder, samples.data() + offset, count, audio_embd);
+            offset += count;
         }
-
         ggml_trace_log_end("encode_audio", "Audio", NULL);
         ggml_profile_flush_tls();
         return audio_embd;

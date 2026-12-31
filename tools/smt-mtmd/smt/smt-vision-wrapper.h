@@ -11,19 +11,26 @@
 #include <string>
 #include <vector>
 
+struct mtmd_decoder_pos;
+
 struct smt_vision_context {
     smt_vision_context(const smt_vision_context &)             = delete;
     smt_vision_context & operator=(const smt_vision_context &) = delete;
     ~smt_vision_context();
 
-    // Initialize from SMT config directory (containing config.json)
-    static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true);
+    // Use mmproj_path only when config_dir is empty.
+    static std::unique_ptr<smt_vision_context> create(const std::string & config_dir, bool warmup = true,
+                                                      const std::string & mmproj_path = {},
+                                                      int32_t image_min_tokens = -1, int32_t image_max_tokens = -1);
 
     // Encode a preprocessed image binary file using ONNX vision engine
     // Returns image embedding vector (n_tokens * hidden_size floats)
     std::vector<float> encode_image(const std::string & binary_path);
 
-    std::vector<float> encode_image_mem(const uint8_t * data, size_t len);
+    std::vector<float> encode_image_mem(const uint8_t * data, size_t len, int32_t width = 0, int32_t height = 0);
+
+    std::vector<float> encode_minicpm(const std::vector<uint8_t> & data, const std::vector<float> & separators,
+                                      std::vector<mtmd_decoder_pos> & positions, int32_t & n_pos);
 
     // Get the hidden size (embedding dimension)
     int64_t hidden_size() const;
@@ -37,7 +44,7 @@ struct smt_vision_context {
     // Get the model architecture name
     const std::string & architecture() const;
 
-    // Get the fixed ONNX input size expected by the SMT vision model.
+    // Fixed input size or zero for a per-image grid.
     int32_t input_width() const;
     int32_t input_height() const;
 

@@ -1073,20 +1073,24 @@ static int repack_q4_k_to_q4_1_32_bl(ggml_tensor *              t,
 #if defined(RISCV64_SPACEMIT_IME2)
 using ggml::cpu::riscv64_spacemit::q6_compact_layout;
 
-static uint8_t q6_signed_bits(const uint8_t * block, size_t k) {
+static uint64_t q6_signed_bits_8(const uint8_t * block, size_t k) {
+    constexpr uint64_t ones = UINT64_C(0x0101010101010101);
     const size_t chunk = k / 128;
     const size_t quarter = k / 32 % 4;
     const size_t i = k % 32;
-    const uint8_t lo = block[64 * chunk + 32 * (quarter % 2) + i];
-    const uint8_t hi = block[128 + 32 * chunk + i];
-    return ((((lo >> (4 * (quarter / 2))) & 15) | (((hi >> (2 * quarter)) & 3) << 4)) ^ 32);
+    uint64_t lo, hi;
+    memcpy(&lo, block + 64 * chunk + 32 * (quarter % 2) + i, sizeof(lo));
+    memcpy(&hi, block + 128 + 32 * chunk + i, sizeof(hi));
+    lo = (lo >> (4 * (quarter / 2))) & (ones * 15);
+    hi = (hi >> (2 * quarter)) & (ones * 3);
+    return (lo | (hi << 4)) ^ (ones * 32);
 }
 
 static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, size_t real_rows, void * packed) {
     assert(real_rows <= 32 && row_stride_blocks > 0);
     const auto * src = static_cast<const uint8_t *>(raw);
     auto * dst = static_cast<uint8_t *>(packed);
-    memset(dst, 0, q6_compact_layout::tile_bytes);
+    memset(dst, 0, q6_compact_layout::payload_offset);
     for (size_t r = 0; r < real_rows; ++r) {
         memcpy(dst + 2 * r, src + r * row_stride_blocks * 210 + 208, 2);
     }
@@ -1097,19 +1101,22 @@ static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, siz
             scales[r] = src[r * row_stride_blocks * 210 + 192 + group];
         }
         for (size_t r = 0; r < 8; ++r) {
-            for (size_t k = 0; k < 16; ++k) {
-                uint8_t q[4] = {};
+            for (size_t k = 0; k < 16; k += 8) {
+                constexpr uint64_t ones = UINT64_C(0x0101010101010101);
+                uint64_t q[4] = {};
                 for (size_t b = 0; b < 4; ++b) {
                     const size_t row = 8 * b + r;
                     if (row < real_rows) {
-                        q[b] = q6_signed_bits(src + row * row_stride_blocks * 210, group * 16 + k);
+                        q[b] = q6_signed_bits_8(src + row * row_stride_blocks * 210, group * 16 + k);
                     }
                 }
                 // Store a residual in the six spare bits. For packed bytes p0..2,
                 // p0 + 4*p1 + 16*p2 recovers q3 modulo 64 without masking each part.
-                q[3] = (q[3] - 4u * q[0] - 16u * q[1]) & 63;
+                // A bias of 128 exceeds 4*15 + 16*3 and prevents borrows between bytes.
+                const uint64_t residual = (q[3] | (ones * 128)) - ((q[0] & (ones * 15)) << 2) - ((q[1] & (ones * 3)) << 4);
                 for (size_t b = 0; b < 3; ++b) {
-                    payload[b * 128 + r * 16 + k] = (q[b] << 2) | ((q[3] >> (b * 2)) & 3);
+                    const uint64_t word = (q[b] << 2) | ((residual >> (b * 2)) & (ones * 3));
+                    memcpy(payload + b * 128 + r * 16 + k, &word, sizeof(word));
                 }
             }
         }
