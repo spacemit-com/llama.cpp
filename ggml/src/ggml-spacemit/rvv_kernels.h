@@ -431,8 +431,10 @@ void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rm
                            ggml_tensor * gate, ggml_tensor * dst);
 void rms_norm_head128_tcm_f32(const float * src, const float * gamma, float eps, float * dst, size_t dst_stride,
                               size_t src_stride = 128);
+void prepare_rope_neox128(ggml::spacemit::context & ctx, const ggml_tensor * rope, float * coeff);
+void rotate_neox128_rows(float * dst, size_t dst_stride, const float * coeff);
 bool rms_norm_head128_tcm_f16(const _Float16 * src, const float * scales, const float * gamma, float eps,
-                              float * dst, size_t dst_stride);
+                              float * dst, size_t dst_stride, const float * rope = nullptr);
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 

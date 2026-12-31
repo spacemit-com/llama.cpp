@@ -43,7 +43,7 @@ struct gemm_context {
 
 bool gemm_int4_rms(gemm_activation_view activation, size_t activation_stride, gemm_weight_view weight,
                   gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx,
-                  const float * gamma, float eps);
+                  const float * gamma, float eps, const float * rope = nullptr);
 
 bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,
                       gemm_weight_view gate, gemm_weight_view up, gemm_output_view output,

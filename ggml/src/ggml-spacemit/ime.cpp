@@ -2597,6 +2597,7 @@ private:
             const auto * w = mm->src[0];
             const auto * gamma = mul->src[0] == rms ? mul->src[1] : mul->src[0];
             const size_t m = mm->ne[1], n = mm->ne[0], k = x->ne[0];
+            auto * rope = node.fused.size() == 3 ? node.fused[2] : nullptr;
             kernel::gemm_context gemm_exec{
                 *ctx.runtime, ctx.ith, ctx.nth,
                 { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
@@ -2604,21 +2605,38 @@ private:
                 ctx.a_reuse_src == x ? ctx.a_layout : ggml::spacemit::a_pack::NONE,
             };
             if (Mode == q41_zero_point_mode::fixed_8 && use_int4_prefill(w, m, n, k) && ggml_is_matrix(x) &&
-                x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 &&
-                kernel::gemm_int4_rms(kernel::gemm_activation_view::from_raw(x->data), x->nb[1] / sizeof(float),
-                    kernel::gemm_weight_view::from_raw(w->data), kernel::gemm_output_view::from_raw(mul->data),
-                    n, {m, n, k}, gemm_exec, static_cast<const float *>(gamma->data), ggml_get_op_params_f32(rms, 0))) {
-                if (gemm_exec.retain_a != ggml::spacemit::a_pack::NONE) {
-                    ctx.a_retained_src = x;
-                    ctx.a_layout = gemm_exec.retain_a;
+                x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0) {
+                auto * dst = rope ? rope : mul;
+                const size_t coeff_bytes = rope ? m * 128 * sizeof(float) : 0;
+                if (!rope || (ctx.workspace && ctx.workspace_size >= fused_workspace_bytes(node))) {
+                    float * coeff = nullptr;
+                    if (rope) {
+                        coeff = static_cast<float *>(ctx.workspace);
+                        gemm_exec.workspace = { kernel::gemm_byte_view::from_raw(static_cast<void *>(coeff + m * 128)),
+                                                ctx.workspace_size - coeff_bytes };
+                        spacemit_kernels::rvv::prepare_rope_neox128(ctx, rope, coeff);
+                        ctx.sync();
+                    }
+                    if (kernel::gemm_int4_rms(kernel::gemm_activation_view::from_raw(x->data), x->nb[1] / sizeof(float),
+                            kernel::gemm_weight_view::from_raw(w->data), kernel::gemm_output_view::from_raw(dst->data),
+                            n, {m, n, k}, gemm_exec, static_cast<const float *>(gamma->data), ggml_get_op_params_f32(rms, 0), coeff)) {
+                        if (gemm_exec.retain_a != ggml::spacemit::a_pack::NONE) {
+                            ctx.a_retained_src = x;
+                            ctx.a_layout = gemm_exec.retain_a;
+                        }
+                        return true;
+                    }
                 }
-                return true;
             }
             if (!compute_forward(ctx, mm)) {
                 return false;
             }
             ctx.sync();
             spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, rms, mul);
+            if (rope) {
+                ctx.sync();
+                spacemit_kernels::rvv::forward_rope(ctx, rope);
+            }
             return true;
         }
         if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 2) {
@@ -2769,6 +2787,12 @@ private:
     }
 
     size_t fused_workspace_bytes(const spacemit_opnode & node) const override {
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (node.opcode == SPACEMIT_OP_I4_MUL_MAT_RMS && node.fused.size() == 3) {
+            // Coefficients followed by the aligned paired-GEMM pointer table (eight workers).
+            return size_t(node.node->ne[1]) * 128 * sizeof(float) + 127 + 8 * sizeof(int8_t *);
+        }
+#endif
         if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 1) {
             return ggml_spacemit_ffn_f16_workspace(node.fused[0], node.node);
         }

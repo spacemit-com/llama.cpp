@@ -6022,8 +6022,47 @@ static inline vfloat32m4_t i4_load_head_row(const _Float16 * row, vuint16mf2_t o
     return __riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(halves, 128), scale, 128);
 }
 
+void prepare_rope_neox128(ggml::spacemit::context & ctx, const ggml_tensor * rope, float * coeff) {
+    const auto * pos = static_cast<const int32_t *>(rope->src[1]->data);
+    const float theta_scale = powf(ggml_get_op_params_f32(rope, 5), -2.0f / 128);
+    const float freq_scale = ggml_get_op_params_f32(rope, 6);
+    const float mscale = ggml_get_op_params_f32(rope, 8);
+    const size_t tokens = rope->ne[2];
+    for (size_t t = tokens * ctx.ith / ctx.nth; t < tokens * (ctx.ith + 1) / ctx.nth; ++t) {
+        // Split cosine/sine halves, as in the IME2 norm-rope-pack producer.
+        auto * row = coeff + t * 128;
+        float theta = float(pos[t]);
+        for (size_t j = 0; j < 64; ++j) {
+            const float angle = freq_scale * theta;
+            row[j] = cosf(angle) * mscale;
+            row[j + 64] = sinf(angle) * mscale;
+            theta *= theta_scale;
+        }
+    }
+}
+
+static inline void store_rope_neox128(float * dst, vfloat32m2_t x0, vfloat32m2_t x1, const float * coeff) {
+    const auto c = __riscv_vle32_v_f32m2(coeff, 64);
+    const auto s = __riscv_vle32_v_f32m2(coeff + 64, 64);
+    const auto xs1 = __riscv_vfmul_vv_f32m2(x1, s, 64);
+    const auto x1c = __riscv_vfmul_vv_f32m2(x1, c, 64);
+    const auto y0 = __riscv_vfmsub_vv_f32m2(x0, c, xs1, 64);
+    const auto y1 = __riscv_vfmadd_vv_f32m2(x0, s, x1c, 64);
+    __riscv_vse32_v_f32m2(dst, y0, 64);
+    __riscv_vse32_v_f32m2(dst + 64, y1, 64);
+}
+
+void rotate_neox128_rows(float * dst, size_t dst_stride, const float * coeff) {
+    for (size_t i = 0; i < 32; ++i) {
+        auto * row = dst + i * dst_stride;
+        const auto x0 = __riscv_vle32_v_f32m2(row, 64);
+        const auto x1 = __riscv_vle32_v_f32m2(row + 64, 64);
+        store_rope_neox128(row, x0, x1, coeff + i * 128);
+    }
+}
+
 bool rms_norm_head128_tcm_f16(const _Float16 * src, const float * scales, const float * gamma, float eps,
-                              float * dst, size_t dst_stride) {
+                              float * dst, size_t dst_stride, const float * rope) {
     // Two 64-bit words per row of an 8x8 tile. Four N32 panels per head, each with 4x4 tiles.
     alignas(64) static constexpr uint16_t byte_offsets[32] = {
            0,    8,  128,  136,  256,  264,  384,  392,
@@ -6047,10 +6086,17 @@ bool rms_norm_head128_tcm_f16(const _Float16 * src, const float * scales, const 
         }
         const float fa = 1.0f / sqrtf(a / 128 + eps);
         const float fb = 1.0f / sqrtf(b / 128 + eps);
-        __riscv_vse32_v_f32m4(dst + i * dst_stride,
-                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(va, fa, 128), weights, 128), 128);
-        __riscv_vse32_v_f32m4(dst + (i + 1) * dst_stride,
-                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vb, fb, 128), weights, 128), 128);
+        const auto ya = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(va, fa, 128), weights, 128);
+        const auto yb = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vb, fb, 128), weights, 128);
+        if (rope) {
+            store_rope_neox128(dst + i * dst_stride, __riscv_vget_v_f32m4_f32m2(ya, 0),
+                               __riscv_vget_v_f32m4_f32m2(ya, 1), rope + i * 128);
+            store_rope_neox128(dst + (i + 1) * dst_stride, __riscv_vget_v_f32m4_f32m2(yb, 0),
+                               __riscv_vget_v_f32m4_f32m2(yb, 1), rope + (i + 1) * 128);
+        } else {
+            __riscv_vse32_v_f32m4(dst + i * dst_stride, ya, 128);
+            __riscv_vse32_v_f32m4(dst + (i + 1) * dst_stride, yb, 128);
+        }
     }
     return true;
 }

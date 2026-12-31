@@ -218,7 +218,8 @@ static size_t repair_i4_head(const _Float16 * tiles, const float * sa, const flo
 static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation_stride,
                               gemm_weight_view weight, size_t weight_stride,
                               gemm_output_view output, size_t output_stride,
-                              gemm_shape shape, gemm_context & ctx, const float * gamma = nullptr, float eps = 0.0f) {
+                              gemm_shape shape, gemm_context & ctx, const float * gamma = nullptr, float eps = 0.0f,
+                           const float * rope = nullptr) {
     constexpr size_t head_tiles = 4;
     constexpr size_t head_width = head_tiles * 32;
     const size_t k = shape.k;
@@ -237,7 +238,7 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }();
     const bool f16_tiles = gamma && tiled_rms;
     const size_t c_tile_bytes = gamma ? 32 * head_width * (f16_tiles ? sizeof(_Float16) : sizeof(float)) : 0;
-    if ((gamma && nt % head_tiles) || ctx.tcm.size < panel_bytes + tile_bytes + c_tile_bytes) {
+    if ((rope && !f16_tiles) || (gamma && nt % head_tiles) || ctx.tcm.size < panel_bytes + tile_bytes + c_tile_bytes) {
         return false;
     }
     const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
@@ -388,10 +389,14 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
                 }
                 const auto * head = tiles + i * 32 * head_width;
                 const auto * scales = (use_a && i % 2 != side ? sibling_sa : sa) + i * 32;
-                if (!rvv::rms_norm_head128_tcm_f16(head, scales, gamma, eps, dst, output_stride)) {
+                const auto * coeff = rope ? rope + (m + i) * 32 * head_width : nullptr;
+                if (!rvv::rms_norm_head128_tcm_f16(head, scales, gamma, eps, dst, output_stride, coeff)) {
                     const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
                     fallback_tiles += repair_i4_head(head, scales, x, activation_stride, weight, weight_stride,
                                                      n + 1 - head_tiles, k, dst, output_stride, gamma, eps);
+                    if (coeff) {
+                        rvv::rotate_neox128_rows(dst, output_stride, coeff);
+                    }
                 }
             }
         };
@@ -429,8 +434,8 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }
     static const bool trace = std::getenv("GGML_SPACEMIT_INT4_TRACE") != nullptr;
     if (trace) {
-        std::fprintf(stderr, "SPACEMIT_INT4 M=%zu N=%zu K=%zu worker=%u groups=%zu tiles=%zu fallback=%zu\n",
-                     shape.m, shape.n, k, ctx.ith, groups, (m_last - m_first) * (n_last - n_first), fallback_tiles);
+        std::fprintf(stderr, "SPACEMIT_INT4 M=%zu N=%zu K=%zu worker=%u groups=%zu tiles=%zu fallback=%zu rope=%d\n",
+                     shape.m, shape.n, k, ctx.ith, groups, (m_last - m_first) * (n_last - n_first), fallback_tiles, int(rope != nullptr));
     }
     static const bool trial_trace = std::getenv("GGML_SPACEMIT_I4_TRIAL_TRACE") != nullptr;
     if (trial_trace) {
@@ -447,14 +452,14 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
 
 bool gemm_int4_rms(gemm_activation_view activation, size_t activation_stride, gemm_weight_view weight,
                   gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx,
-                  const float * gamma, float eps) {
+                  const float * gamma, float eps, const float * rope) {
     // The standalone RMSNorm uses a different reduction for each worker's last 1-3 rows.
     const size_t rows = shape.m * (shape.n / 128);
     if (!ctx.nth || rows % (size_t(ctx.nth) * 4) != 0) {
         return false;
     }
     return gemm_int4_prefill(activation, activation_stride, weight, shape.k / 32, output, output_stride,
-                             shape, ctx, gamma, eps);
+                             shape, ctx, gamma, eps, rope);
 }
 
 bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,

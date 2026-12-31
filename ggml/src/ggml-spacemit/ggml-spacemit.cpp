@@ -757,6 +757,36 @@ static int i4_mul_mat_rms_end(const ggml_cgraph * graph, int i, int next_idx) {
     return end;
 }
 
+static bool i4_rms_rope_fusable(const ggml_cgraph * graph, int mm_idx, int rms_idx, int mul_idx, int rope_idx) {
+    static const bool enabled = [] {
+        const char * tile = std::getenv("GGML_SPACEMIT_I4_RMS_TCM");
+        const char * rope = std::getenv("GGML_SPACEMIT_I4_RMS_ROPE");
+        return tile && std::strcmp(tile, "fp16") == 0 && rope && std::strcmp(rope, "1") == 0;
+    }();
+    if (!enabled || rope_idx < 0) {
+        return false;
+    }
+    const int idxs[] = { rms_idx, mul_idx, rope_idx };
+    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+    if (!ggml_can_fuse_ext(graph, idxs, ops, 3)) {
+        return false;
+    }
+    const auto * mm = graph->nodes[mm_idx];
+    const auto * rms = graph->nodes[rms_idx];
+    const auto * mul = graph->nodes[mul_idx];
+    const auto * rope = graph->nodes[rope_idx];
+    const auto * pos = rope->src[1];
+    const auto * gamma = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    return rope->src[0] == mul && rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) &&
+           rope->ne[0] == 128 && rope->ne[2] == mm->ne[1] && rope->ne[3] == 1 &&
+           ggml_get_op_params_i32(rope, 1) == 128 && ggml_get_op_params_i32(rope, 2) == GGML_ROPE_TYPE_NEOX &&
+           ggml_get_op_params_i32(rope, 15) == 0 && ggml_get_op_params_f32(rope, 7) == 0.0f &&
+           ggml_get_op_params_f32(rope, 5) > 0.0f && !rope->src[2] &&
+           pos && pos->type == GGML_TYPE_I32 && ggml_is_vector(pos) && ggml_is_contiguous(pos) && pos->ne[0] == rope->ne[2] &&
+           !tensor_data_overlaps(rope, pos) && !tensor_data_overlaps(rope, gamma) &&
+           !tensor_data_overlaps(rope, mm->src[0]) && !tensor_data_overlaps(rope, mm->src[1]);
+}
+
 static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * n = graph->nodes[i];
 
@@ -842,8 +872,14 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
     if (n->op == GGML_OP_MUL_MAT) {
         const int end = i4_mul_mat_rms_end(graph, i, next_idx);
         if (end >= 0) {
+            const int rope = next_compute_index(graph, end);
             nodes.emplace_back(n, std::vector<ggml_tensor *>{next_node, graph->nodes[end]}, SPACEMIT_OP_I4_MUL_MAT_RMS);
-            i = end;
+            if (i4_rms_rope_fusable(graph, i, next_idx, end, rope)) {
+                nodes.back().add_fused(graph->nodes[rope]);
+                i = rope;
+            } else {
+                i = end;
+            }
             return true;
         }
     }
