@@ -5187,7 +5187,7 @@ static inline vfloat32m4_t gate_exp_80(vfloat32m4_t x, size_t vl) {
 
 static inline bool gate_rne() {
     int frm;
-    asm volatile("frrm %0" : "=r"(frm));
+    asm volatile("frrm            %0  \n\t" : "=r"(frm));
     return frm == 0;
 }
 
@@ -6190,7 +6190,7 @@ static inline vfloat32m2_t sigmoid_inverse(vfloat32m2_t den, size_t vl) {
     const auto range = __riscv_vsub_vx_u32m2(bits, UINT32_C(0x3f800000), vl);
     const auto other = __riscv_vmsgtu_vx_u32m2_b16(range, UINT32_C(0x3e000000), vl);
     int frm;
-    asm volatile("frrm %0" : "=r"(frm));
+    asm volatile("frrm            %0  \n\t" : "=r"(frm));
     if (frm == 0 && __riscv_vfirst_m_b16(__riscv_vmor_mm_b16(edge, other, vl), vl) < 0) {
         const auto one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
         auto inv = __riscv_vfrec7_v_f32m2(den, vl);
