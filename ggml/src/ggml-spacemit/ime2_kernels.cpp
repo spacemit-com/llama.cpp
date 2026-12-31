@@ -4798,8 +4798,7 @@ static void gemm_kernel_i8i8_m4(const uint8_t * quant_a_ptr,
     }
 }
 
-// M8 packs one K32 block per row. The single-row path packs eight consecutive blocks,
-// with the FP32 scales in a separate array at the start of the packed row.
+// M8 packs one K32 block per row. A single packed row starts with all FP32 scales, then the K32 payloads.
 template <bool single = false>
 static inline void q8_pack_tile(const float * x, size_t stride, uint8_t * a, size_t blocks, float * scales = nullptr) {
     asm volatile(
@@ -4871,7 +4870,6 @@ static inline void q8_pack_tile(const float * x, size_t stride, uint8_t * a, siz
             "vs2r.v          v18, (%[out])              \n\t"
             "addi            %[out], %[out], 256        \n\t"
             ".endif                                     \n\t"
-            // Broadcast the inverse scales across their K32 blocks.
             "vpack.vv        v6, v5, v5, 0              \n\t"
             "vpack.vv        v16, v6, v6, 0             \n\t"
             "vpack.vv        v24, v16, v16, 0           \n\t"
@@ -4935,7 +4933,6 @@ static inline void q8_dot_tile(const uint8_t * a, const uint8_t * b, uint8_t * c
             "4:                                         \n\t"
             "vsetvli         t0, zero, e32, m1, ta, ma  \n\t"
             "beqz            %[C], 6f                   \n\t"
-        // The first eight rows consume the weights and stage expanded scales and payloads for the next rows.
             "vmv.v.i         v12, 0                     \n\t"
             "vmv.v.i         v13, 0                     \n\t"
             ".align          4                          \n\t"
@@ -5058,7 +5055,6 @@ static inline void q8_dot_tile(const uint8_t * a, const uint8_t * b, uint8_t * c
             "addi            %[B], %[B], 1536           \n\t"
             "addi            %[BK], %[BK], -1           \n\t"
             "bnez            %[BK], 1b                  \n\t"
-        // Keep the partial sums in vmadot order across K tiles. Only the final tile transposes to row order.
             "7:                                         \n\t"
             "bnez            %[last], 2f                \n\t"
             "vs1r.v          v24, (%[temp])             \n\t"
@@ -5111,7 +5107,7 @@ static inline void q8_dot_tile(const uint8_t * a, const uint8_t * b, uint8_t * c
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
 
-// One M8 x N8 accumulator fits two registers. Keep this order until the last K tile.
+// Each M8 x N8 accumulator occupies two registers in vmadot order.
 static inline void q8_dot_tail_8(const uint8_t * a, const uint8_t * b, size_t blocks, float * tmp, bool first) {
     asm volatile(
             "vsetvli         t0, zero, e32, m2, ta, ma  \n\t"
@@ -5210,7 +5206,6 @@ bool gemm_q8_0_tiled(const float * x, const uint8_t * weights, float * dst, size
             const float * row = x + r * k + p;
             size_t stride = k;
             if (k >= 8192) {
-                // B is not live yet. Stage whole rows before the eight-stream quantizer reads them.
                 static_assert(8 * depth * sizeof(float) <= b_size, "Q8_0 activation tile");
                 auto * staged = reinterpret_cast<float *>(b);
                 for (size_t i = 0; i < 8; ++i) {
@@ -5227,7 +5222,6 @@ bool gemm_q8_0_tiled(const float * x, const uint8_t * weights, float * dst, size
             for (size_t r = 0; r < rows; r += 8) {
                 auto * out = dst + r * n + i;
                 if (count <= 8 && r != 0) {
-                    // The first group already staged B. Compute only its first eight columns in the remaining groups.
                     auto * tmp = tail + r * cols;
                     q8_dot_tail_8(a + r / 8 * a_size, b, blocks, tmp, p == 0);
                     if (p + depth == k) {
@@ -5259,8 +5253,6 @@ void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
         float *         dst_c   = c_ptr + ni;
         size_t          bk      = k_blks;
 
-        // Accumulate four 8x8 tiles in vmadot order. Expand both scales to match those lanes
-        // and transpose the accumulators to rows only after the final K32 block.
         asm volatile(
             "vsetvli        t0, zero, e32, m8, ta, ma\n\t"
             "vmv.v.i        v24, 0                 \n\t"
@@ -5678,7 +5670,6 @@ static void gemm_kernel_i8i8_m1(const uint8_t * quant_a_ptr,
         const uint8_t * b    = quant_b_data + n * k_blks * (blk_len + sizeof(_Float16));
         size_t         cnt   = k_blks;
 
-        // The next K32 panel reuses v24-v31 while v8-v11 collect the current dot products.
         __asm__ volatile(
             "vsetvli        t0, zero, e32, m1, ta, ma         \n\t"
             "mv             t1, %[pa]                         \n\t"
@@ -5740,7 +5731,6 @@ static void gemm_kernel_i8i8_m1(const uint8_t * quant_a_ptr,
     }
 }
 
-// Split the activation across all eight workers, keeping one scale per K32 block.
 template <size_t k>
 static void q8_split_row(ggml::spacemit::context & ctx, const float * x, const uint8_t * weights, float * out,
                          uint8_t * shared) {
@@ -5754,13 +5744,11 @@ static void q8_split_row(ggml::spacemit::context & ctx, const float * x, const u
 
     auto * a = static_cast<uint8_t *>(ctx.shared.data);
     if constexpr (k == 2048) {
-        // One N32 panel per worker for the router.
         ctx.sync();
         rvv::memcpy1d(a, shared, bytes);
         const size_t col = 32 * ctx.ith;
         gemm_kernel_i8i8_m1<blocks>(a, weights + col * stride, out + col, 32, blocks);
     } else {
-        // Three readers stream adjacent pairs of panels for the 4096 x 2048 projection.
         auto * next = reinterpret_cast<int32_t *>(shared + bytes);
         if (ctx.ith == 0) {
             *next = 0;

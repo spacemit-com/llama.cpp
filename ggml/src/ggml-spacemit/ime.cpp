@@ -786,7 +786,6 @@ private:
 #if defined(RISCV64_SPACEMIT_IME2)
         if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> &&
                       NB_COLS == q8_ime2_plan::panel_cols && INTER_SIZE == QK8_0) {
-            // This F32 router already uses the packed Q8_0 weight trait.
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_F32 && nth == q8_ime2_plan::workers &&
                 gemm_k == 2048 && gemm_n == 256 && quantize_a_i8_r4 && tcm_buffer != nullptr &&
                 ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
@@ -873,7 +872,6 @@ private:
 
                     if (gemm_m == 1 && gemm_n % (nth * NB_COLS) == 0 && gemm_workspace_size <= tcm_buffer_size) {
                         if (gemm_k == 512 && gemm_n == 2048 && __riscv_vlenb() == 128) {
-                            // Three readers cover 21, 21 and 22 panels, each with its own short activation.
                             constexpr int64_t readers = 3;
                             const int64_t rank = 2 * (ith % 4) + ith / 4;
                             if (rank < readers) {
@@ -887,7 +885,6 @@ private:
                             return;
                         }
                         if (gemm_k > 0 && gemm_k <= 512 && gemm_n >= 2048) {
-                            // Each reader keeps one short activation row in local TCM.
                             if (ith % 4 < 2) {
                                 auto *        a       = static_cast<uint8_t *>(tcm_buffer);
                                 const auto *  weights = static_cast<const uint8_t *>(w_data);
@@ -903,7 +900,7 @@ private:
                         const size_t offset    = GGML_PAD(row_bytes, 64);
                         if (gemm_n >= 512 && gemm_k >= 2048 && gemm_n <= INT32_MAX &&
                             offset + sizeof(int32_t) <= (size_t) gemm_workspace_size) {
-                            // The counter occupies row padding after the last K32 block.
+                            // The counter follows the quantized row at a 64-byte boundary.
                             next_panel = reinterpret_cast<int32_t *>(quant_a_buffer + offset);
                             if (ith == 0) {
                                 *next_panel = 0;
@@ -916,14 +913,11 @@ private:
         }
 #endif
 
-        // The 260-column projection has eight full panels and a four-column tail.
-        // Stage panels 0..2 and the tail while ranks 3..6 quantize the activation.
         const bool staged_tail = overlap_tail && gemm_k == 8192 && gemm_n == 260;
         const int  rank = 2 * (ith % 4) + ith / 4;
         if (gemm_m == 1) {
             const int64_t blk_stride_1row =
                 q8_al_layout() ? (int64_t) spacemit_kernels::q8_blk_size(a_blk_len, true) : block_stride_a;
-            // Other overlapping shapes use even workers for staging and odd workers for quantization.
             const int nquant          = overlap_first ? nth / 2 : nth;
             const int iquant          = staged_tail ? std::max(rank - 3, 0) : (overlap_first ? ith / 2 : ith);
             const int task_per_thread = spacemit_kernels::div_round_up(a_k_blks, nquant);
@@ -981,7 +975,6 @@ private:
         ctx.sync();
 
         if (next_panel != nullptr) {
-            // Two readers per cluster stream the weight panels directly. Only A is reused in TCM.
             if (ith % 4 < 2) {
                 auto * a = static_cast<uint8_t *>(tcm_buffer);
                 spacemit_kernels::rvv::memcpy1d(a, quant_a_buffer, a_k_blks * spacemit_kernels::q8_blk_size(QK8_0, true));
@@ -991,7 +984,6 @@ private:
                     if (index >= gemm_n / NB_COLS) {
                         break;
                     }
-                    // Odd stride permutes all 64 panels while spreading simultaneous reads.
                     const bool    spread = gemm_k == 4096 && gemm_n == 64 * NB_COLS;
                     const int64_t n      = (spread ? (index * 7 % 64) : index) * NB_COLS;
                     gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, weights + n * row_stride_b, nullptr,
@@ -1013,7 +1005,6 @@ private:
                     const int64_t len = rank == 7 ? gemm_n - col : NB_COLS;
                     gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, b, nullptr, output + col, 1, len, b_k_blks, gemm_n);
                 }
-                // Five readers finish the remaining full panels directly from the packed weights.
                 if (rank < 5) {
                     const int64_t col = (rank + 3) * NB_COLS;
                     const auto * panel = static_cast<const uint8_t *>(w_data) + col * row_stride_b;
