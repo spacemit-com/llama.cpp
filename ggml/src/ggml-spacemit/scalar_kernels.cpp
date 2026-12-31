@@ -636,33 +636,6 @@ int repack_f32(ggml_tensor * tensor, const void * data, size_t size) {
 }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-static void mul_mat_f32_pair_2048(const float * w, const float * x, float * y) {
-    constexpr int k = 2048;
-    auto sum0_lo = __riscv_vfmv_v_f_f32m4(0.0f, 128);
-    auto sum0_hi = __riscv_vfmv_v_f_f32m4(0.0f, 128);
-    auto sum1_lo = __riscv_vfmv_v_f_f32m4(0.0f, 128);
-    auto sum1_hi = __riscv_vfmv_v_f_f32m4(0.0f, 128);
-    for (int i = 0; i < k; i += 256) {
-        const auto x0_lo = __riscv_vle32_v_f32m4(x + i, 128);
-        const auto x1_lo = __riscv_vle32_v_f32m4(x + k + i, 128);
-        const auto w_lo  = __riscv_vle32_v_f32m4(w + i, 128);
-        sum0_lo = __riscv_vfmacc_vv_f32m4(sum0_lo, w_lo, x0_lo, 128);
-        sum1_lo = __riscv_vfmacc_vv_f32m4(sum1_lo, w_lo, x1_lo, 128);
-        const auto x0_hi = __riscv_vle32_v_f32m4(x + i + 128, 128);
-        const auto x1_hi = __riscv_vle32_v_f32m4(x + k + i + 128, 128);
-        const auto w_hi  = __riscv_vle32_v_f32m4(w + i + 128, 128);
-        sum0_hi = __riscv_vfmacc_vv_f32m4(sum0_hi, w_hi, x0_hi, 128);
-        sum1_hi = __riscv_vfmacc_vv_f32m4(sum1_hi, w_hi, x1_hi, 128);
-    }
-    auto reduce = [](vfloat32m4_t lo, vfloat32m4_t hi) {
-        const auto all  = __riscv_vset_v_f32m4_f32m8(__riscv_vlmul_ext_v_f32m4_f32m8(lo), 1, hi);
-        const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-        return 0.0f + __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m8_f32m1(all, zero, 256));
-    };
-    y[0]  = reduce(sum0_lo, sum0_hi);
-    y[64] = reduce(sum1_lo, sum1_hi);
-}
-
 static const uint16_t * f32_repacked_weights(const ggml_tensor * tensor) {
     uint32_t tag;
     std::memcpy(&tag, f32_repack_tag(tensor), sizeof(tag));
@@ -772,31 +745,6 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
     }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
-        vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && nth == 8 &&
-        ne00 == 2048 && ne01 == 64 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-        ne11 >= 64 && ne11 % 64 == 0 && src1_cont && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
-        ctx.shared.data && ctx.shared.size >= (32 + 16) * 2048 * sizeof(float)) {
-        constexpr int64_t k      = 2048;
-        constexpr int64_t tile_n = 32;
-        constexpr int64_t tile_m = 16;
-        const int64_t first_n = ith % 2 * tile_n;
-        const int64_t rows    = ne11 / (nth / 2);
-        const int64_t first_m = ith / 2 * rows;
-        auto *        w       = static_cast<float *>(ctx.shared.data);
-        auto *        x       = w + tile_n * k;
-        rvv::memcpy1d(w, static_cast<const float *>(src0->data) + first_n * k, tile_n * k * sizeof(float));
-        for (int64_t m = first_m; m < first_m + rows; m += tile_m) {
-            rvv::memcpy1d(x, static_cast<const float *>(src1->data) + m * k, tile_m * k * sizeof(float));
-            auto * y = static_cast<float *>(dst->data) + m * ne01 + first_n;
-            for (int r = 0; r < tile_m; r += 2) {
-                for (int n = 0; n < tile_n; ++n) {
-                    mul_mat_f32_pair_2048(w + n * k, x + r * k, y + r * ne01 + n);
-                }
-            }
-        }
-        return;
-    }
     if (__riscv_vlenb() == 128 && repacked_weights && src0->type == GGML_TYPE_F32 &&
         src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && ne11 == 1) {
         if (const auto * packed = f32_repacked_weights(src0)) {
