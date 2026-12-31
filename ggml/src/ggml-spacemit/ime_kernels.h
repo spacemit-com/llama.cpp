@@ -80,6 +80,13 @@ enum class a_pack : int {
     r4_al,  // 4-row group, aligned (SoA) layout
 };
 
+struct im2col_3x3_input {
+    mlir::speir::PackedPtr<const float, mlir::speir::Tile2D<1, 1>> image;
+    int64_t width, height, channels;
+    int64_t out_width, out_height;
+    size_t row_bytes, channel_bytes, batch_bytes;
+};
+
 using gemm_kernel_quantize_def = std::function<
     size_t(a_pack, size_t, const uint8_t *, const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t, size_t)>;
 
@@ -459,6 +466,10 @@ void gemm_kernel_i8i4_m1_q41_expanded(const uint8_t * a, const uint8_t * b, floa
                                     size_t n, size_t k, const uint8_t * expanded);
 void gemm_kernel_i8i4_m1_q40_expanded(const uint8_t * a, const uint8_t * b, float * c,
                                     size_t n, size_t k, const uint8_t * expanded);
+
+// Pack output pixels [j, j + cols) and channels [c0, c0 + cn) as zero-padded [ceil(9 * cn / 8)][32][8].
+// The 3x3 convolution uses stride 2 and padding 1. cn is a multiple of 8 or 1 for a single-channel image.
+void pack_im2col_3x3_f16_n32(_Float16 * dst, const im2col_3x3_input & col, int64_t j, int cols, int64_t c0, int64_t cn);
 
 // A/B layouts: [K/8][M16|N32][K8]; gemm_k is the K extent.
 void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,

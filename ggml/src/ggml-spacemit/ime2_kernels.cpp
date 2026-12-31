@@ -6870,6 +6870,97 @@ size_t gemm_i8i5_k32_rows(a_pack           ap,
     return 2;
 }
 
+void pack_im2col_3x3_f16_n32(_Float16 * dst, const im2col_3x3_input & col, int64_t j, int cols, int64_t c0, int64_t cn) {
+    const int64_t w  = col.width;
+    const int64_t h  = col.height;
+    const int64_t ow = col.out_width;
+    const int64_t oh = col.out_height;
+    // runs of output pixels that share one output row
+    struct run {
+        const char * plane;
+        int64_t      oy;
+        int          ox;
+        int          len;
+        int          at;
+    };
+    run runs[32];
+    int n_runs = 0;
+    for (int r = 0; r < cols; ) {
+        const int64_t row = (j + r) / ow;
+        const int     ox  = (int) ((j + r) % ow);
+        const int     len = (int) std::min<int64_t>(cols - r, ow - ox);
+        runs[n_runs++] = { (const char *) col.image.data() + (row / oh) * col.batch_bytes, row % oh, ox, len, r };
+        r += len;
+    }
+    // t[9 * channel + 3 * ky + kx][pixel] for eight channels, i.e. nine K8 blocks
+    alignas(64) uint16_t t[72 * 32];
+    const int group  = cn == 1 ? 1 : 8;
+    const int blocks = cn == 1 ? 2 : 9;
+    if (cols < 32 || group < 8) {
+        memset(t, 0, sizeof(t));
+    }
+    const vfloat32m2_t zero = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+    for (int64_t g = 0; g < cn; g += 8) {
+        for (int c = 0; c < group; ++c) {
+            // A large channel plane is first read here: fetch the rows of the next one early.
+            if (col.channel_bytes >= 8192 && c0 + g + c + 1 < col.channels) {
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &  s     = runs[i];
+                    const char * plane = s.plane + (c0 + g + c + 1) * col.channel_bytes;
+                    for (int64_t y = std::max<int64_t>(0, 2 * s.oy - 1); y <= std::min<int64_t>(h - 1, 2 * s.oy + 1); ++y) {
+                        const int64_t first = std::max<int64_t>(0, 2 * (int64_t) s.ox - 1);
+                        const int64_t count = std::min<int64_t>(w - first, 2 * s.len + 1);
+                        const char * row = plane + y * col.row_bytes + first * sizeof(float);
+                        for (int64_t o = 0; o < count * (int64_t) sizeof(float); o += 64) {
+                            __builtin_prefetch(row + o, 0, 3);
+                        }
+                    }
+                }
+            }
+            for (int ky = 0; ky < 3; ++ky) {
+                uint16_t * taps = t + (c * 9 + ky * 3) * 32;
+                for (int i = 0; i < n_runs; ++i) {
+                    const run &   s = runs[i];
+                    const int64_t y = 2 * s.oy - 1 + ky;
+                    if (y < 0 || y >= h) {
+                        for (int kx = 0; kx < 3; ++kx) {
+                            memset(taps + kx * 32 + s.at, 0, s.len * sizeof(uint16_t));
+                        }
+                        continue;
+                    }
+                    // Even and odd input pixels of the run are the centre and right taps; the left tap is
+                    // the right tap of the previous output pixel.
+                    const float * in    = (const float *) (s.plane + (c0 + g + c) * col.channel_bytes + y * col.row_bytes) + 2 * s.ox;
+                    const size_t  avail = (size_t) std::min<int64_t>(2 * s.len, w - 2 * s.ox);
+                    const vfloat16m1_t v      = __riscv_vfncvt_f_f_w_f16m1(__riscv_vle32_v_f32m2_tu(zero, in, avail), 64);
+                    const vuint32m1_t  pairs  = __riscv_vreinterpret_v_u16m1_u32m1(__riscv_vreinterpret_v_f16m1_u16m1(v));
+                    const vuint16mf2_t centre = __riscv_vnsrl_wx_u16mf2(pairs, 0, s.len);
+                    const vuint16mf2_t right  = __riscv_vnsrl_wx_u16mf2(pairs, 16, s.len);
+                    uint16_t first = 0;
+                    if (s.ox > 0) {
+                        const _Float16 f = (_Float16) in[-1];
+                        memcpy(&first, &f, sizeof(first));
+                    }
+                    __riscv_vse16_v_u16mf2(taps + s.at, __riscv_vslide1up_vx_u16mf2(right, first, s.len), s.len);
+                    __riscv_vse16_v_u16mf2(taps + 32 + s.at, centre, s.len);
+                    __riscv_vse16_v_u16mf2(taps + 64 + s.at, right, s.len);
+                }
+            }
+        }
+        // each [8][32] block becomes [32][8] panel rows
+        auto * out = (uint16_t *) (dst + g / 8 * 9 * 256);
+        for (int q = 0; q < blocks; ++q) {
+            const uint16_t * tq = t + q * 8 * 32;
+            const vuint16mf2x8_t block = __riscv_vcreate_v_u16mf2x8(
+                __riscv_vle16_v_u16mf2(tq, 32), __riscv_vle16_v_u16mf2(tq + 32, 32),
+                __riscv_vle16_v_u16mf2(tq + 64, 32), __riscv_vle16_v_u16mf2(tq + 96, 32),
+                __riscv_vle16_v_u16mf2(tq + 128, 32), __riscv_vle16_v_u16mf2(tq + 160, 32),
+                __riscv_vle16_v_u16mf2(tq + 192, 32), __riscv_vle16_v_u16mf2(tq + 224, 32));
+            __riscv_vsseg8e16_v_u16mf2x8(out + q * 256, block, 32);
+        }
+    }
+}
+
 // A/B use [K/8][M16|N32][K8]; the output is row-major FP32.
 template <bool FA_DIRECT_ACCUMULATE>
 static void gemm_kernel_f16f16f32_m16_vfwmadot_impl(size_t           gemm_k,

@@ -401,6 +401,10 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
                                          int                       ir0,
                                          int                       ir1);
 
+// In-place F32 rows. A null up selects SiLU instead of SwiGLU; RMSNorm weight is optional.
+void silu_mul_f32(float * dst, size_t n, const float * up);
+void rms_norm_f32(float * dst, size_t n, const float * weight, float eps);
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 
 void forward_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op);

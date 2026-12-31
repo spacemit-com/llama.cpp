@@ -195,12 +195,7 @@ template <> struct gemm_weight<q41_block> {
 };
 #endif
 
-struct gemm_im2col_3x3 {
-    row_major_view<const float> image;
-    int64_t width, height, channels;
-    int64_t out_width, out_height;
-    size_t row_bytes, channel_bytes, batch_bytes;
-};
+using gemm_im2col_3x3 = im2col_3x3_input;
 
 // Im2col, when present, replaces the N x K weight matrix.
 template <> struct gemm_weight<_Float16> {

@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstring>
 #include <new>
 
@@ -759,40 +758,6 @@ inline dense_plan plan_dense(gemm_shape shape, const gemm_im2col_3x3 * col, cons
     return { layout, a, kc, panels };
 }
 
-void finish_row(float * dst, size_t n, const float * up) {
-    for (size_t i = 0; i < n;) {
-        const size_t vl = __riscv_vsetvl_e32m2(n - i);
-        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
-        const auto ex = rvv::detail::rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
-        auto y = __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
-        if (up) {
-            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(up + i, vl), vl);
-        }
-        __riscv_vse32_v_f32m2(dst + i, y, vl);
-        i += vl;
-    }
-}
-
-void finish_row(float * dst, size_t n, epilogue_rmsnorm norm) {
-    float sum = 0.0f;
-    for (size_t i = 0; i < n;) {
-        const size_t vl = __riscv_vsetvl_e32m2(n - i);
-        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
-        sum += rvv::detail::reduce_sum_f32m2_vlen1024(__riscv_vfmul_vv_f32m2(x, x, vl), vl);
-        i += vl;
-    }
-    const float scale = 1.0f / std::sqrt(sum / float(n) + norm.eps);
-    for (size_t i = 0; i < n;) {
-        const size_t vl = __riscv_vsetvl_e32m2(n - i);
-        auto y = __riscv_vfmul_vf_f32m2(__riscv_vle32_v_f32m2(dst + i, vl), scale, vl);
-        if (norm.weight) {
-            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(norm.weight + i, vl), vl);
-        }
-        __riscv_vse32_v_f32m2(dst + i, y, vl);
-        i += vl;
-    }
-}
-
 const float * up_at(const epilogue_params & params, size_t row, size_t col) {
     return params.up ? params.up->data.tile_ptr_strided(row, col, params.up->stride_bytes / sizeof(float)) : nullptr;
 }
@@ -822,7 +787,7 @@ template <typename View, bool FusedEpilogue> struct output_tile {
             const size_t stride = output.stride_bytes / View::tile_bytes;
             for (size_t r = 0; r < rows; ++r) {
                 if (!FusedEpilogue && params.silu) {
-                    finish_row(tile + r * n_tile, cols, up_at(params, row + r, col));
+                    rvv::silu_mul_f32(tile + r * n_tile, cols, up_at(params, row + r, col));
                 }
                 if constexpr (View::tile_c == 1) {
                     std::copy_n(tile + r * n_tile, cols, output.data.tile_ptr_strided(row + r, col, stride));
@@ -846,9 +811,9 @@ void finish(gemm_shape shape, const f32_output & output, epilogue_params params,
     for (size_t row = ctx.ith; row < shape.m; row += ctx.nth) {
         float * dst = output.data.tile_ptr_strided(row, 0, output.stride_bytes / sizeof(float));
         if (params.norm) {
-            finish_row(dst, shape.n, *params.norm);
+            rvv::rms_norm_f32(dst, shape.n, params.norm->weight, params.norm->eps);
         } else {
-            finish_row(dst, shape.n, up_at(params, row, 0));
+            rvv::silu_mul_f32(dst, shape.n, up_at(params, row, 0));
         }
     }
 }
@@ -1057,100 +1022,6 @@ struct dense_kernel {
         f16_rows_k8(dst, data + k0 * sizeof(_Float16), row_bytes, rows, (int) kb, panel);
     }
 
-    // Columns [j, j + cols) of the im2col matrix (one column per output pixel), input channels
-    // [c0, c0 + cn), as one zero-padded [9 * cn / 8][32][8] panel packed from the im2col input.
-    // cn is a multiple of 8, or 1 for a single-channel input, whose nine taps pad to two K8 blocks.
-    static void im2col_3x3_panel(_Float16 * dst, const gemm_im2col_3x3 & col, int64_t j, int cols, int64_t c0, int64_t cn) {
-        const int64_t w  = col.width;
-        const int64_t h  = col.height;
-        const int64_t ow = col.out_width;
-        const int64_t oh = col.out_height;
-        // runs of output pixels that share one output row
-        struct run {
-            const char * plane;
-            int64_t      oy;
-            int          ox;
-            int          len;
-            int          at;
-        };
-        run runs[32];
-        int n_runs = 0;
-        for (int r = 0; r < cols; ) {
-            const int64_t row = (j + r) / ow;
-            const int     ox  = (int) ((j + r) % ow);
-            const int     len = (int) std::min<int64_t>(cols - r, ow - ox);
-            runs[n_runs++] = { (const char *) col.image.data() + (row / oh) * col.batch_bytes, row % oh, ox, len, r };
-            r += len;
-        }
-        // t[9 * channel + 3 * ky + kx][pixel] for eight channels, i.e. nine K8 blocks
-        alignas(64) uint16_t t[72 * 32];
-        const int group  = cn == 1 ? 1 : 8;
-        const int blocks = cn == 1 ? 2 : 9;
-        if (cols < 32 || group < 8) {
-            memset(t, 0, sizeof(t));
-        }
-        const vfloat32m2_t zero = __riscv_vfmv_v_f_f32m2(0.0f, 64);
-        for (int64_t g = 0; g < cn; g += 8) {
-            for (int c = 0; c < group; ++c) {
-                // A large channel plane is first read here: fetch the rows of the next one early.
-                if (col.channel_bytes >= 8192 && c0 + g + c + 1 < col.channels) {
-                    for (int i = 0; i < n_runs; ++i) {
-                        const run &  s     = runs[i];
-                        const char * plane = s.plane + (c0 + g + c + 1) * col.channel_bytes;
-                        for (int64_t y = std::max<int64_t>(0, 2 * s.oy - 1); y <= std::min<int64_t>(h - 1, 2 * s.oy + 1); ++y) {
-                            const int64_t first = std::max<int64_t>(0, 2 * (int64_t) s.ox - 1);
-                            const int64_t count = std::min<int64_t>(w - first, 2 * s.len + 1);
-                            const char * row = plane + y * col.row_bytes + first * sizeof(float);
-                            for (int64_t o = 0; o < count * (int64_t) sizeof(float); o += 64) {
-                                __builtin_prefetch(row + o, 0, 3);
-                            }
-                        }
-                    }
-                }
-                for (int ky = 0; ky < 3; ++ky) {
-                    uint16_t * taps = t + (c * 9 + ky * 3) * 32;
-                    for (int i = 0; i < n_runs; ++i) {
-                        const run &   s = runs[i];
-                        const int64_t y = 2 * s.oy - 1 + ky;
-                        if (y < 0 || y >= h) {
-                            for (int kx = 0; kx < 3; ++kx) {
-                                memset(taps + kx * 32 + s.at, 0, s.len * sizeof(uint16_t));
-                            }
-                            continue;
-                        }
-                        // Even and odd input pixels of the run are the centre and right taps; the left tap is
-                        // the right tap of the previous output pixel.
-                        const float * in    = (const float *) (s.plane + (c0 + g + c) * col.channel_bytes + y * col.row_bytes) + 2 * s.ox;
-                        const size_t  avail = (size_t) std::min<int64_t>(2 * s.len, w - 2 * s.ox);
-                        const vfloat16m1_t v      = __riscv_vfncvt_f_f_w_f16m1(__riscv_vle32_v_f32m2_tu(zero, in, avail), 64);
-                        const vuint32m1_t  pairs  = __riscv_vreinterpret_v_u16m1_u32m1(__riscv_vreinterpret_v_f16m1_u16m1(v));
-                        const vuint16mf2_t centre = __riscv_vnsrl_wx_u16mf2(pairs, 0, s.len);
-                        const vuint16mf2_t right  = __riscv_vnsrl_wx_u16mf2(pairs, 16, s.len);
-                        uint16_t first = 0;
-                        if (s.ox > 0) {
-                            const _Float16 f = (_Float16) in[-1];
-                            memcpy(&first, &f, sizeof(first));
-                        }
-                        __riscv_vse16_v_u16mf2(taps + s.at, __riscv_vslide1up_vx_u16mf2(right, first, s.len), s.len);
-                        __riscv_vse16_v_u16mf2(taps + 32 + s.at, centre, s.len);
-                        __riscv_vse16_v_u16mf2(taps + 64 + s.at, right, s.len);
-                    }
-                }
-            }
-            // each [8][32] block becomes [32][8] panel rows
-            auto * out = (uint16_t *) (dst + g / 8 * 9 * 256);
-            for (int q = 0; q < blocks; ++q) {
-                const uint16_t * tq = t + q * 8 * 32;
-                const vuint16mf2x8_t block = __riscv_vcreate_v_u16mf2x8(
-                    __riscv_vle16_v_u16mf2(tq, 32), __riscv_vle16_v_u16mf2(tq + 32, 32),
-                    __riscv_vle16_v_u16mf2(tq + 64, 32), __riscv_vle16_v_u16mf2(tq + 96, 32),
-                    __riscv_vle16_v_u16mf2(tq + 128, 32), __riscv_vle16_v_u16mf2(tq + 160, 32),
-                    __riscv_vle16_v_u16mf2(tq + 192, 32), __riscv_vle16_v_u16mf2(tq + 224, 32));
-                __riscv_vsseg8e16_v_u16mf2x8(out + q * 256, block, 32);
-            }
-        }
-    }
-
     static void pack_a(_Float16 * dst, const gemm_input<row_major_view<const _Float16>> & input, size_t k, int64_t row, int rows) {
         f16_panel(dst, input.data.data(), input.stride_bytes, k, row, rows, m_tile, 0, k);
     }
@@ -1158,7 +1029,7 @@ struct dense_kernel {
     static void pack_b(_Float16 * dst, const gemm_weight<_Float16> & weight, size_t k, int64_t j, int cols,
                        int64_t k0, int64_t kb) {
         if (const auto * col = weight.col) {
-            im2col_3x3_panel(dst, *col, j, cols, k0 / 9, col->channels == 1 ? 1 : kb / 9);
+            ime2::pack_im2col_3x3_f16_n32(dst, *col, j, cols, k0 / 9, col->channels == 1 ? 1 : kb / 9);
         } else {
             f16_panel(dst, weight.data, weight.stride_bytes, k, j, cols, n_tile, k0, kb);
         }

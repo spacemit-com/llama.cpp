@@ -2300,6 +2300,40 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
     }
 }
 
+void silu_mul_f32(float * dst, size_t n, const float * up) {
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        const auto ex = detail::rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
+        auto y = __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
+        if (up) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(up + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
+
+void rms_norm_f32(float * dst, size_t n, const float * weight, float eps) {
+    float sum = 0.0f;
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        sum += detail::reduce_sum_f32m2_vlen1024(__riscv_vfmul_vv_f32m2(x, x, vl), vl);
+        i += vl;
+    }
+    const float scale = 1.0f / std::sqrt(sum / float(n) + eps);
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        auto y = __riscv_vfmul_vf_f32m2(__riscv_vle32_v_f32m2(dst + i, vl), scale, vl);
+        if (weight) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(weight + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;
