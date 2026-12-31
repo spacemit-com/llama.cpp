@@ -4561,8 +4561,6 @@ void forward_gated_delta_net(ggml::spacemit::context & ctx, ggml_tensor * op,
     const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
     const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
 
-    // In single-token decode the 128 state rows of a head are independent.
-    // Each cluster handles alternate heads. Its four workers update disjoint ranges of 32 rows.
     const bool split = state_output && !replay_counts && n_tokens == 1 && !kda &&
                        n_seqs == 1 && H == 32 && S_v == 128 && ctx.nth == 8 && __riscv_vsetvlmax_e32m4() == 128;
     const int64_t jobs = split ? H / 2 : ir1 - ir0;
@@ -6337,35 +6335,39 @@ void forward_ssm_conv_persistent(ggml::spacemit::context & ctx, ggml_tensor * ss
     const int64_t count       = c1 - c0;
     const float * state_src   = old + 3 * c0;
     const float * weights_src = (const float *) w->data + 4 * c0;
-    if (ctx.shared.data && count >= 256 && (size_t) count <= ctx.shared.size / (7 * sizeof(float))) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && ctx.shared.data && count >= 256 &&
+        (size_t) count <= ctx.shared.size / (7 * sizeof(float))) {
         auto * tmp = static_cast<float *>(ctx.shared.data);
         memcpy1d(tmp, weights_src, 4 * count * sizeof(float));
         memcpy1d(tmp + 4 * count, state_src, 3 * count * sizeof(float));
         weights_src = tmp;
         state_src = tmp + 4 * count;
     }
-    for (int64_t c = c0; c < c1;) {
-        const size_t vl = __riscv_vsetvl_e32m2(c1 - c);
-        vfloat32m2x3_t state = __riscv_vlseg3e32_v_f32m2x3(state_src + 3 * (c - c0), vl);
+#endif
+    const float * input = (const float *) q->data + c0;
+    float * output      = (float *) ssm->data + c0;
+    float * state_dst   = (float *) copy->data + 3 * c0;
+    for (int64_t c = 0; c < count;) {
+        const size_t vl = __riscv_vsetvl_e32m2(count - c);
+        vfloat32m2x3_t state = __riscv_vlseg3e32_v_f32m2x3(state_src + 3 * c, vl);
         const vfloat32m2_t x0 = __riscv_vget_v_f32m2x3_f32m2(state, 0);
         const vfloat32m2_t x1 = __riscv_vget_v_f32m2x3_f32m2(state, 1);
         const vfloat32m2_t x2 = __riscv_vget_v_f32m2x3_f32m2(state, 2);
-        const vfloat32m2_t x3 = __riscv_vle32_v_f32m2((const float *) q->data + c, vl);
-        const vfloat32m2x4_t weights = __riscv_vlseg4e32_v_f32m2x4(weights_src + 4 * (c - c0), vl);
+        const vfloat32m2_t x3 = __riscv_vle32_v_f32m2(input + c, vl);
+        const vfloat32m2x4_t weights = __riscv_vlseg4e32_v_f32m2x4(weights_src + 4 * c, vl);
         const auto acc = ssm_conv_four_taps(x0, x1, x2, x3, weights, vl);
-        __riscv_vse32_v_f32m2((float *) ssm->data + c, acc, vl);
+        __riscv_vse32_v_f32m2(output + c, acc, vl);
         // All three old values have reached registers before updating this channel.
         state = __riscv_vset_v_f32m2_f32m2x3(state, 0, x1);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 1, x2);
         state = __riscv_vset_v_f32m2_f32m2x3(state, 2, x3);
-        __riscv_vsseg3e32_v_f32m2x3((float *) copy->data + 3 * c, state, vl);
+        __riscv_vsseg3e32_v_f32m2x3(state_dst + 3 * c, state, vl);
         c += vl;
     }
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
-// Advance four tokens at a time so the oldest vector can be reused for the next input.
-// Keep one channel tile per worker and preserve the multiply-add order of the row path.
 template <int tile_rows, int channels>
 static void ssm_conv_tile(const float * x, ptrdiff_t step, const float * w, float * state, float * out) {
     constexpr int vl = 128;
@@ -6402,7 +6404,8 @@ static void ssm_conv_tile(const float * x, ptrdiff_t step, const float * w, floa
 }
 #endif
 
-static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
+template <bool tiled>
+static bool ssm_conv_concat_f32_impl(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
     const ggml_tensor * cat = dst->src[0];  // concat {d_conv - 1 + n_t, d_inner, n_s}
     const ggml_tensor * st  = cat->src[0];  // conv states {d_conv - 1, d_inner, n_s}
     const ggml_tensor * qk  = cat->src[1];  // transposed qkv view {n_t, d_inner, n_s}, channels contiguous
@@ -6455,7 +6458,7 @@ static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst
     constexpr int tile_rows = 16;
     constexpr int channels = 1024;
     constexpr size_t row_bytes = channels * sizeof(float);
-    if (state_output && n_s == 1 && nr == 8192 && n_t == 512 && ctx.nth == 8 &&
+    if (tiled && nr == 8192 && n_t == 512 && ctx.nth == 8 &&
         ss == 3 * sizeof(float) && ws == 4 * sizeof(float) && ts % sizeof(float) == 0 &&
         ctx.shared.data && ctx.shared.size >= (tile_rows + 7) * row_bytes && __riscv_vlenb() == 128) {
         auto * state = static_cast<float *>(ctx.shared.data);
@@ -6480,9 +6483,8 @@ static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst
     }
 #endif
 
-    constexpr int64_t tile  = 32;
-    const bool        tiled = state_output && n_s == 1 && n_t >= 128 && nr >= 8192;
-    const int64_t     jobs  = tiled ? (n_t + tile - 1) / tile : n_s;
+    constexpr int64_t tile = 32;
+    const int64_t     jobs = tiled ? (n_t + tile - 1) / tile : n_s;
     for (int64_t job = 0; job < jobs; ++job) {
         const int64_t i3    = tiled ? 0 : job;
         const int64_t begin = tiled ? job * tile : 0;
@@ -6530,6 +6532,16 @@ static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst
         }
     }
     return true;
+}
+
+static bool ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst, float * state_output) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (state_output && dst->ne[2] == 1 && dst->ne[1] >= 128 && dst->ne[0] >= 8192 &&
+        ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2) {
+        return ssm_conv_concat_f32_impl<true>(ctx, dst, state_output);
+    }
+#endif
+    return ssm_conv_concat_f32_impl<false>(ctx, dst, state_output);
 }
 
 bool forward_ssm_conv_concat_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {

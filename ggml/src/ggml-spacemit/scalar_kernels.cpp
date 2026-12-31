@@ -654,7 +654,6 @@ static void mul_mat_f32_pair_2048(const float * w, const float * x, float * y) {
         sum0_hi = __riscv_vfmacc_vv_f32m4(sum0_hi, w_hi, x0_hi, 128);
         sum1_hi = __riscv_vfmacc_vv_f32m4(sum1_hi, w_hi, x1_hi, 128);
     }
-    // Reassemble the same 256 lanes reduced by ggml_vec_dot_f32.
     auto reduce = [](vfloat32m4_t lo, vfloat32m4_t hi) {
         const auto all  = __riscv_vset_v_f32m4_f32m8(__riscv_vlmul_ext_v_f32m4_f32m8(lo), 1, hi);
         const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
