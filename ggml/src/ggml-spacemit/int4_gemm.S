@@ -8,11 +8,7 @@
  * v16:31 accumulators, v0:1 scales, v2:15 rolling A/B registers.
  */
 .text
-.hidden i4_hp_m32n32
-.globl i4_hp_m32n32
-.type i4_hp_m32n32,@function
-.p2align 6
-i4_hp_m32n32:
+.macro i4_hp_m32n32_accumulate
     vsetvli t0,zero,e16,m8,ta,ma
     vmv.v.i v16,0
     vmv.v.i v24,0
@@ -392,7 +388,7 @@ i4_hp_m32n32:
     bgtu a2,t6,2b
     1:
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end0
+    beqz a2,.Li4_hp_m32n32_end0\@
     vle16.v v6,(a7)
     addi a7,a7,128
     vmadot.hp v16,v2,v10,v0,4,i4
@@ -452,7 +448,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v12,v0,2,i4
     vmadotus.hp v31,v9,v13,v0,3,i4
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end1
+    beqz a2,.Li4_hp_m32n32_end1\@
     vle16.v v10,(a7)
     addi a7,a7,128
     vmadot.hp v16,v14,v2,v1,4,i4
@@ -512,7 +508,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v4,v1,2,i4
     vmadotus.hp v31,v9,v5,v1,3,i4
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end2
+    beqz a2,.Li4_hp_m32n32_end2\@
     vle16.v v2,(a7)
     addi a7,a7,128
     vmadot.hp v16,v12,v14,v0,4,i4
@@ -572,7 +568,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v6,v0,2,i4
     vmadotus.hp v31,v9,v7,v0,3,i4
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end3
+    beqz a2,.Li4_hp_m32n32_end3\@
     vle16.v v14,(a7)
     addi a7,a7,128
     vmadot.hp v16,v4,v12,v1,4,i4
@@ -632,7 +628,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v10,v1,2,i4
     vmadotus.hp v31,v9,v11,v1,3,i4
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end4
+    beqz a2,.Li4_hp_m32n32_end4\@
     vle16.v v12,(a7)
     addi a7,a7,128
     vmadot.hp v16,v6,v4,v0,4,i4
@@ -692,7 +688,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v2,v0,2,i4
     vmadotus.hp v31,v9,v3,v0,3,i4
     addi a2,a2,-1
-    beqz a2,.Li4_hp_m32n32_end5
+    beqz a2,.Li4_hp_m32n32_end5\@
     vle16.v v4,(a7)
     addi a7,a7,128
     vmadot.hp v16,v10,v6,v1,4,i4
@@ -752,7 +748,7 @@ i4_hp_m32n32:
     vmadotus.hp v30,v9,v14,v1,2,i4
     vmadotus.hp v31,v9,v15,v1,3,i4
     j 1b
-    .Li4_hp_m32n32_end0:
+    .Li4_hp_m32n32_end0\@:
     vle16.v v6,(a7)
     addi a7,a7,128
     vmadot.hp v16,v2,v10,v0,4,i4
@@ -793,8 +789,8 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v11,v0,1,i4
     vmadotus.hp v30,v9,v12,v0,2,i4
     vmadotus.hp v31,v9,v13,v0,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_end1:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_end1\@:
     vle16.v v10,(a7)
     addi a7,a7,128
     vmadot.hp v16,v14,v2,v1,4,i4
@@ -835,8 +831,8 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v3,v1,1,i4
     vmadotus.hp v30,v9,v4,v1,2,i4
     vmadotus.hp v31,v9,v5,v1,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_end2:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_end2\@:
     vle16.v v2,(a7)
     addi a7,a7,128
     vmadot.hp v16,v12,v14,v0,4,i4
@@ -877,8 +873,8 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v15,v0,1,i4
     vmadotus.hp v30,v9,v6,v0,2,i4
     vmadotus.hp v31,v9,v7,v0,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_end3:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_end3\@:
     vle16.v v14,(a7)
     addi a7,a7,128
     vmadot.hp v16,v4,v12,v1,4,i4
@@ -919,8 +915,8 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v13,v1,1,i4
     vmadotus.hp v30,v9,v10,v1,2,i4
     vmadotus.hp v31,v9,v11,v1,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_end4:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_end4\@:
     vle16.v v12,(a7)
     addi a7,a7,128
     vmadot.hp v16,v6,v4,v0,4,i4
@@ -961,8 +957,8 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v5,v0,1,i4
     vmadotus.hp v30,v9,v2,v0,2,i4
     vmadotus.hp v31,v9,v3,v0,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_end5:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_end5\@:
     vle16.v v4,(a7)
     addi a7,a7,128
     vmadot.hp v16,v10,v6,v1,4,i4
@@ -1003,8 +999,16 @@ i4_hp_m32n32:
     vmadotus.hp v29,v9,v7,v1,1,i4
     vmadotus.hp v30,v9,v14,v1,2,i4
     vmadotus.hp v31,v9,v15,v1,3,i4
-    j .Li4_hp_m32n32_out
-    .Li4_hp_m32n32_out:
+    j .Li4_hp_m32n32_out\@
+    .Li4_hp_m32n32_out\@:
+.endm
+
+.hidden i4_hp_m32n32
+.globl i4_hp_m32n32
+.type i4_hp_m32n32,@function
+.p2align 6
+i4_hp_m32n32:
+    i4_hp_m32n32_accumulate
     flw ft0,0(a5)
     flw ft1,4(a5)
     vpack.vv v8,v16,v17,1
@@ -1231,4 +1235,18 @@ i4_hp_m32n32:
     add a0,a0,a7
     ret
 .size i4_hp_m32n32,.-i4_hp_m32n32
+
+/* a3: contiguous FP16 [M/8][N/8][8][8], before applying sa; a4: sb. */
+.hidden i4_hp_m32n32_f16_tiles
+.globl i4_hp_m32n32_f16_tiles
+.type i4_hp_m32n32_f16_tiles,@function
+.p2align 6
+i4_hp_m32n32_f16_tiles:
+    mv a6,a4
+    i4_hp_m32n32_accumulate
+    vs8r.v v16,(a3)
+    addi a3,a3,1024
+    vs8r.v v24,(a3)
+    ret
+.size i4_hp_m32n32_f16_tiles,.-i4_hp_m32n32_f16_tiles
 .section .note.GNU-stack,"",@progbits

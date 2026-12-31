@@ -5981,6 +5981,80 @@ template void forward_repeat_dim1<int32_t>(ggml::spacemit::context & ctx, ggml_t
 template void forward_repeat_dim1<int16_t>(ggml::spacemit::context & ctx, ggml_tensor * op);
 template void forward_get_rows<int32_t>(ggml::spacemit::context & ctx, ggml_tensor * op);
 template void forward_get_rows<int16_t>(ggml::spacemit::context & ctx, ggml_tensor * op);
+
+void rms_norm_head128_tcm_f32(const float * src, const float * gamma, float eps,
+                             float * dst, size_t dst_stride, size_t src_stride) {
+    constexpr size_t width = 128;
+    const auto weights = __riscv_vle32_v_f32m4(gamma, width);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    // Match the four-row path in forward_rms_norm_mul_f32.
+    for (size_t i = 0; i < 32; i += 4) {
+        const float * xa = src + (i + 0) * src_stride;
+        const float * xb = src + (i + 1) * src_stride;
+        const float * xc = src + (i + 2) * src_stride;
+        const float * xd = src + (i + 3) * src_stride;
+        const auto va = __riscv_vle32_v_f32m4(xa, width);
+        const auto vb = __riscv_vle32_v_f32m4(xb, width);
+        const auto vc = __riscv_vle32_v_f32m4(xc, width);
+        const auto vd = __riscv_vle32_v_f32m4(xd, width);
+        const auto sa = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(va, va, width), zero, width);
+        const auto sb = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(vb, vb, width), zero, width);
+        const auto sc = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(vc, vc, width), zero, width);
+        const auto sd = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(vd, vd, width), zero, width);
+        const float fa = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sa) / width + eps);
+        const float fb = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sb) / width + eps);
+        const float fc = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sc) / width + eps);
+        const float fd = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sd) / width + eps);
+        __riscv_vse32_v_f32m4(dst + (i + 0) * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(va, fa, width), weights, width), width);
+        __riscv_vse32_v_f32m4(dst + (i + 1) * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vb, fb, width), weights, width), width);
+        __riscv_vse32_v_f32m4(dst + (i + 2) * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vc, fc, width), weights, width), width);
+        __riscv_vse32_v_f32m4(dst + (i + 3) * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vd, fd, width), weights, width), width);
+    }
+}
+
+static inline vfloat32m4_t i4_load_head_row(const _Float16 * row, vuint16mf2_t offsets, float scale) {
+    const auto words = __riscv_vluxei16_v_u64m2(reinterpret_cast<const uint64_t *>(row), offsets, 32);
+    const auto halves = __riscv_vreinterpret_v_u16m2_f16m2(__riscv_vreinterpret_v_u64m2_u16m2(words));
+    return __riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(halves, 128), scale, 128);
+}
+
+bool rms_norm_head128_tcm_f16(const _Float16 * src, const float * scales, const float * gamma, float eps,
+                              float * dst, size_t dst_stride) {
+    // Two 64-bit words per row of an 8x8 tile. Four N32 panels per head, each with 4x4 tiles.
+    alignas(64) static constexpr uint16_t byte_offsets[32] = {
+           0,    8,  128,  136,  256,  264,  384,  392,
+        2048, 2056, 2176, 2184, 2304, 2312, 2432, 2440,
+        4096, 4104, 4224, 4232, 4352, 4360, 4480, 4488,
+        6144, 6152, 6272, 6280, 6400, 6408, 6528, 6536,
+    };
+    const auto offsets = __riscv_vle16_v_u16mf2(byte_offsets, 32);
+    const auto weights = __riscv_vle32_v_f32m4(gamma, 128);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (size_t i = 0; i < 32; i += 2) {
+        const auto * row = src + (i / 8) * 256 + (i % 8) * 8;
+        const auto va = i4_load_head_row(row,     offsets, scales[i]);
+        const auto vb = i4_load_head_row(row + 8, offsets, scales[i + 1]);
+        const auto sa = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(va, va, 128), zero, 128);
+        const auto sb = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(vb, vb, 128), zero, 128);
+        const float a = __riscv_vfmv_f_s_f32m1_f32(sa);
+        const float b = __riscv_vfmv_f_s_f32m1_f32(sb);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            return false;
+        }
+        const float fa = 1.0f / sqrtf(a / 128 + eps);
+        const float fb = 1.0f / sqrtf(b / 128 + eps);
+        __riscv_vse32_v_f32m4(dst + i * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(va, fa, 128), weights, 128), 128);
+        __riscv_vse32_v_f32m4(dst + (i + 1) * dst_stride,
+                              __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(vb, fb, 128), weights, 128), 128);
+    }
+    return true;
+}
+
 // Ported from ggml-cpu/spacemit (linpengt/qwen35-opt).
 // y = rms_norm(x) * w, fused (the RMS_NORM + MUL pair that ggml_cpu_try_fuse_ops would otherwise run as a
 // scalar loop). One pass for the sum of squares, one for y = x * s * w. Rows of at most vlmax(e32m4) elements are

@@ -429,6 +429,10 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst);
 void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * first, ggml_tensor * dst);
 void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
                            ggml_tensor * gate, ggml_tensor * dst);
+void rms_norm_head128_tcm_f32(const float * src, const float * gamma, float eps, float * dst, size_t dst_stride,
+                              size_t src_stride = 128);
+bool rms_norm_head128_tcm_f16(const _Float16 * src, const float * scales, const float * gamma, float eps,
+                              float * dst, size_t dst_stride);
 // RMS_NORM followed by MUL with a weight row, written to the MUL's dst
 void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
 

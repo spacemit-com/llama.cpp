@@ -189,10 +189,38 @@ static inline void copy_panel(int8_t * dst, const int8_t * src, size_t bytes) {
     }
 }
 
+static size_t repair_i4_head(const _Float16 * tiles, const float * sa, const float * x, size_t activation_stride,
+                             gemm_weight_view weight, size_t weight_stride, size_t n, size_t k,
+                             float * dst, size_t stride, const float * gamma, float eps) {
+    size_t repaired = 0;
+    for (size_t j = 0; j < 4; ++j) {
+        auto * out = dst + j * 32;
+        bool repair = false;
+        for (size_t r = 0; r < 32; ++r) {
+            for (size_t c = 0; c < 32; ++c) {
+                const size_t index = ((r / 8) * 4 + c / 8) * 64 + (r % 8) * 8 + c % 8;
+                const float value = float(tiles[j * 1024 + index]) * sa[r];
+                out[r * stride + c] = value;
+                repair |= !std::isfinite(value);
+            }
+        }
+        if (repair) {
+            const auto * blocks = resident::enabled() ? resident::restore(resident::panel(weight.data(), n + j, k / 32), k / 32) :
+                                  weight.tile_ptr_strided(n + j, 0, weight_stride);
+            gemm_q40_reference(x, activation_stride, blocks, k, out, stride, true);
+            ++repaired;
+        }
+    }
+    rvv::rms_norm_head128_tcm_f32(dst, gamma, eps, dst, stride, stride);
+    return repaired;
+}
+
 static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation_stride,
                               gemm_weight_view weight, size_t weight_stride,
                               gemm_output_view output, size_t output_stride,
-                              gemm_shape shape, gemm_context & ctx) {
+                              gemm_shape shape, gemm_context & ctx, const float * gamma = nullptr, float eps = 0.0f) {
+    constexpr size_t head_tiles = 4;
+    constexpr size_t head_width = head_tiles * 32;
     const size_t k = shape.k;
     const size_t mt = shape.m / 32;
     const size_t nt = shape.n / 32;
@@ -203,7 +231,13 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     }
     const size_t panel_bytes = 20 * k;
     const size_t tile_bytes = 32 * (k + sizeof(float));
-    if (ctx.tcm.size < panel_bytes + tile_bytes) {
+    static const bool tiled_rms = [] {
+        const char * mode = std::getenv("GGML_SPACEMIT_I4_RMS_TCM");
+        return mode && std::strcmp(mode, "fp16") == 0;
+    }();
+    const bool f16_tiles = gamma && tiled_rms;
+    const size_t c_tile_bytes = gamma ? 32 * head_width * (f16_tiles ? sizeof(_Float16) : sizeof(float)) : 0;
+    if ((gamma && nt % head_tiles) || ctx.tcm.size < panel_bytes + tile_bytes + c_tile_bytes) {
         return false;
     }
     const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
@@ -212,7 +246,7 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
         --groups;
     }
     const bool ready_b = resident::enabled();
-    const size_t local_capacity = (ctx.tcm.size - panel_bytes) / tile_bytes;
+    const size_t local_capacity = (ctx.tcm.size - panel_bytes) / (tile_bytes + c_tile_bytes);
     const size_t lanes = ctx.nth / groups;
     static const bool share_a = [] {
         const char * value = std::getenv("GGML_SPACEMIT_I4_SHARE_A");
@@ -226,9 +260,12 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
         std::atomic<size_t> ready[2] = {{0}, {0}};
     };
     const size_t state_offset = (ctx.tcm.size - sizeof(pair_state)) & ~(alignof(pair_state) - 1);
-    const size_t dual_capacity = state_offset > 2 * panel_bytes ? (state_offset - 2 * panel_bytes) / tile_bytes : 0;
+    const size_t dual_capacity = state_offset > 2 * panel_bytes ?
+                                (state_offset - 2 * panel_bytes) / (tile_bytes + c_tile_bytes) : 0;
     const size_t group_tiles = mt / groups;
-    const bool balanced = ctx.nth == 8 && mt % groups == 0 && nt % lanes == 0 && nt >= lanes;
+    const size_t n_step = gamma ? head_tiles : 1;
+    const size_t n_units = nt / n_step;
+    const bool balanced = ctx.nth == 8 && mt % groups == 0 && n_units % lanes == 0 && n_units >= lanes;
     auto ** bases = reinterpret_cast<int8_t **>(balanced && (share_a || share_b) ?
         aligned_workspace(ctx, ctx.nth, sizeof(int8_t *)) : nullptr);
     const bool use_a = bases && share_a && shape.m <= 512 && lanes >= 2 && lanes % 2 == 0 && group_tiles >= 2;
@@ -242,14 +279,24 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     const size_t capacity = use_b ? dual_capacity : local_capacity;
     const size_t m_first = mt * group / groups;
     const size_t m_last = mt * (group + 1) / groups;
-    const size_t n_first = nt * lane / lanes;
-    const size_t n_last = nt * (lane + 1) / lanes;
+    const size_t n_first = n_units * lane / lanes * n_step;
+    const size_t n_last = n_units * (lane + 1) / lanes * n_step;
     if (n_first == n_last) {
         return true;
     }
     auto * b = ctx.tcm.data.data();
     auto * a = b + (use_b ? 2 : 1) * panel_bytes;
-    auto * sa = reinterpret_cast<float *>(a + capacity * 32 * k);
+    const size_t a_bytes = 32 * k;
+    const size_t base_capacity = ((use_b ? state_offset : ctx.tcm.size) - (use_b ? 2 : 1) * panel_bytes) / tile_bytes;
+    const bool layout_unchanged = !gamma || (balanced && group_tiles <= capacity &&
+        (base_capacity - group_tiles) * a_bytes >= group_tiles * c_tile_bytes);
+    const size_t scale_capacity = layout_unchanged ? base_capacity : capacity;
+    auto * sa = reinterpret_cast<float *>(a + scale_capacity * a_bytes);
+    // When the entire M group fits, use the free space between its A tiles and the original scale array.
+    auto * scratch = gamma ? (layout_unchanged ? a + group_tiles * a_bytes :
+                              reinterpret_cast<int8_t *>(sa + capacity * 32)) : nullptr;
+    auto * c = reinterpret_cast<float *>(scratch);
+    auto * tiles = reinterpret_cast<_Float16 *>(scratch);
     int8_t * sibling = nullptr;
     pair_state * self = nullptr;
     const pair_state * peer = nullptr;
@@ -265,9 +312,9 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
         }
     }
     const auto * sibling_a = use_a ? sibling + panel_bytes : nullptr;
-    const auto * sibling_sa = use_a ? reinterpret_cast<const float *>(sibling_a + capacity * 32 * k) : nullptr;
+    const auto * sibling_sa = use_a ? reinterpret_cast<const float *>(sibling_a + scale_capacity * a_bytes) : nullptr;
     // With a fixed M split, one round leaves every local A tile and scale intact beyond the node barrier.
-    if (balanced && !use_a && group_tiles <= capacity) {
+    if (balanced && !use_a && group_tiles <= capacity && layout_unchanged) {
         ctx.retain_a = use_b ? a_pack::INT4_PAIRED_B : a_pack::INT4;
     }
     const bool hit = ctx.retain_a != a_pack::NONE && ctx.reuse_a == ctx.retain_a;
@@ -305,14 +352,46 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
             for (size_t i = 0; i < count; ++i) {
                 const bool remote_a = use_a && i % 2 != side;
                 const auto * ai = (remote_a ? sibling_a : a) + i * 32 * k;
+                if (f16_tiles) {
+                    auto * tile = tiles + i * 32 * head_width + (n % head_tiles) * 32 * 32;
+                    if (packed) {
+                        const prefill_phase_timer timer(phase, phase.g, phase.gc);
+                        ime2::i4_hp_m32n32_f16_tiles(ai, panel, k / 32, tile, sb);
+                    } else {
+                        // Mark the entire N32 panel for FP32 repair before normalization.
+                        std::memset(tile, 0xff, 32 * 32 * sizeof(_Float16));
+                    }
+                    continue;
+                }
                 const auto * sai = (remote_a ? sibling_sa : sa) + i * 32;
-                auto * tile = output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
+                auto * tile = gamma ? c + i * 32 * head_width + (n % head_tiles) * 32 :
+                             output.tile_ptr_strided((m + i) * 32, n * 32, output_stride);
+                const size_t stride = gamma ? head_width : output_stride;
                 if (!packed || (prefill_phase_timer(phase, phase.g, phase.gc), ime2::i4_hp_m32n32(ai, panel, k / 32,
-                                        tile, output_stride * sizeof(float), sai, sb))) {
+                                        tile, stride * sizeof(float), sai, sb))) {
                     const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
                     const auto * blocks = ready_b ? resident::restore(panel, k / 32) : weight.tile_ptr_strided(n, 0, weight_stride);
-                    gemm_q40_reference(x, activation_stride, blocks, k, tile, output_stride, packed);
+                    gemm_q40_reference(x, activation_stride, blocks, k, tile, stride, packed);
                     ++fallback_tiles;
+                }
+            }
+        };
+        const auto normalize = [&](size_t n) {
+            if (!gamma || n % head_tiles != head_tiles - 1) {
+                return;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                auto * dst = output.tile_ptr_strided((m + i) * 32, (n + 1 - head_tiles) * 32, output_stride);
+                if (!f16_tiles) {
+                    rvv::rms_norm_head128_tcm_f32(c + i * 32 * head_width, gamma, eps, dst, output_stride);
+                    continue;
+                }
+                const auto * head = tiles + i * 32 * head_width;
+                const auto * scales = (use_a && i % 2 != side ? sibling_sa : sa) + i * 32;
+                if (!rvv::rms_norm_head128_tcm_f16(head, scales, gamma, eps, dst, output_stride)) {
+                    const auto * x = activation.tile_ptr_strided((m + i) * 32, 0, activation_stride);
+                    fallback_tiles += repair_i4_head(head, scales, x, activation_stride, weight, weight_stride,
+                                                     n + 1 - head_tiles, k, dst, output_stride, gamma, eps);
                 }
             }
         };
@@ -334,11 +413,13 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
                     } while (ready < ready_min);
                 }
                 compute(n + 1 - side, sibling + offset, (ready & 1) != 0);
+                normalize(n + 1);
                 ++shared_b_panels;
             }
         } else {
             for (size_t n = n_first; n < n_last; ++n) {
                 compute(n, b, pack(n, b));
+                normalize(n);
             }
         }
         if (use_a && m + count < m_last) {
@@ -362,6 +443,18 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
                      (unsigned long long) wait_ns, wait_calls, fallback_tiles, int(hit));
     }
     return true;
+}
+
+bool gemm_int4_rms(gemm_activation_view activation, size_t activation_stride, gemm_weight_view weight,
+                  gemm_output_view output, size_t output_stride, gemm_shape shape, gemm_context & ctx,
+                  const float * gamma, float eps) {
+    // The standalone RMSNorm uses a different reduction for each worker's last 1-3 rows.
+    const size_t rows = shape.m * (shape.n / 128);
+    if (!ctx.nth || rows % (size_t(ctx.nth) * 4) != 0) {
+        return false;
+    }
+    return gemm_int4_prefill(activation, activation_stride, weight, shape.k / 32, output, output_stride,
+                             shape, ctx, gamma, eps);
 }
 
 bool gemm_int4_swiglu(gemm_activation_view activation, size_t activation_stride,

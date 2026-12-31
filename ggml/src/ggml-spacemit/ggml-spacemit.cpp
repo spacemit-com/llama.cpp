@@ -705,6 +705,58 @@ static int add_streams_end(const ggml_cgraph * graph, int start) {
     return i;
 }
 
+static int i4_mul_mat_rms_end(const ggml_cgraph * graph, int i, int next_idx) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_I4_RMS_TCM");
+        const char * int4 = std::getenv("GGML_SPACEMIT_INT4_PREFILL");
+        return int4 && std::strcmp(int4, "1") == 0 && (!value || std::strcmp(value, "0") != 0);
+    }();
+    if (!enabled || !global_spine_env_info.use_ime2 || graph->uid == 0 || next_idx < 0) {
+        return -1;
+    }
+    const auto * mm = graph->nodes[i];
+    const auto * rms = graph->nodes[next_idx];
+    if (mm->op != GGML_OP_MUL_MAT || rms->op != GGML_OP_RMS_NORM || rms->ne[0] != 128 ||
+        mm->type != GGML_TYPE_F32 || mm->src[0]->type != GGML_TYPE_Q4_0 ||
+        mm->src[1]->ne[1] < 32 || mm->src[1]->ne[1] % 32 || !ggml_is_matrix(mm) ||
+        !ggml_is_contiguous(mm) || !ggml_node_has_n_uses(graph, i, 1)) {
+        return -1;
+    }
+    const auto * view = rms->src[0];
+    if (view->op != GGML_OP_RESHAPE || view->view_src != mm || view->view_offs != 0 || view->src[0] != mm ||
+        view->ne[1] != mm->ne[0] / 128 || view->ne[2] != mm->ne[1] || view->ne[3] != 1 ||
+        mm->ne[0] % 128 || !ggml_is_contiguous(view) || (view->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    const int end = next_compute_index(graph, next_idx);
+    const int idxs[] = { next_idx, end };
+    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    if (end < 0 || !ggml_can_fuse_ext(graph, idxs, ops, 2)) {
+        return -1;
+    }
+    const auto * mul = graph->nodes[end];
+    if (!rms_norm_mul_fusable(rms, mul) || !ggml_is_contiguous(mul)) {
+        return -1;
+    }
+    const auto * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    if (!ggml_is_vector(w) || !ggml_is_contiguous(w) || tensor_data_overlaps(mul, w) ||
+        tensor_data_overlaps(mul, mm->src[0]) || tensor_data_overlaps(mul, mm->src[1])) {
+        return -1;
+    }
+    for (int j = i + 1; j < graph->n_nodes; ++j) {
+        const auto * t = graph->nodes[j];
+        if (t != view && t->view_src == mm) {
+            return -1;
+        }
+        for (const auto * src : t->src) {
+            if (src == view && t != rms) {
+                return -1;
+            }
+        }
+    }
+    return end;
+}
+
 static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * n = graph->nodes[i];
 
@@ -783,6 +835,15 @@ static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacem
             }
             nodes.push_back(std::move(node));
             i = next_idx;
+            return true;
+        }
+    }
+
+    if (n->op == GGML_OP_MUL_MAT) {
+        const int end = i4_mul_mat_rms_end(graph, i, next_idx);
+        if (end >= 0) {
+            nodes.emplace_back(n, std::vector<ggml_tensor *>{next_node, graph->nodes[end]}, SPACEMIT_OP_I4_MUL_MAT_RMS);
+            i = end;
             return true;
         }
     }
