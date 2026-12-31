@@ -6439,44 +6439,6 @@ void gemm_kernel_f16f16f32_m16_vfwmadot(size_t           gemm_k,
                                                  count_m, count_n, ldc, accumulate);
 }
 
-void fa_pack_sparse_k_256(_Float16 * dst, const char * keys, size_t row_bytes, const uint16_t * ids, int64_t count) {
-    constexpr int64_t width = 256;
-    constexpr int64_t tile  = 64;
-    int64_t j = 0;
-    for (; j + 4 <= count; j += 4) {
-        const char * k0  = keys + ids[j + 0] * row_bytes;
-        const char * k1  = keys + ids[j + 1] * row_bytes;
-        const char * k2  = keys + ids[j + 2] * row_bytes;
-        const char * k3  = keys + ids[j + 3] * row_bytes;
-        _Float16 *   out = dst + j;
-        asm volatile(
-            "vsetvli         t0, zero, e16, m2, ta, ma  \n\t"
-            "vl2r.v          v0, (%[k0])                \n\t"
-            "addi            %[k0], %[k0], 256          \n\t"
-            "vl2r.v          v2, (%[k1])                \n\t"
-            "addi            %[k1], %[k1], 256          \n\t"
-            "vl2r.v          v4, (%[k2])                \n\t"
-            "addi            %[k2], %[k2], 256          \n\t"
-            "vl2r.v          v6, (%[k3])                \n\t"
-            "addi            %[k3], %[k3], 256          \n\t"
-            "vl2r.v          v8, (%[k0])                \n\t"
-            "vl2r.v          v10, (%[k1])               \n\t"
-            "vl2r.v          v12, (%[k2])               \n\t"
-            "vl2r.v          v14, (%[k3])               \n\t"
-            "vssseg4e16.v    v0, (%[out]), %[stride]    \n\t"
-            "add             %[out], %[out], %[step]    \n\t"
-            "vssseg4e16.v    v8, (%[out]), %[stride]    \n\t"
-            : [out] "+&r"(out), [k0] "+&r"(k0), [k1] "+&r"(k1), [k2] "+&r"(k2), [k3] "+&r"(k3)
-            : [stride] "r"(tile * sizeof(_Float16)), [step] "r"(128 * tile * sizeof(_Float16))
-            : "t0", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
-    }
-    for (; j < count; ++j) {
-        const auto * k = reinterpret_cast<const _Float16 *>(keys + ids[j] * row_bytes);
-        __riscv_vsse16_v_f16m4(dst + j, tile * sizeof(_Float16), __riscv_vle16_v_f16m4(k, width), width);
-    }
-}
-
 // Decode QK: A is [K/8][8][8], B is [K/8][32][8].
 // Only the eight useful query heads are evaluated. Paired K8 panels keep
 // the same ascending depth order as the M16 kernel, without unused rows.

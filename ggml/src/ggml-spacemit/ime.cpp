@@ -2591,8 +2591,18 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
                                 0;
         if (n_split > 0) {
             float * partials = (float *) ctx.workspace;
+            const spacemit_kernels::rvv::fa_decode_ops * ops = nullptr;
+#if defined(RISCV64_SPACEMIT_IME2)
+            static constexpr spacemit_kernels::rvv::fa_decode_ops packed = {
+                spacemit_kernels::ime2::fa_pack_f16_k8,
+                spacemit_kernels::ime2::fa_qk_f16f16f32_m8n32,
+            };
+            if (vlenb == 128 && global_spine_env_info.use_ime2) {
+                ops = &packed;
+            }
+#endif
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(
-                ctx, dst, n_split, partials, ctx.shared.data, ctx.shared.size);
+                ctx, dst, n_split, partials, ctx.shared.data, ctx.shared.size, ops);
             ctx.sync();
             spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_reduce_vlen1024_vf16(ctx, dst, n_split, partials);
             return true;

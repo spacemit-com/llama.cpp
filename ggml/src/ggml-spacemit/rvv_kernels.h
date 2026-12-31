@@ -381,6 +381,11 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(ggml::spacemit::context 
                                                         int                       ir0,
                                                         int                       ir1);
 
+struct fa_decode_ops {
+    void (*pack_f16_k8)(_Float16 * dst, const char * src, size_t row_bytes, int rows, int depth, int panel_rows);
+    void (*qk_m8n32)(size_t depth, const _Float16 * b, const _Float16 * a, float * out, size_t ldc);
+};
+
 // split-KV decode: returns KV chunks per KV head when applicable, else 0
 int  flash_attn_ext_f16_split_kv_chunks_vlen1024_vf16(const ggml_tensor * dst, int nth);
 void forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(ggml::spacemit::context & ctx,
@@ -388,7 +393,8 @@ void forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(ggml::spacemit::c
                                                                int                         n_chunks,
                                                                float *                     partials,
                                                                void *                      tcm_buffer,
-                                                               size_t                      tcm_buffer_size);
+                                                               size_t                      tcm_buffer_size,
+                                                               const fa_decode_ops *       ops);
 void forward_flash_attn_ext_f16_split_kv_reduce_vlen1024_vf16(ggml::spacemit::context & ctx,
                                                               ggml_tensor *               dst,
                                                               int                         n_chunks,

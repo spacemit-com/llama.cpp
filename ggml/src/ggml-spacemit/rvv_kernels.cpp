@@ -1,6 +1,4 @@
 #include "rvv_kernels.h"
-#include "ime_kernels.h"
-#include "spacemit-env.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1036,7 +1034,8 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                                                                   float **            partial         = nullptr,
                                                                   int64_t             n_mask_rows     = 1,
                                                                   size_t              mask_row_stride = 0,
-                                                                  spacemit_fa_decode_kernel kernel = spacemit_fa_decode_kernel::generic) {
+                                                                  spacemit_fa_decode_kernel kernel = spacemit_fa_decode_kernel::generic,
+                                                                  const fa_decode_ops * ops = nullptr) {
     // QLEN rows share K/V; groups of 4 rows are computed from the packed K/V tile in TCM.
     // Rows may come from n_mask_rows query tokens (QLEN / n_mask_rows consecutive rows per token), each with
     // its own mask row at mp + m * mask_row_stride bytes; a KV position is packed if any token can see it.
@@ -1092,16 +1091,15 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
     bool decode_m8 = false;
     char * k_stage = nullptr;
     size_t k_stage_bytes = 0;
-#if defined(RISCV64_SPACEMIT_IME2)
     if constexpr (QLEN == 8) {
         const uintptr_t scratch_end = reinterpret_cast<uintptr_t>(tcm_buffer) + tcm_buffer_size;
-        decode_m8 = kernel != spacemit_fa_decode_kernel::generic && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+        decode_m8 = ops && kernel != spacemit_fa_decode_kernel::generic &&
                     partial && n_mask_rows == 1 && DK == DV && (DK == 256 || DK == 512) &&
                     ic_tile_step == 64 && q_m8_addr <= scratch_end &&
                     8 * DK * sizeof(_Float16) <= scratch_end - q_m8_addr;
         if (decode_m8) {
-            ime2::fa_pack_f16_k8(reinterpret_cast<_Float16 *>(q_m8_addr), (const char *) qv_buffer,
-                           DK * sizeof(_Float16), 8, DK, 8);
+            ops->pack_f16_k8(reinterpret_cast<_Float16 *>(q_m8_addr), (const char *) qv_buffer,
+                             DK * sizeof(_Float16), 8, DK, 8);
             const uintptr_t stage_addr = align_up(q_m8_addr + 8 * DK * sizeof(_Float16), 128);
             const size_t row_bytes = DK * sizeof(_Float16);
             // Preserve the physical span, including interleaved KV heads.
@@ -1112,7 +1110,6 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
             }
         }
     }
-#endif
 
     if (ic_tile_step >= 8) {
         float *    kq_tile_buffer = reinterpret_cast<float *>(kq_tile_addr);
@@ -1167,17 +1164,14 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                         }
                     }
                     if (all_visible) {
-#if defined(RISCV64_SPACEMIT_IME2)
                         if (decode_m8) {
                             const char * tile_src = k_data_row + ic * nbk1;
                             if (k_stage) {
                                 memcpy(k_stage, tile_src, k_stage_bytes);
                                 tile_src = k_stage;
                             }
-                            ime2::fa_pack_f16_k8(k_tile_pack, tile_src, nbk1, ic_tile_step, DK, 32);
-                        } else
-#endif
-                        {
+                            ops->pack_f16_k8(k_tile_pack, tile_src, nbk1, ic_tile_step, DK, 32);
+                        } else {
                             rvv_transposed_s16_mn_to_nm((int8_t *) k_tile_pack, k_tile_byte_stride,
                                                        (int8_t *) k_data_row + ic * nbk1, nbk1, ic_tile_step, DK);
                         }
@@ -1212,7 +1206,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                 const _Float16 * k_data = (const _Float16 *) (k_data_row + ic * nbk1);
                 const _Float16 * v_data = (const _Float16 *) (v_data_row + ic * nbv1);
 
-                if (QLEN == 8 && DK == 256 && DV == 256 && ic_tile_step == 64 && __riscv_vlenb() == 128) {
+                if (__riscv_vlenb() == 128 && QLEN == 8 && DK == 256 && DV == 256 && ic_tile_step == 64) {
                     const auto key = __riscv_vle16_v_f16m4(k_data, 256);
                     const auto val = __riscv_vle16_v_f16m4(v_data, 256);
                     __riscv_vsse16_v_f16m4(k_tile_pack + ic_step, k_tile_byte_stride, key, 256);
@@ -1239,10 +1233,9 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
             if (ic_step > 0 && (ic_step == ic_tile_step || ic == (nek1 - 1))) {
                 const size_t qk_vl = __riscv_vsetvl_e16m1(ic_step);
                 bool qk8 = false;
-#if defined(RISCV64_SPACEMIT_IME2)
                 if (decode_m8 && packed_tile) {
                     for (int64_t tk = 0; tk < ic_step; tk += 32) {
-                        spacemit_kernels::ime2::fa_qk_f16f16f32_m8n32(
+                        ops->qk_m8n32(
                             DK, k_tile_pack + tk * DK, reinterpret_cast<const _Float16 *>(q_m8_addr),
                             kq_tile_buffer + tk, ic_tile_step);
                     }
@@ -1251,7 +1244,6 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                     }
                     qk8 = true;
                 }
-#endif
                 if constexpr (QLEN == 8) {
                     if (!qk8 && kernel != spacemit_fa_decode_kernel::generic && partial && n_mask_rows == 1 &&
                         (DK == 256 || DK == 512) && ic_step <= 64) {
@@ -1913,7 +1905,43 @@ int flash_attn_ext_f16_split_kv_chunks_vlen1024_vf16(const ggml_tensor * dst, in
     return (int) n_chunks;
 }
 
-#if defined(RISCV64_SPACEMIT_IME2)
+static void fa_pack_sparse_k_256(_Float16 * dst, const char * keys, size_t row_bytes, const uint16_t * ids, int64_t count) {
+    constexpr int64_t width = 256;
+    constexpr int64_t tile  = 64;
+    int64_t j = 0;
+    for (; j + 4 <= count; j += 4) {
+        const char * k0  = keys + ids[j + 0] * row_bytes;
+        const char * k1  = keys + ids[j + 1] * row_bytes;
+        const char * k2  = keys + ids[j + 2] * row_bytes;
+        const char * k3  = keys + ids[j + 3] * row_bytes;
+        _Float16 *   out = dst + j;
+        asm volatile(
+            "vsetvli         t0, zero, e16, m2, ta, ma  \n\t"
+            "vl2r.v          v0, (%[k0])                \n\t"
+            "addi            %[k0], %[k0], 256          \n\t"
+            "vl2r.v          v2, (%[k1])                \n\t"
+            "addi            %[k1], %[k1], 256          \n\t"
+            "vl2r.v          v4, (%[k2])                \n\t"
+            "addi            %[k2], %[k2], 256          \n\t"
+            "vl2r.v          v6, (%[k3])                \n\t"
+            "addi            %[k3], %[k3], 256          \n\t"
+            "vl2r.v          v8, (%[k0])                \n\t"
+            "vl2r.v          v10, (%[k1])               \n\t"
+            "vl2r.v          v12, (%[k2])               \n\t"
+            "vl2r.v          v14, (%[k3])               \n\t"
+            "vssseg4e16.v    v0, (%[out]), %[stride]    \n\t"
+            "add             %[out], %[out], %[step]    \n\t"
+            "vssseg4e16.v    v8, (%[out]), %[stride]    \n\t"
+            : [out] "+&r"(out), [k0] "+&r"(k0), [k1] "+&r"(k1), [k2] "+&r"(k2), [k3] "+&r"(k3)
+            : [stride] "r"(tile * sizeof(_Float16)), [step] "r"(128 * tile * sizeof(_Float16))
+            : "t0", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
+    }
+    for (; j < count; ++j) {
+        const auto * k = reinterpret_cast<const _Float16 *>(keys + ids[j] * row_bytes);
+        __riscv_vsse16_v_f16m4(dst + j, tile * sizeof(_Float16), __riscv_vle16_v_f16m4(k, width), width);
+    }
+}
 
 static inline void fa_sparse_pv_128(_Float16 * acc, const _Float16 * prob, const char * v, size_t stride,
                                     const uint16_t * ids, int count, int offset, int width) {
@@ -2041,7 +2069,7 @@ static __attribute__((noinline)) void fa_sparse_qk_4x64(
 }
 
 static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * dst, float * partials, void * scratch,
-                             float scale, float logit_softcap) {
+                             float scale, float logit_softcap, const fa_decode_ops & ops) {
     using namespace detail;
     const auto *      q                   = dst->src[0];
     const auto *      k                   = dst->src[1];
@@ -2119,18 +2147,18 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
             float * out = shared + t * heads * tile;
             if (count == tile && ix[tile - 1] == ix[0] + tile - 1) {
                 if (!packed) {
-                    ime2::fa_pack_f16_k8(qp, reinterpret_cast<const char *>(q16), width * sizeof(_Float16), heads, width, 8);
+                    ops.pack_f16_k8(qp, reinterpret_cast<const char *>(q16), width * sizeof(_Float16), heads, width, 8);
                     packed = true;
                 }
-                ime2::fa_pack_f16_k8(kv, kd + ix[0] * k->nb[1], k->nb[1], tile, width, 32);
+                ops.pack_f16_k8(kv, kd + ix[0] * k->nb[1], k->nb[1], tile, width, 32);
                 for (int64_t j = 0; j < tile; j += 32) {
-                    ime2::fa_qk_f16f16f32_m8n32(width, kv + j * width, qp, out + j, tile);
+                    ops.qk_m8n32(width, kv + j * width, qp, out + j, tile);
                 }
                 for (int j = 0; j < heads; ++j) {
                     rvv_scale_f32(out + j * tile, scale, tile);
                 }
             } else {
-                ime2::fa_pack_sparse_k_256(kv, kd, k->nb[1], ix, count);
+                fa_pack_sparse_k_256(kv, kd, k->nb[1], ix, count);
                 for (int j = 0; j < heads; j += 4) {
                     fa_sparse_qk_4x64(q32 + j * width, kv, out + j * tile, scale, count);
                 }
@@ -2228,14 +2256,14 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
     }
     return true;
 }
-#endif
 
 void forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(ggml::spacemit::context & ctx,
                                                                ggml_tensor *               dst,
                                                                int                         n_chunks,
                                                                float *                     partials,
                                                                void *                      tcm_buffer,
-                                                               size_t                      tcm_buffer_size) {
+                                                               size_t                      tcm_buffer_size,
+                                                               const fa_decode_ops *       ops) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * v    = dst->src[2];
@@ -2258,15 +2286,13 @@ void forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(ggml::spacemit::c
 
     const int64_t chunk  = (n_kv + n_chunks - 1) / n_chunks;
 
-#if defined(RISCV64_SPACEMIT_IME2)
-    if (kernel == spacemit_fa_decode_kernel::packed_pv8 && n_chunks == 4 && nq == 1 && ctx.nth == 8 &&
-        mask && mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(ggml_fp16_t) && mask->ne[0] >= n_kv &&
-        n_kv >= 2048 && n_kv <= 16384 && tcm_buffer && tcm_buffer_size >= 96 * 1024 && __riscv_vlenb() == 128 &&
-        ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
-        fa_decode_sparse(ctx, dst, partials, tcm_buffer, scale, logit_softcap)) {
+    if (__riscv_vlenb() == 128 && ops && kernel == spacemit_fa_decode_kernel::packed_pv8 &&
+        n_chunks == 4 && nq == 1 && ctx.nth == 8 && mask && mask->type == GGML_TYPE_F16 &&
+        mask->nb[0] == sizeof(ggml_fp16_t) && mask->ne[0] >= n_kv && n_kv >= 2048 && n_kv <= 16384 &&
+        tcm_buffer && tcm_buffer_size >= 96 * 1024 &&
+        fa_decode_sparse(ctx, dst, partials, tcm_buffer, scale, logit_softcap, *ops)) {
         return;
     }
-#endif
 
     std::array<float *, 32> pq;
     std::array<float *, 32> pr;
@@ -2308,7 +2334,7 @@ void forward_flash_attn_ext_f16_split_kv_partial_vlen1024_vf16(ggml::spacemit::c
     flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow<QL>(pq.data(), kd, vd, mp, unused.data(), unused.data(),     \
                                                               scale, logit_softcap, 1.0f, c1 - c0, k->nb[1],          \
                                                               v->nb[1], DV, DK, tcm_buffer, tcm_buffer_size, pr.data(), \
-                                                              n_mask_rows, mstride, kernel)
+                                                              n_mask_rows, mstride, kernel, ops)
             switch (prows) {
                 case 2: FA_SPLIT_MROW(2); break;
                 case 4: FA_SPLIT_MROW(4); break;
