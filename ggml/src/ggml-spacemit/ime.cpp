@@ -117,9 +117,12 @@ static bool spacemit_cont_transpose_supported(const ggml_tensor * op) {
 #if defined(RISCV64_SPACEMIT_IME2)
 namespace spacemit_kernels::kernel_entry::gemm {
 
-static bool int8_prefill_enabled() {
+static bool w8a8_prefill_enabled() {
     static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+        const char * value = std::getenv("GGML_SPACEMIT_W8A8_PREFILL");
+        if (!value) {
+            value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+        }
         return value && std::strcmp(value, "1") == 0;
     }();
     return enabled;
@@ -132,12 +135,12 @@ bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx)
         if (detail::use_small_m(problem.shape, problem.input.is_2d)) {
             return detail::execute_small_m(problem, ctx);
         }
-        if (int8_prefill_enabled() && gemm_dispatch<arch::IME2, compute_type::W8A8>(problem, ctx)) {
+        if (w8a8_prefill_enabled() && gemm_dispatch<arch::IME2, compute_type::W8A8>(problem, ctx)) {
             return true;
         }
         return gemm_dispatch<arch::IME2, compute_type::W16A16>(problem, ctx);
     } else if constexpr (std::is_same_v<B, q51_block>) {
-        if (!int8_prefill_enabled() && problem.shape.m && problem.shape.n) {
+        if (!w8a8_prefill_enabled() && problem.shape.m && problem.shape.n) {
             ctx.retain_a = false;
             return false;
         }
