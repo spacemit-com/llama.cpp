@@ -3811,7 +3811,9 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
     const int cr0 = dc * cols_ith;
     const int cr1 = MIN(cr0 + dc, nc);
 
-    if (nr > 1 && ne00 >= 128 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (nr > 1 && ne00 >= 128 && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         for (int64_t i = ir0; i < ir1; ++i) {
             auto * row = static_cast<char *>(dst->data) + i * nb1;
             memcpy1d(row, static_cast<const char *>(src0->data) + i * ne00 * sizeof(T), ne00 * sizeof(T));
@@ -3819,6 +3821,7 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
         }
         return;
     }
+#endif
 
     int64_t o[4] = { 0, 0, 0, 0 };
     o[dim]       = src0->ne[dim];
@@ -6517,8 +6520,10 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
     const int64_t c0 = dc * (int64_t) ctx.ith;
     const int64_t c1 = std::min(c0 + dc, ne1);
 
+#if defined(RISCV64_SPACEMIT_IME2)
     constexpr int64_t row_tile = 32;
-    if (col0 == 0 && ne00 > 0 && ne10 >= 64 && ne10 <= 512 && ne10 % 8 == 0 && ne1 >= 32 &&
+    if (col0 == 0 && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+        ne00 > 0 && ne10 >= 64 && ne10 <= 512 && ne10 % 8 == 0 && ne1 >= 32 &&
         ne2 == 1 && ne3 == 1 && ne0 == ne00 + ne10 && nb01 >= (size_t) ne00 * sizeof(float) &&
         nb10 >= (size_t) ne1 * sizeof(float) && nb10 % sizeof(float) == 0 && ggml_is_contiguous(op) &&
         ctx.shared.data && (size_t) ne0 <= ctx.shared.size / (row_tile * sizeof(uint32_t))) {
@@ -6553,6 +6558,7 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
         }
         return true;
     }
+#endif
 
     // The existing channel-vectorized copy scatters each token over many dst
     // cache lines. Instead transpose small channel/token tiles: a vector loads
