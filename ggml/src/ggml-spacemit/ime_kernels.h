@@ -217,12 +217,14 @@ auto reduce_kernel(in_type                        in,
                    int64_t n) -> decltype(detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n)) {
     detail::reduce_kernel(in, in_stride, out, out_stride, slice_count, m, n);
 }
+bool flash_attn_ext_f16_prepack_supported(const ggml_tensor * dst);
 size_t flash_attn_ext_f16_tiled_workspace_size(const ggml_tensor * dst, int nth);
 
 void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
                                           ggml_tensor *             dst,
                                           int                       ir0,
-                                          int                       ir1);
+                                          int                       ir1,
+                                          const spacemit_opnode *   stores);
 
 size_t gemm_i8i2k_k256(a_pack          ap,
                        size_t          blk_len,
