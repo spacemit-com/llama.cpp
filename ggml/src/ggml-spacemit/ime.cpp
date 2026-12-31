@@ -1242,8 +1242,6 @@ private:
         int64_t *          valid_matrix_row_counts = (int64_t *) (valid_act_count + 1);
         mmid_row_mapping * matrix_rows             = (mmid_row_mapping *) (valid_matrix_row_counts + n_as);
 
-        // One decode token has only eight routes. Read them directly and use the row-count
-        // scratch as a work counter. Missing or repeated experts retain the grouped path.
         if constexpr (q4k_tiles) {
             if (global_spine_env_info.use_ime2 && nth == 8 && n_as == 256 && n_ids == 8 && ne12 == 1 &&
                 ne13 == 1 && ids->ne[1] == 1 && __riscv_vlenb() == 128 &&
@@ -1357,8 +1355,7 @@ private:
             valid_act_count[0] = valid_act_count_t;
 
             if (local_tiles) {
-                // The global activation area is idle until the barrier. There is at most one
-                // three-int job per row, well within the reserved quantized row space.
+                // Each job occupies three int32_t slots in the quantized activation buffer.
                 constexpr int large_tile = 48;
                 auto * jobs = reinterpret_cast<int32_t *>(m4_quant);
                 int64_t count = 0;
@@ -1382,8 +1379,6 @@ private:
                         }
                     }
                 }
-                // Overlap long compute-heavy tiles with short bandwidth-heavy ones. Keep the last
-                // quarter of the small tiles for workers that finish early.
                 const int64_t span = large + (count - large) * 3 / 4;
                 int64_t next_large = 0;
                 int64_t next_small = large;
@@ -1442,7 +1437,6 @@ private:
             if (local_tiles) {
                 constexpr size_t tile_bytes = 384 * 1024;
                 const size_t b_stride = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
-                // The global M4 packing area is unused here. It can back a private tile if a worker lacks TCM.
                 GGML_ASSERT(m4_quant + nth * tile_bytes <= reinterpret_cast<uint8_t *>(m4_expert_offset));
                 auto * a = ctx.shared.data && ctx.shared.size >= tile_bytes ? static_cast<uint8_t *>(ctx.shared.data) :
                                                                              m4_quant + ith * tile_bytes;
@@ -1473,7 +1467,6 @@ private:
                     }
 
                     const size_t a_size = GGML_PAD(full * nbw1_m4 + (rows - full) * nbw1, spacemit_kernels::q8_hp_al_align);
-                    // Amortize conversion of each 32 x 8 zero-point block over the complete M4 groups.
                     const bool expanded = full >= 80;
                     constexpr size_t zp_per_col = INTER_SIZE / 32;
                     const size_t tile_stride = b_stride + (expanded ? zp_per_col * b_k_blks : 0);
@@ -1485,7 +1478,6 @@ private:
                     for (int64_t n = 0; n < ne01; n += cols) {
                         const auto * b = static_cast<const uint8_t *>(src0->data) + (expert * ne01 + n) * b_stride;
                         if (expanded) {
-                            // R1 and R2 tails still read the original packed blocks.
                             spacemit_kernels::ime2::stage_q4k_m4(a + a_size, b, cols / NB_COLS * b_k_blks);
                         } else if (full) {
                             spacemit_kernels::rvv::memcpy1d(a + a_size, b, cols * b_stride);

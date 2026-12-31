@@ -3363,7 +3363,6 @@ void gemm_kernel_i8i4_hpzp_m1(const uint8_t * quant_a_ptr,
             "vxor.vv        v18, v18, v18           \n\t"
             "vxor.vv        v19, v18, v18           \n\t"
 
-            // Each pair keeps two K32 weight panels in v4-v7 and v24-v27.
             "INNER_BLK_LOOP%=:                      \n\t"
             "vsetvli        t0, x0, e16, mf2        \n\t"
             HPZP_M1_LOAD_B("v4", "v13")
@@ -3449,7 +3448,6 @@ void quantize_q4k_m4(const float * const rows[4], size_t k_blks, uint8_t * data)
         float scale[nsub];
         float * sc = scale;
         uint8_t * out = data;
-        // Each pass quantizes four K32 slices. The i8 dot with -1 in one column accumulates two half-row sums.
         asm volatile(
             "vsetvli         t0, zero, e32, m1, ta, ma  \n\t"
             "vmv.v.i         v1, 0                      \n\t"
@@ -3622,14 +3620,13 @@ void quantize_q4k_m4(const float * const rows[4], size_t k_blks, uint8_t * data)
         const auto d = __riscv_vle32_v_f32m1(scale, nsub);
         const auto h = __riscv_vfncvt_f_f_w_f16mf2(__riscv_vfmul_vf_f32m1(d, factor, nsub), nsub);
         __riscv_vsse16_v_f16mf2(scales, 4 * sizeof(_Float16), h, nsub);
-        // The four rows share a scale. Reuse the next lane for its high-nibble multiplier.
+        // Each shared scale is followed by its high-nibble multiplier.
         const auto high = __riscv_vfmul_vf_f16mf2(h, (_Float16) 16.0f, nsub);
         __riscv_vsse16_v_f16mf2(scales + 1, 4 * sizeof(_Float16), high, nsub);
     }
 }
 
-// Keep the packed K32 scale / nibble pairs intact and widen only the trailing zero points.
-// The expanded copy is private to one worker and reused by every M4 group in the tile.
+// The staged K32 blocks retain packed scales and nibbles, followed by widened zero points.
 void stage_q4k_m4(uint8_t * dst, const uint8_t * src, size_t blocks) {
     constexpr size_t cols       = 32;
     constexpr size_t subblocks  = BLOCK_QNK_LEN / 32;
@@ -3753,7 +3750,6 @@ static inline void gemm_q4k_m4_impl(const uint8_t * quant_a_ptr, const uint8_t *
             "vl2r.v          v10, (t6)                  \n\t"
             "addi            t6, t6, 256                \n\t"
             // Each K32 uses the low 32 halves of v0 (high nibbles) and v1 (low nibbles).
-            // Keep the next pair in v18/v19 until the first set of dot products retires.
             "vfmul.vf        v0, v16, fa6               \n\t"
             "vfmul.vf        v18, v17, fa7              \n\t"
             "vfmul.vf        v1, v16, fa4               \n\t"
