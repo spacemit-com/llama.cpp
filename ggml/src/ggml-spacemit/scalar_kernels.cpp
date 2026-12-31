@@ -111,7 +111,7 @@ void forward_argsort_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(op, 0);
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (nr == 1 && ne0 == 256 && ctx.nth == 8 && order == GGML_SORT_ORDER_DESC && __riscv_vlenb() == 128) {
+    if (__riscv_vlenb() == 128 && nr == 1 && ne0 == 256 && ctx.nth == 8 && order == GGML_SORT_ORDER_DESC) {
         const auto * x = static_cast<const float *>(src0->data);
         auto * y = static_cast<int32_t *>(op->data);
         const auto scores = __riscv_vle32_v_f32m8(x, 256);
@@ -149,7 +149,7 @@ void forward_argsort_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const float * x  = (const float *) ((const char *) src0->data + i1 * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
         int32_t *     y  = (int32_t *) ((char *) op->data + i1 * op->nb[1] + i2 * op->nb[2] + i3 * op->nb[3]);
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-        if (nr > 1 && ne0 == 256 && order == GGML_SORT_ORDER_DESC && __riscv_vlenb() == 128) {
+        if (__riscv_vlenb() == 128 && nr > 1 && ne0 == 256 && order == GGML_SORT_ORDER_DESC) {
             const auto scores = __riscv_vle32_v_f32m8(x, 256);
             const auto equal  = __riscv_vmfeq_vf_f32m8_b4(scores, x[0], 256);
             if (__riscv_vcpop_m_b4(equal, 256) == 1) {

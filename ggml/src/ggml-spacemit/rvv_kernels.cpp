@@ -3307,7 +3307,7 @@ template <ggml_op op_type, typename T> void forward_binary(ggml::spacemit::conte
     if constexpr (op_type == GGML_OP_MUL && std::is_same_v<T, float>) {
         constexpr int64_t width = 2048;
         constexpr size_t vl = 256;
-        if (ne00 == width && ne10 == 1 && nr == src1_rows && nr > nth && __riscv_vsetvlmax_e32m8() == vl &&
+        if (__riscv_vlenb() == 128 && ne00 == width && ne10 == 1 && nr == src1_rows && nr > nth &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
             for (int64_t r = ith; r < nr; r += nth) {
                 const auto * x = (const float *) src0->data + r * width;
@@ -5165,7 +5165,6 @@ void forward_unary_strided_f32(ggml::spacemit::context & ctx, ggml_tensor * op) 
     }
 }
 
-#if defined(RISCV64_SPACEMIT_IME2)
 static inline vfloat32m4_t gate_exp_80(vfloat32m4_t x, size_t vl) {
     const vfloat32m4_t r = __riscv_vfmv_v_f_f32m4(0x1.8p23f, vl);
     const vfloat32m4_t z = __riscv_vfmacc_vf_f32m4(r, 0x1.715476p+0f, x, vl);
@@ -5230,7 +5229,6 @@ static inline vfloat32m4_t gate_128(const float * src, bool silu, bool rne) {
     const auto residual = __riscv_vfnmsac_vv_f32m4(x, den, q, vl);
     return __riscv_vfmacc_vv_f32m4(q, inv, residual, vl);
 }
-#endif
 
 void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
@@ -5250,9 +5248,8 @@ void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const float * src_ptr = (const float *) src0->data;
     float *       dst_ptr = (float *) dst->data;
 
-#if defined(RISCV64_SPACEMIT_IME2)
     const int64_t tile = ne >= 4096 * ctx.nth ? 4096 : 128;
-    if (ne >= tile * ctx.nth && ne % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+    if (__riscv_vlenb() == 128 && ne >= tile * ctx.nth && ne % (tile * ctx.nth) == 0) {
         const bool rne = gate_rne();
         for (int64_t base = tile * ctx.ith; base < ne; base += tile * ctx.nth) {
             for (int64_t i = base; i < base + tile; i += 128) {
@@ -5262,7 +5259,6 @@ void forward_unary_silu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         }
         return;
     }
-#endif
     int64_t i = i0;
     while (i < i1) {
         const size_t     vl      = __riscv_vsetvl_e32m2(i1 - i);
@@ -6027,10 +6023,9 @@ void forward_glu_swiglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t e1      = MIN(e0 + dr, total);
     const int32_t swapped = ggml_get_op_params_i32(op, 1);
 
-#if defined(RISCV64_SPACEMIT_IME2)
     const int64_t tile = total >= 4096 * ctx.nth ? 4096 : 128;
-    if (src1 && ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(op) &&
-        total >= tile * ctx.nth && total % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+    if (__riscv_vlenb() == 128 && src1 && ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src0) &&
+        ggml_is_contiguous(src1) && ggml_is_contiguous(op) && total >= tile * ctx.nth && total % (tile * ctx.nth) == 0) {
         const bool rne = gate_rne();
         for (int64_t base = tile * ctx.ith; base < total; base += tile * ctx.nth) {
             for (int64_t i = base; i < base + tile; i += 128) {
@@ -6041,7 +6036,6 @@ void forward_glu_swiglu_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         }
         return;
     }
-#endif
     int64_t e = e0;
     while (e < e1) {
         const int64_t r   = e / nc;
@@ -6183,24 +6177,24 @@ void forward_rms_norm_mul_f32(ggml::spacemit::context & ctx, const ggml_tensor *
 }
 
 static inline vfloat32m2_t sigmoid_inverse(vfloat32m2_t den, size_t vl) {
-#if defined(RISCV64_SPACEMIT_IME2)
-    const auto bits  = __riscv_vreinterpret_v_f32m2_u32m2(den);
-    const auto frac  = __riscv_vsll_vx_u32m2(bits, 9, vl);
-    const auto edge  = __riscv_vmseq_vx_u32m2_b16(frac, UINT32_C(0xfffffe00), vl);
-    const auto range = __riscv_vsub_vx_u32m2(bits, UINT32_C(0x3f800000), vl);
-    const auto other = __riscv_vmsgtu_vx_u32m2_b16(range, UINT32_C(0x3e000000), vl);
-    int frm;
-    asm volatile("frrm            %0  \n\t" : "=r"(frm));
-    if (frm == 0 && __riscv_vfirst_m_b16(__riscv_vmor_mm_b16(edge, other, vl), vl) < 0) {
-        const auto one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
-        auto inv = __riscv_vfrec7_v_f32m2(den, vl);
-        for (int i = 0; i < 3; ++i) {
-            const auto err = __riscv_vfnmsac_vv_f32m2(one, den, inv, vl);
-            inv = __riscv_vfmacc_vv_f32m2(inv, inv, err, vl);
+    if (__riscv_vlenb() == 128) {
+        const auto bits  = __riscv_vreinterpret_v_f32m2_u32m2(den);
+        const auto frac  = __riscv_vsll_vx_u32m2(bits, 9, vl);
+        const auto edge  = __riscv_vmseq_vx_u32m2_b16(frac, UINT32_C(0xfffffe00), vl);
+        const auto range = __riscv_vsub_vx_u32m2(bits, UINT32_C(0x3f800000), vl);
+        const auto other = __riscv_vmsgtu_vx_u32m2_b16(range, UINT32_C(0x3e000000), vl);
+        int frm;
+        asm volatile("frrm            %0  \n\t" : "=r"(frm));
+        if (frm == 0 && __riscv_vfirst_m_b16(__riscv_vmor_mm_b16(edge, other, vl), vl) < 0) {
+            const auto one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
+            auto inv = __riscv_vfrec7_v_f32m2(den, vl);
+            for (int i = 0; i < 3; ++i) {
+                const auto err = __riscv_vfnmsac_vv_f32m2(one, den, inv, vl);
+                inv = __riscv_vfmacc_vv_f32m2(inv, inv, err, vl);
+            }
+            return inv;
         }
-        return inv;
     }
-#endif
     return __riscv_vfrdiv_vf_f32m2(den, 1.0f, vl);
 }
 
@@ -6221,9 +6215,8 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
     const int64_t dr = (count + ctx.nth - 1) / ctx.nth;
     const int64_t end = std::min(count, dr * (ctx.ith + 1));
     const float scale = pre ? ggml_get_op_params_f32(dst, 0) : 0.0f;
-#if defined(RISCV64_SPACEMIT_IME2)
     constexpr int64_t tile = 1024;
-    if (pre && n % 128 == 0 && count >= tile * ctx.nth && count % (tile * ctx.nth) == 0 && __riscv_vsetvlmax_e32m4() == 128) {
+    if (__riscv_vlenb() == 128 && pre && n % 128 == 0 && count >= tile * ctx.nth && count % (tile * ctx.nth) == 0) {
         const bool rne = gate_rne();
         for (int64_t base = ctx.ith * tile; base < count; base += ctx.nth * tile) {
             for (int64_t i = base; i < base + tile; i += 128) {
@@ -6239,7 +6232,6 @@ void forward_hc_f32(ggml::spacemit::context & ctx, ggml_tensor * dst) {
         }
         return;
     }
-#endif
     for (int64_t i = ctx.ith * dr; i < end;) {
         const int64_t token = i / n;
         const int64_t off = token * 4 * n + i % n;
@@ -6377,7 +6369,7 @@ void forward_add_streams_f32(ggml::spacemit::context & ctx, const ggml_tensor * 
         __riscv_vse32_v_f32m4(out, sum, vl);
     };
     const int64_t rows = ggml_nrows(dst);
-    if (n == 2048 && rows >= ctx.nth && __riscv_vsetvlmax_e32m4() == 128) {
+    if (__riscv_vlenb() == 128 && n == 2048 && rows >= ctx.nth) {
         for (int64_t r = ctx.ith; r < rows; r += ctx.nth) {
             for (int64_t j = 0; j < n; j += 128) {
                 add(src + r * 8 * n + j, out + r * n + j, n, 128);
@@ -6450,7 +6442,7 @@ static inline vfloat32m2_t gated_sigmoid(const float * z, size_t vl) {
 void forward_gated_rms_f32(ggml::spacemit::context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
                            ggml_tensor * gate, ggml_tensor * dst) {
 #if defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (__riscv_vsetvlmax_e32m4() == 128 && ggml_nrows(rms) % (4 * ctx.nth) == 0) {
+    if (__riscv_vlenb() == 128 && ggml_nrows(rms) % (4 * ctx.nth) == 0) {
         const auto * x = (const float *) rms->src[0]->data;
         const auto * w = (const float *) (mul->src[0] == rms ? mul->src[1] : mul->src[0])->data;
         const auto * z = gate->src[0];
