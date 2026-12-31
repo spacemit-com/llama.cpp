@@ -2334,6 +2334,48 @@ void rms_norm_f32(float * dst, size_t n, const float * weight, float eps) {
     }
 }
 
+void rms_norm_mul_rope_f32(float * data, size_t rows, const float * weight, float eps,
+                           const float * angles, size_t angle_stride, size_t dims, bool neox) {
+    constexpr size_t width = 128;
+    const size_t pairs = dims / 2;
+    const auto w = __riscv_vle32_v_f32m4(weight, width);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (size_t r = 0; r < rows; ++r) {
+        float * dst = data + r * width;
+        const auto x = __riscv_vle32_v_f32m4(dst, width);
+        const auto sum = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(x, x, width), zero, width);
+        const float inv = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / width + eps);
+        const auto y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, inv, width), w, width);
+        const float * coeff = angles + r * angle_stride;
+        const auto c = __riscv_vle32_v_f32m2(coeff, pairs);
+        const auto s = __riscv_vle32_v_f32m2(coeff + width / 2, pairs);
+        vfloat32m2_t x0, x1;
+        if (neox && dims == width) {
+            x0 = __riscv_vget_v_f32m4_f32m2(y, 0);
+            x1 = __riscv_vget_v_f32m4_f32m2(y, 1);
+        } else {
+            __riscv_vse32_v_f32m4(dst, y, width);
+            if (neox) {
+                x0 = __riscv_vget_v_f32m4_f32m2(y, 0);
+                x1 = __riscv_vle32_v_f32m2(dst + pairs, pairs);
+            } else {
+                const auto xy = __riscv_vlseg2e32_v_f32m2x2(dst, pairs);
+                x0 = __riscv_vget_v_f32m2x2_f32m2(xy, 0);
+                x1 = __riscv_vget_v_f32m2x2_f32m2(xy, 1);
+            }
+        }
+        const auto y0 = __riscv_vfmsac_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, s, pairs), x0, c, pairs);
+        const auto y1 = __riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, c, pairs), x0, s, pairs);
+        if (neox) {
+            __riscv_vse32_v_f32m2(dst, y0, pairs);
+            __riscv_vse32_v_f32m2(dst + pairs, y1, pairs);
+        } else {
+            __riscv_vsse32_v_f32m2(dst, 2 * sizeof(float), y0, pairs);
+            __riscv_vsse32_v_f32m2(dst + 1, 2 * sizeof(float), y1, pairs);
+        }
+    }
+}
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;

@@ -405,6 +405,10 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
 void silu_mul_f32(float * dst, size_t n, const float * up);
 void rms_norm_f32(float * dst, size_t n, const float * weight, float eps);
 
+// In-place 128-channel heads on VLEN1024. Each angle row holds [cos(64), sin(64)].
+void rms_norm_mul_rope_f32(float * data, size_t rows, const float * weight, float eps,
+                           const float * angles, size_t angle_stride, size_t dims, bool neox);
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op);
 
 void forward_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op);

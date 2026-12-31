@@ -802,6 +802,36 @@ static int add_streams_end(const ggml_cgraph * graph, int start) {
     return i;
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+static bool try_w8a8_rope_chain(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
+    ggml_tensor * mm = graph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->ne[1] % 16 || i + 3 >= graph->n_nodes) {
+        return false;
+    }
+    const bool reshape = graph->nodes[i + 1]->op == GGML_OP_RESHAPE;
+    const int r = i + 1 + int(reshape);
+    const int end = r + 2;
+    if (end >= graph->n_nodes || graph->nodes[r]->op != GGML_OP_RMS_NORM || graph->nodes[end]->op != GGML_OP_ROPE) {
+        return false;
+    }
+    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+    const ggml_op direct[] = { GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+    ggml_tensor * x    = graph->nodes[r - 1];
+    ggml_tensor * rms  = graph->nodes[r];
+    ggml_tensor * mul  = graph->nodes[r + 1];
+    ggml_tensor * rope = graph->nodes[end];
+    if ((reshape && (x->src[0] != mm || x->view_src != mm || x->view_offs || x->data != mm->data)) ||
+        rms->src[0] != x || !rms_norm_mul_fusable(rms, mul) || rope->src[0] != mul ||
+        !ggml_can_fuse_subgraph(graph, i, end - i + 1, reshape ? ops : direct, &end, 1) ||
+        !ggml_spacemit_w8a8_rope_eligible(mm, rms, mul, rope)) {
+        return false;
+    }
+    nodes.emplace_back(mm, std::vector<ggml_tensor *>{ rms, mul, rope }, SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE);
+    i = end;
+    return true;
+}
+#endif
+
 static bool try_fuse_node(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * n = graph->nodes[i];
 
@@ -1218,6 +1248,11 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                 }
                 continue;
             }
+#if defined(RISCV64_SPACEMIT_IME2)
+            if (try_w8a8_rope_chain(graph, i, cached->nodes)) {
+                continue;
+            }
+#endif
             if (try_fuse_node(graph, i, cached->nodes)) {
                 continue;
             }
@@ -1237,6 +1272,10 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         for (auto & node : cached->nodes) {
             size_t node_workspace_size = 0;
             if (ggml_spacemit_get_work_size(n_threads, node.node, &node_workspace_size)) {
+                workspace_size = std::max(workspace_size, node_workspace_size);
+            }
+            if (node.opcode == SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE &&
+                ggml_spacemit_get_work_size(n_threads, node.fused.back(), &node_workspace_size)) {
                 workspace_size = std::max(workspace_size, node_workspace_size);
             }
             // Fused ops may need additional scratch; ask the same traits that will compute it.

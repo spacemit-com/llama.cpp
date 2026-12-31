@@ -2290,6 +2290,33 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
     }
 
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
+        if (node.opcode == SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE && node.fused.size() == 3) {
+            const auto * rms = node.fused[0];
+            auto * mul = node.fused[1];
+            auto * rope = node.fused[2];
+            const auto * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+            const gemm::rmsnorm_rope_params params{
+                { static_cast<const float *>(weight->data), ggml_get_op_params_f32(rms, 0) },
+                static_cast<const int32_t *>(rope->src[1]->data), size_t(rope->ne[2]),
+                rope->src[2] ? static_cast<const float *>(rope->src[2]->data) : nullptr,
+                size_t(ggml_get_op_params_i32(rope, 1)), ggml_get_op_params_i32(rope, 2) == GGML_ROPE_TYPE_NEOX,
+                ggml_get_op_params_f32(rope, 5), ggml_get_op_params_f32(rope, 6), ggml_get_op_params_f32(rope, 8),
+            };
+            auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+            auto problem = make_gemm_problem<q41_block>(node.node, Mode);
+            problem.output = { gemm::row_major_view<float>::from_raw(rope->data), problem.shape.n * sizeof(float) };
+            if (gemm::gemm_w8a8_rmsnorm_rope(problem, params, exec)) {
+                return true;
+            }
+            if (!compute_forward(ctx, node.node)) {
+                return false;
+            }
+            ctx.sync();
+            spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, rms, mul);
+            ctx.sync();
+            spacemit_kernels::rvv::forward_rope(ctx, rope);
+            return true;
+        }
         if (node.opcode != SPACEMIT_OP_MUL_MAT_FFN || node.fused.size() != 1) {
             return false;
         }
@@ -2320,6 +2347,9 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
     size_t fused_workspace_bytes(const spacemit_opnode & node) const override {
         if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 1) {
             return ggml_spacemit_ffn_f16_workspace(node.fused[0], node.node);
+        }
+        if (node.opcode == SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE) {
+            return gemm::gemm_rope_workspace(node.fused.back()->ne[2]);
         }
         return 0;
     }
@@ -3753,6 +3783,46 @@ bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * 
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
+
+bool ggml_spacemit_w8a8_rope_eligible(const ggml_tensor * mm, const ggml_tensor * rms,
+                                      const ggml_tensor * mul, const ggml_tensor * rope) {
+    using namespace ggml::cpu::riscv64_spacemit;
+    if (!mm || !rms || !mul || !rope || !mm->src[0] || !mm->src[1] || !rms->src[0] ||
+        !mul->src[0] || !mul->src[1] || !rope->src[0] || !rope->src[1]) {
+        return false;
+    }
+    const auto * w = mm->src[0];
+    const auto * a = mm->src[1];
+    const auto * expected = &q41_traits<q41_zero_point_mode::fixed_8>();
+    if (!gemm::w8a8_prefill_enabled() || mm->src[2] || w->type != GGML_TYPE_Q4_0 || w->view_src ||
+        w->extra != expected || ggml_spacemit_get_tensor_traits(mm) != expected || !ggml_is_contiguous(w) ||
+        a->type != GGML_TYPE_F32 || !ggml_is_matrix(a) || a->ne[0] % 64 || a->ne[0] != w->ne[0] ||
+        mm->type != GGML_TYPE_F32 || !ggml_is_matrix(mm) || !ggml_is_contiguous(mm) || mm->ne[0] < 128 ||
+        mm->ne[0] % 128 || mm->ne[1] < 16 || mm->ne[1] % 16) {
+        return false;
+    }
+    const size_t heads = size_t(mm->ne[0] / 128);
+    const size_t mt = size_t(mm->ne[1] / 16);
+    constexpr size_t min_parallel_tiles = 8;
+    if (mt < (min_parallel_tiles + heads - 1) / heads) {
+        return false;
+    }
+    const auto * x = rms->src[0];
+    const auto * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const auto * pos = rope->src[1];
+    const auto * freq = rope->src[2];
+    const int dims = ggml_get_op_params_i32(rope, 1);
+    const int mode = ggml_get_op_params_i32(rope, 2);
+    return x->ne[0] == 128 && x->ne[3] == 1 && ggml_is_contiguous(x) &&
+           (x == mm || (x->ne[1] == mm->ne[0] / 128 && x->ne[2] == mm->ne[1])) &&
+           rms->type == GGML_TYPE_F32 && ggml_are_same_shape(x, rms) && ggml_is_vector(weight) && ggml_is_contiguous(weight) &&
+           ggml_is_contiguous(mul) && rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) && ggml_are_same_shape(rope, mul) &&
+           pos && pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && ggml_nelements(pos) >= rope->ne[2] &&
+           dims > 0 && dims <= 128 && dims % 2 == 0 && (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX) &&
+           ggml_get_op_params_f32(rope, 7) == 0 && ggml_get_op_params_i32(rope, 15) == 0 &&
+           (!freq || (freq->type == GGML_TYPE_F32 && ggml_is_contiguous(freq) && ggml_nelements(freq) >= dims / 2));
+}
+
 // Validate exact Q41/FP16 format identity, 2D layouts, bounded shapes and allocated byte ranges.
 // Called after graph allocation; reject every input/output overlap.
 bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second) {

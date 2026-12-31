@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <new>
 
@@ -955,6 +956,56 @@ template <typename View> struct int8_kernel {
     }
 };
 
+constexpr size_t head_dim = 128;
+using head_tile = row_major_tile<float, m_tile, head_dim, tile_scope::full_row>;
+
+struct rmsnorm_rope_stage {
+    using input_tile  = head_tile;
+    using output_tile = head_tile;
+    const rmsnorm_rope_params & params;
+    const float * angles;
+
+    void run(const head_tile & tile) const {
+        const size_t stride = params.position_count == 1 ? 0 : head_dim;
+        rvv::rms_norm_mul_rope_f32(tile.data, tile.region.rows, params.norm.weight, params.norm.eps,
+                                   angles + tile.region.row * stride, stride, params.n_dims, params.neox);
+    }
+};
+
+bool valid_rope_inputs(const quant_problem<q41_block> & problem, const rmsnorm_rope_params & p, const gemm_context & ctx) {
+    const auto & shape = problem.shape;
+    if (!validate_shape(shape, ctx) || !shape.m || !shape.n || shape.n % head_dim || shape.k % hp_k ||
+        problem.weight.mode != q41_zero_point_mode::fixed_8 || !validate_scratch(ctx) ||
+        (p.position_count != 1 && p.position_count != shape.m) || !p.n_dims || p.n_dims > head_dim || p.n_dims % 2 ||
+        !p.norm.weight || !std::isfinite(p.norm.eps) || !(p.freq_base > 0) || !std::isfinite(p.freq_base) ||
+        !(p.freq_scale > 0) || !std::isfinite(p.freq_scale) || !std::isfinite(p.attn_factor)) {
+        return false;
+    }
+    const auto & out = problem.output;
+    const size_t bytes = checked_output_span(shape, problem.input, out, ctx);
+    const auto valid = [&](const auto * ptr, size_t count) {
+        return uintptr_t(ptr) % alignof(std::remove_reference_t<decltype(*ptr)>) == 0 && outside_scratch(ctx, ptr, count * sizeof(*ptr)) &&
+               !overlaps(ptr, count * sizeof(*ptr), out.data.data(), bytes);
+    };
+    return bytes && validate_weight(problem, ctx, bytes) &&
+           validate_epilogue({ false, nullptr, &p.norm }, { shape.m, head_dim, shape.k }, ctx, out.data.data(), bytes) &&
+           valid(p.positions, p.position_count) && (!p.freq_factors || valid(p.freq_factors, p.n_dims / 2));
+}
+
+void prepare_rope_angles(const rmsnorm_rope_params & p, float * angles, const gemm_context & ctx) {
+    const float step = std::pow(p.freq_base, -2.0f / p.n_dims);
+    for (size_t i = ctx.ith; i < p.position_count; i += ctx.nth) {
+        float theta = float(p.positions[i]);
+        float * row = angles + i * head_dim;
+        for (size_t j = 0; j < p.n_dims / 2; ++j) {
+            const float angle = p.freq_scale * (theta / (p.freq_factors ? p.freq_factors[j] : 1.0f));
+            row[j] = std::cos(angle) * p.attn_factor;
+            row[j + head_dim / 2] = std::sin(angle) * p.attn_factor;
+            theta *= step;
+        }
+    }
+}
+
 struct f16_pack_kernels {
     spe::spekernel::spe_pack_cast_function_def cast_a;
     spe::spekernel::spe_pack_cast_function_def dequant_b;
@@ -1793,6 +1844,93 @@ q8_ime2_result gemm_q8_ime2(gemm_shape shape, const float * input, const uint8_t
     }
     run_q8_tiles(plan, head_m, shape.n, shape.k, input, weight, output, row_stride_a, row_stride_b, ctx);
     return { head_m, q8_ime2_plan::panel_cols, false, false, false };
+}
+
+size_t gemm_rope_workspace(size_t positions) {
+    return scratch_bytes(positions, head_tile::stride_bytes, workspace_align - 1);
+}
+
+bool gemm_w8a8_rmsnorm_rope(const quant_problem<q41_block> & problem, const rmsnorm_rope_params & params, gemm_context & ctx) {
+    using kernel = int8_kernel<row_major_view<float>>;
+    constexpr size_t panels = head_dim / n_tile;
+    if (!valid_rope_inputs(problem, params, ctx) || __riscv_vlenb() != 128 ||
+        uintptr_t(ctx.tcm.data.data()) % pack_align || ctx.tcm.size < head_tile::storage_bytes) {
+        return false;
+    }
+    const auto & shape  = problem.shape;
+    const auto & input  = problem.input;
+    const auto & weight = problem.weight;
+    const auto & output = problem.output;
+    const int8_schedule schedule{ shape, ctx.nth, ctx.tcm.size - head_tile::storage_bytes, ctx.workspace };
+    auto * workspace = aligned_workspace(ctx.workspace, params.position_count, head_tile::stride_bytes);
+    if (!workspace || !schedule.supported(input.is_2d, weight.standalone, q41_k)) {
+        return false;
+    }
+    // A complete head tile requires all four N32 weight panels to be resident.
+    const bool resident = schedule.tcm_size >= schedule.tile_bytes + panels * schedule.panel_bytes;
+    if (!resident) {
+        return false;
+    }
+
+    const size_t heads = shape.n / head_dim;
+    const size_t lanes = std::min<size_t>(heads, ctx.nth);
+    const size_t lane = ctx.ith % lanes;
+    const size_t group = ctx.ith / lanes;
+    const size_t groups = (ctx.nth - 1 - lane) / lanes + 1;
+    const size_t first = schedule.mt * group / groups;
+    const size_t end = schedule.mt * (group + 1) / groups;
+    const size_t angle_bytes = params.position_count * head_tile::stride_bytes;
+    const size_t total = scratch_bytes(schedule.mt, schedule.tile_bytes, angle_bytes);
+    const bool share_a = heads > 1 && total && aligned_workspace(ctx.workspace, 1, total);
+    auto * angles = reinterpret_cast<float *>(workspace);
+    prepare_rope_angles(params, angles, ctx);
+    auto * shared = workspace + angle_bytes;
+    if (share_a) {
+        for (size_t m = ctx.ith; m < schedule.mt; m += ctx.nth) {
+            auto * a = shared + m * schedule.tile_bytes;
+            kernel::pack_a(input, m, shape.k, a, reinterpret_cast<float *>(a + m_tile * shape.k));
+        }
+    }
+    ctx.runtime.sync();
+
+    // Worker TCM: [one complete head tile][A and row scales][four resident B panels or one streaming slot].
+    auto * scratch = ctx.tcm.data.data();
+    auto * a = scratch + head_tile::storage_bytes;
+    auto * scales = reinterpret_cast<float *>(a + m_tile * shape.k);
+    auto * b = a + schedule.tile_bytes;
+    const auto chain = make_tile_chain<head_tile>(rmsnorm_rope_stage{ params, angles });
+    for (size_t head = lane; head < heads && first < end; head += lanes) {
+        bool hp[panels];
+        if (resident) {
+            for (size_t j = 0; j < panels; ++j) {
+                hp[j] = kernel::pack_b(weight, head * panels + j, shape.k, b + j * schedule.panel_bytes);
+            }
+        }
+        for (size_t m = first; m < end; ++m) {
+            const tile_region region{ m * m_tile, 0, m_tile, head_dim, shape.m, head_dim };
+            const auto produce = [&](const head_tile & tile) {
+                if (share_a) {
+                    rvv::memcpy1d(a, shared + m * schedule.tile_bytes, schedule.tile_bytes);
+                } else {
+                    kernel::pack_a(input, m, shape.k, a, scales);
+                }
+                const f32_output dst{ row_major_view<float>(tile.data), head_tile::stride_bytes };
+                for (size_t j = 0; j < panels; ++j) {
+                    auto * panel = resident ? b + j * schedule.panel_bytes : b;
+                    const bool direct = resident ? hp[j] : kernel::pack_b(weight, head * panels + j, shape.k, panel);
+                    kernel::run(a, panel, scales, shape.k, direct, { dst, {}, 0, j, m_tile, n_tile });
+                }
+            };
+            const auto store = [&](const head_tile & tile) {
+                for (size_t i = 0; i < tile.region.rows; ++i) {
+                    auto * dst = tile_address(output, tile.region.row + i, head * panels).data();
+                    rvv::memcpy1d(dst, tile.data + i * head_dim, head_tile::stride_bytes);
+                }
+            };
+            GGML_ASSERT(chain.run_in_tcm(scratch, head_tile::storage_bytes, region, produce, store));
+        }
+    }
+    return true;
 }
 
 size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads) {

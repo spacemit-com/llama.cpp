@@ -325,6 +325,23 @@ struct q8_ime2_result {
 q8_ime2_result gemm_q8_ime2(gemm_shape shape, const float * input, const uint8_t * weight, float * output,
                             int64_t row_stride_a, int64_t row_stride_b, const gemm_context & ctx);
 
+// The output is M rows of consecutive 128-channel heads. A single position broadcasts over M.
+struct rmsnorm_rope_params {
+    epilogue_rmsnorm norm;
+    const int32_t *  positions;
+    size_t           position_count;
+    const float *    freq_factors;
+    size_t           n_dims;
+    bool             neox;
+    float            freq_base;
+    float            freq_scale;
+    float            attn_factor;
+};
+
+bool gemm_w8a8_rmsnorm_rope(const gemm_problem<row_major_view<const float>, q41_block, row_major_view<float>> & problem,
+                            const rmsnorm_rope_params & params, gemm_context & ctx);
+size_t gemm_rope_workspace(size_t positions);
+
 size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads);
 size_t gemm_f16_ffn_workspace(gemm_shape shape);
 size_t dense_f16_workspace(int n_threads, size_t m, size_t k);
