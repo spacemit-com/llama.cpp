@@ -457,8 +457,6 @@ static void pack_q8_rows_m16_impl(const float * src, size_t stride, int k, int8_
             auto   v     = __riscv_vle32_v_f32m4(row + q, vl);
             auto   f     = __riscv_vfmul_vf_f32m4(v, inv, vl);
             auto   h     = __riscv_vfncvt_x_f_w_i16m2(f, vl);
-            // |x/scale| <= 128 in the fast path. Three FP32 roundings
-            // differ by < 2^-15. Redo ambiguous vectors with real division.
             auto   delta = __riscv_vfsub_vv_f32m4(f, __riscv_vfwcvt_f_x_v_f32m4(h, vl), vl);
             auto   near  = __riscv_vmfge_vf_f32m4_b8(__riscv_vfabs_v_f32m4(delta, vl), 0.5f - 0x1p-15f, vl);
             if ((!fast && scale != 0.f) || __riscv_vfirst_m_b8(near, vl) >= 0) {
