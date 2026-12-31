@@ -1152,7 +1152,6 @@ static inline float indexer_dot_128(vfloat32m4_t q, vfloat32m4_t k, vfloat32m1_t
     return __riscv_vfmv_f_s_f32m1_f32(sum);
 }
 
-#if defined(RISCV64_SPACEMIT_IME2)
 static void indexer_single_4x128(const char * q, size_t qs, const char * k, size_t ks,
                                 const float * w, const ggml_fp16_t * mask, float * out, size_t steps) {
     asm volatile(
@@ -1214,7 +1213,6 @@ static void indexer_single_4x128(const char * q, size_t qs, const char * k, size
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
           "v28", "v29", "v30", "v31");
 }
-#endif
 
 static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * q = op->src[0];
@@ -1223,15 +1221,11 @@ static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * mask = op->src[3];
     const int64_t n_kv = k->ne[2];
     const int64_t n_tokens = q->ne[2];
-#if defined(RISCV64_SPACEMIT_IME2)
     constexpr int lanes = 64;
     const bool batched = n_tokens >= 32 && n_kv % lanes == 0 && ctx.shared.data &&
                          ctx.shared.size >= lanes * 128 * sizeof(float);
     const bool single = n_tokens == 1 && q->ne[3] == 1 && n_kv >= ctx.nth;
     const int64_t block = single ? (n_kv + ctx.nth - 1) / ctx.nth : (batched ? lanes : 32);
-#else
-    constexpr int64_t block = 32;
-#endif
     const int64_t blocks = (n_kv + block - 1) / block;
     const int64_t jobs = n_tokens * blocks * q->ne[3];
     const int64_t chunk = (jobs + ctx.nth - 1) / ctx.nth;
@@ -1247,7 +1241,6 @@ static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const ggml_fp16_t * masks = (const ggml_fp16_t *) ((const char *) mask->data +
                 t * mask->nb[1] + (s % mask->ne[3]) * mask->nb[3]);
         float * out = (float *) ((char *) op->data + t * op->nb[1] + s * op->nb[3]);
-#if defined(RISCV64_SPACEMIT_IME2)
         if (single && last > first) {
             indexer_single_4x128(query, q->nb[1], keys + first * k->nb[2], k->nb[2],
                                  weights, masks + first, out + first, last - first);
@@ -1289,7 +1282,6 @@ static void indexer_4x128(ggml::spacemit::context & ctx, ggml_tensor * op) {
             __riscv_vse32_v_f32m2(out + first, __riscv_vfadd_vv_f32m2(score, bias, lanes), lanes);
             continue;
         }
-#endif
         const auto q0 = __riscv_vle32_v_f32m4((const float *) (query + 0 * q->nb[1]), 128);
         const auto q1 = __riscv_vle32_v_f32m4((const float *) (query + 1 * q->nb[1]), 128);
         const auto q2 = __riscv_vle32_v_f32m4((const float *) (query + 2 * q->nb[1]), 128);
@@ -1318,7 +1310,7 @@ void forward_lightning_indexer_f32(ggml::spacemit::context & ctx, ggml_tensor * 
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * mask = op->src[3];
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (q->ne[0] == 128 && q->ne[1] == 4 && __riscv_vlenb() == 128) {
+    if (__riscv_vlenb() == 128 && q->ne[0] == 128 && q->ne[1] == 4) {
         indexer_4x128(ctx, op);
         return;
     }

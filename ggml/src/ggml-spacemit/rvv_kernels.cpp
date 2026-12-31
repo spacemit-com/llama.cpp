@@ -3818,9 +3818,9 @@ template <typename T> void forward_get_rows(ggml::spacemit::context & ctx, ggml_
         return;
     }
 
-    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
-        nc == 128 && nr == ne10 && nr >= 512 && nb00 == sizeof(_Float16) && nb10 == sizeof(int32_t) &&
-        nb0 == sizeof(float) && nth == 8 && __riscv_vlenb() == 128) {
+    if (__riscv_vlenb() == 128 && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_I32 &&
+        dst->type == GGML_TYPE_F32 && nc == 128 && nr == ne10 && nr >= 512 && nth == 8 &&
+        nb00 == sizeof(_Float16) && nb10 == sizeof(int32_t) && nb0 == sizeof(float)) {
         const auto * ids = static_cast<const int32_t *>(src1->data);
         const auto * src = static_cast<const char *>(src0->data);
         auto *       out = static_cast<char *>(dst->data);
@@ -3939,8 +3939,7 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
     const int cr0 = dc * cols_ith;
     const int cr1 = MIN(cr0 + dc, nc);
 
-#if defined(RISCV64_SPACEMIT_IME2)
-    if (nr > 1 && ne00 >= 128 && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+    if (__riscv_vlenb() == 128 && nr > 1 && ne00 >= 128 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         for (int64_t i = ir0; i < ir1; ++i) {
             auto * row = static_cast<char *>(dst->data) + i * nb1;
@@ -3949,7 +3948,6 @@ template <typename T> void forward_concat(ggml::spacemit::context & ctx, ggml_te
         }
         return;
     }
-#endif
 
     int64_t o[4] = { 0, 0, 0, 0 };
     o[dim]       = src0->ne[dim];
@@ -5572,8 +5570,7 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const int64_t r0 = ith * dr;
     const int64_t r1 = MIN(r0 + dr, nr);
 
-#if defined(RISCV64_SPACEMIT_IME2)
-    if (K == 4 && M == 1 && ne02 == bn2 && ne03 == bn3 && __riscv_vlenb() == 128 &&
+    if (__riscv_vlenb() == 128 && K == 4 && M == 1 && ne02 == bn2 && ne03 == bn3 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         auto dot = [](const float * x, vfloat32m8_t w, float * y, size_t vl) {
             const auto p = __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(x, 4 * vl), w, 4 * vl);
@@ -5612,7 +5609,6 @@ void forward_mul_mat_f16_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
         }
         return;
     }
-#endif
 
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t i3 = r / (M * bn2);
@@ -6673,9 +6669,8 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
     const int64_t c0 = dc * (int64_t) ctx.ith;
     const int64_t c1 = std::min(c0 + dc, ne1);
 
-#if defined(RISCV64_SPACEMIT_IME2)
     constexpr int64_t row_tile = 32;
-    if (col0 == 0 && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+    if (__riscv_vlenb() == 128 && col0 == 0 &&
         ne00 > 0 && ne10 >= 64 && ne10 <= 512 && ne10 % 8 == 0 && ne1 >= 32 &&
         ne2 == 1 && ne3 == 1 && ne0 == ne00 + ne10 && nb01 >= (size_t) ne00 * sizeof(float) &&
         nb10 >= (size_t) ne1 * sizeof(float) && nb10 % sizeof(float) == 0 && ggml_is_contiguous(op) &&
@@ -6711,7 +6706,6 @@ bool forward_concat_dim0_transposed_f32(ggml::spacemit::context & ctx, ggml_tens
         }
         return true;
     }
-#endif
 
     // The existing channel-vectorized copy scatters each token over many dst
     // cache lines. Instead transpose small channel/token tiles: a vector loads
