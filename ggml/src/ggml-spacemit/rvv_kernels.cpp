@@ -244,8 +244,8 @@ void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
         width = std::clamp<size_t>(width, 32, 64);
         staged = static_cast<float *>(ctx.shared.data);
     }
-    const bool unroll = staged && k == 2048 && batches2 == 1 && batches3 == 1 &&
-                        ctx.nth == 8 && __riscv_vlenb() == 128 && (n == 128 || n == 512);
+    const bool unroll = __riscv_vlenb() == 128 && staged && k == 2048 && batches2 == 1 && batches3 == 1 &&
+                        ctx.nth == 8 && (n == 128 || n == 512);
     if (unroll) {
         width = 32;
     }
@@ -2417,7 +2417,7 @@ void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const auto task_begin = ith * task_per_thread;
     const auto task_end   = std::min((ith + 1) * task_per_thread, task_count);
 
-    if (hidden_size == 128 && ne01 % 2 == 0 && ne02 * ne03 >= nth && __riscv_vsetvlmax_e32m4() == 128 &&
+    if (__riscv_vlenb() == 128 && hidden_size == 128 && ne01 % 2 == 0 && ne02 * ne03 >= nth &&
         nb01 == 128 * sizeof(float) && nb1 == 128 * sizeof(float)) {
         auto scale = [epsilon](vfloat32m4_t x) {
             const auto sq = __riscv_vfmul_vv_f32m4(x, x, 128);
@@ -5781,10 +5781,9 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         cache = (float *) ctx.workspace +
                 ctx.ith * (op->ne[0] + ggml::spacemit::cache_line_size_f32);
     }
-    const bool rotate_heads = std::is_same_v<T, float> && mode == GGML_ROPE_TYPE_IMROPE && n_dims == 64 &&
-                              (op->ne[0] == 128 || op->ne[0] == 256) && op->ne[1] >= 2 &&
-                              (ne2 == 1 || ne2 >= 128) && ggml_is_contiguous(src0) && ggml_is_contiguous(op) &&
-                              __riscv_vsetvlmax_e32m1() == 32;
+    const bool rotate_heads = __riscv_vlenb() == 128 && std::is_same_v<T, float> && mode == GGML_ROPE_TYPE_IMROPE &&
+                              n_dims == 64 && (op->ne[0] == 128 || op->ne[0] == 256) && op->ne[1] >= 2 &&
+                              (ne2 == 1 || ne2 >= 128) && ggml_is_contiguous(src0) && ggml_is_contiguous(op);
     const bool simple_angles = rotate_heads && !freq_factors && ext_factor == 0.0f &&
                                freq_scale == 1.0f && mscale == 1.0f;
     int64_t last_i2 = -1;
