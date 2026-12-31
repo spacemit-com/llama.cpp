@@ -1212,7 +1212,6 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                 const _Float16 * k_data = (const _Float16 *) (k_data_row + ic * nbk1);
                 const _Float16 * v_data = (const _Float16 *) (v_data_row + ic * nbv1);
 
-                // Keep the original K transpose and V row order for sparse split-KV tiles.
                 if (QLEN == 8 && DK == 256 && DV == 256 && ic_tile_step == 64 && __riscv_vlenb() == 128) {
                     const auto key = __riscv_vle16_v_f16m4(k_data, 256);
                     const auto val = __riscv_vle16_v_f16m4(v_data, 256);
@@ -1968,8 +1967,7 @@ static inline void fa_sparse_pv_128(_Float16 * acc, const _Float16 * prob, const
     __riscv_vse16_v_f16m2(acc + 7 * width, a7, vl);
 }
 
-// Each sparse tile has four heads and up to 64 keys. Widen both FP16 operands
-// before the ordered FP32 FMAs so that each row keeps the original depth order.
+// Each sparse tile holds four heads and up to 64 keys.
 static __attribute__((noinline)) void fa_sparse_qk_4x64(
         const float * q, const _Float16 * k, float * out, float scale, size_t active) {
     int steps = 256 / 4;
@@ -2056,8 +2054,6 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
     constexpr int64_t result_size         = width + 2;
     const int64_t     nk                  = k->ne[1];
     const int64_t     step                = (nk + chunks - 1) / chunks;
-    // Split both KV heads across the two clusters. Keep workers reading adjacent
-    // halves of a V row on the same cluster, with the original four reduction slots.
     const int64_t     h                   = ctx.ith / 2 % 2;
     const int64_t     rank                = 2 * (ctx.ith / 4) + ctx.ith % 2;
     const auto *      kd                  = static_cast<const char *>(k->data) + h * k->nb[2];
@@ -2069,7 +2065,6 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
     auto *            ids                 = reinterpret_cast<uint16_t *>(biases + tile);
     int64_t           offsets[chunks + 1] = {};
     int64_t           starts[chunks + 1]  = {};
-    // Preserve the four split-KV boundaries and the original 64-key reduction order.
     const auto lanes  = __riscv_vid_v_u16m2(128);
     bool       binary = true;
     for (int c = 0; c < chunks; ++c) {
@@ -2098,7 +2093,7 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
     }
     // One shared score tile per visible group, following the standard split-KV partials.
     float * shared = partials + part_size + h * tiles * heads * tile;
-    // ids has at most 16384 entries. Including q32, scratch fits in the 96 KiB decode buffer.
+    // The scratch buffer reserves 16384 uint16_t slots for indices before q32.
     float * q32 = reinterpret_cast<float *>(ids + 16384);
     for (int r = 0; r < heads; ++r) {
         auto * p = reinterpret_cast<const float *>(static_cast<const char *>(q->data) + (h * heads + r) * q->nb[2]);
@@ -2109,7 +2104,6 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
             __riscv_vse32_v_f32m4(q32 + r * width + i, __riscv_vfwcvt_f_f_v_f32m4(half, 128), 128);
         }
     }
-    // Distribute full tiles first and assign the partial tails from the other end.
     int64_t full = 0;
     int64_t tail = 0;
     bool packed = false;
@@ -2152,7 +2146,6 @@ static bool fa_decode_sparse(ggml::spacemit::context & ctx, const ggml_tensor * 
             std::swap(order[j - 1], order[j]);
         }
     }
-    // Split the two longer chunks by V columns. Each short chunk stays on one worker.
     const bool split = 2 * size(order[3]) > 2 * size(order[1]) + size(order[2]);
     const int  tasks = split && rank < 2 ? 2 : 1;
     for (int task = 0; task < tasks; ++task) {

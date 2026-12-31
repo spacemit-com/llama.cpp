@@ -6444,7 +6444,6 @@ void fa_pack_sparse_k_256(_Float16 * dst, const char * keys, size_t row_bytes, c
     constexpr int64_t tile  = 64;
     int64_t j = 0;
     for (; j + 4 <= count; j += 4) {
-        // Interleave four rows directly in the 64-key TCM tile, 128 columns per store.
         const char * k0  = keys + ids[j + 0] * row_bytes;
         const char * k1  = keys + ids[j + 1] * row_bytes;
         const char * k2  = keys + ids[j + 2] * row_bytes;
