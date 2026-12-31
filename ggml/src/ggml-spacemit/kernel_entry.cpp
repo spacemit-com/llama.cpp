@@ -68,7 +68,7 @@ const Block * weight_panel(const gemm_weight<Block> & weight, size_t nt, size_t 
 }
 
 inline size_t scratch_bytes(size_t count, size_t stride, size_t overhead) {
-    return count <= (SIZE_MAX - overhead) / stride ? count * stride + overhead : 0;
+    return stride && count <= (SIZE_MAX - overhead) / stride ? count * stride + overhead : 0;
 }
 
 template <typename View>
@@ -98,17 +98,34 @@ inline bool overlaps(const void * a, size_t na, const void * b, size_t nb) {
     return x <= y ? y - x < na : x - y < nb;
 }
 
+inline bool valid_span(const void * data, size_t bytes) {
+    return !bytes || (data && bytes <= UINTPTR_MAX - uintptr_t(data));
+}
+
+inline bool outside_scratch(const gemm_context & ctx, const void * data, size_t bytes) {
+    return valid_span(data, bytes) && !overlaps(ctx.workspace.data.data(), ctx.workspace.size, data, bytes) &&
+           !overlaps(ctx.tcm.data.data(), ctx.tcm.size, data, bytes);
+}
+
+inline bool validate_scratch(const gemm_context & ctx) {
+    const auto & ws = ctx.workspace;
+    const auto & tcm = ctx.tcm;
+    return valid_span(ws.data.data(), ws.size) && valid_span(tcm.data.data(), tcm.size) &&
+           !overlaps(ws.data.data(), ws.size, tcm.data.data(), tcm.size);
+}
+
 inline bool validate_shape(gemm_shape shape, const gemm_context & ctx) {
     return ctx.nth && ctx.ith < ctx.nth && shape.k && shape.m <= INT32_MAX && shape.n <= INT32_MAX && shape.k <= INT32_MAX;
 }
 
 template <typename Input, typename Output>
 size_t checked_output_span(gemm_shape shape, const gemm_input<Input> & input,
-                           const gemm_output<Output> & output, const gemm_buffer & workspace) {
+                           const gemm_output<Output> & output, const gemm_context & ctx) {
     const size_t src_bytes = span_bytes(input.data, input.stride_bytes, shape.m, shape.k);
     const size_t dst_bytes = span_bytes(output.data, output.stride_bytes, shape.m, shape.n);
-    if (!src_bytes || !dst_bytes || overlaps(input.data.data(), src_bytes, output.data.data(), dst_bytes) ||
-        overlaps(workspace.data.data(), workspace.size, output.data.data(), dst_bytes)) {
+    if (!src_bytes || !dst_bytes || output.stride_bytes > INT64_MAX / m_tile ||
+        overlaps(input.data.data(), src_bytes, output.data.data(), dst_bytes) ||
+        !outside_scratch(ctx, input.data.data(), src_bytes) || !outside_scratch(ctx, output.data.data(), dst_bytes)) {
         return 0;
     }
     return dst_bytes;
@@ -127,7 +144,7 @@ size_t quant_weight_span(const gemm_weight<Block> & weight, gemm_shape shape) {
 }
 
 template <typename Block, typename View>
-bool validate_weight(const quant_problem<Block, View> & problem, size_t dst_bytes) {
+bool validate_weight(const quant_problem<Block, View> & problem, const gemm_context & ctx, size_t dst_bytes) {
     if constexpr (std::is_same_v<Block, q41_block>) {
         const auto mode = problem.weight.mode;
         if (mode != q41_zero_point_mode::fixed_8 && mode != q41_zero_point_mode::per_row) {
@@ -135,7 +152,8 @@ bool validate_weight(const quant_problem<Block, View> & problem, size_t dst_byte
         }
     }
     const size_t bytes = quant_weight_span(problem.weight, problem.shape);
-    return bytes && !overlaps(problem.weight.data, bytes, problem.output.data.data(), dst_bytes);
+    return bytes && outside_scratch(ctx, problem.weight.data, bytes) &&
+           !overlaps(problem.weight.data, bytes, problem.output.data.data(), dst_bytes);
 }
 
 size_t image_span(const gemm_im2col_3x3 & col, gemm_shape shape) {
@@ -156,7 +174,7 @@ size_t image_span(const gemm_im2col_3x3 & col, gemm_shape shape) {
     return last ? scratch_bytes(last, col.batch_bytes, batch) : batch;
 }
 
-bool validate_weight(const dense_problem & problem, size_t dst_bytes) {
+bool validate_weight(const dense_problem & problem, const gemm_context & ctx, size_t dst_bytes) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     if (shape.k != 9 && shape.k % 8) {
         return false;
@@ -165,16 +183,23 @@ bool validate_weight(const dense_problem & problem, size_t dst_bytes) {
     const size_t bytes = col ? image_span(*col, shape) :
         span_bytes(row_major_view<const _Float16>(weight.data), weight.stride_bytes, shape.n, shape.k);
     const auto * data = col ? static_cast<const void *>(col->image.data()) : weight.data;
-    return bytes && !overlaps(data, bytes, output.data.data(), dst_bytes);
+    return bytes && outside_scratch(ctx, data, bytes) && !overlaps(data, bytes, output.data.data(), dst_bytes);
 }
 
-bool validate_epilogue(epilogue_params params, gemm_shape shape, const void * dst, size_t dst_bytes) {
+bool validate_epilogue(epilogue_params params, gemm_shape shape, const gemm_context & ctx, const void * dst, size_t dst_bytes) {
     if (params.norm) {
-        return params.norm->eps > 0 && !overlaps(params.norm->weight, shape.n * sizeof(float), dst, dst_bytes);
+        const auto * weight = params.norm->weight;
+        if (!weight) {
+            return params.norm->eps > 0;
+        }
+        const size_t bytes = shape.n * sizeof(float);
+        return params.norm->eps > 0 && uintptr_t(weight) % alignof(float) == 0 &&
+               outside_scratch(ctx, weight, bytes) && !overlaps(weight, bytes, dst, dst_bytes);
     }
     if (params.up) {
         const size_t bytes = span_bytes(params.up->data, params.up->stride_bytes, shape.m, shape.n);
-        return bytes && !overlaps(params.up->data.data(), bytes, dst, dst_bytes);
+        return bytes && outside_scratch(ctx, params.up->data.data(), bytes) &&
+               !overlaps(params.up->data.data(), bytes, dst, dst_bytes);
     }
     return true;
 }
@@ -182,13 +207,14 @@ bool validate_epilogue(epilogue_params params, gemm_shape shape, const void * ds
 template <typename A, typename B, typename C>
 bool validate_operands(const gemm_problem<A, B, C> & problem, const gemm_context & ctx, epilogue_params params) {
     if constexpr (gemm_traits<B>::supported) {
-        if (!ctx.tcm.data.data() || !ctx.tcm.size) {
+        if (!ctx.tcm.size) {
             return false;
         }
     }
     const auto & dst = problem.output;
-    const size_t bytes = checked_output_span(problem.shape, problem.input, dst, ctx.workspace);
-    return bytes && validate_weight(problem, bytes) && validate_epilogue(params, problem.shape, dst.data.data(), bytes);
+    const size_t bytes = checked_output_span(problem.shape, problem.input, dst, ctx);
+    return bytes && validate_weight(problem, ctx, bytes) &&
+           validate_epilogue(params, problem.shape, ctx, dst.data.data(), bytes);
 }
 
 bool validate_ffn(const quant_problem<q41_block> (&problems)[2], const gemm_context & ctx) {
@@ -204,13 +230,14 @@ bool validate_ffn(const quant_problem<q41_block> (&problems)[2], const gemm_cont
         !validate_shape(shape, ctx) || !ctx.tcm.data.data() || !a_panel::is_aligned(ctx.tcm.data.data())) {
         return false;
     }
-    const size_t c0 = checked_output_span(shape, input, first.output, ctx.workspace);
-    const size_t c1 = checked_output_span(shape, input, second.output, ctx.workspace);
+    const size_t c0 = checked_output_span(shape, input, first.output, ctx);
+    const size_t c1 = checked_output_span(shape, input, second.output, ctx);
     const size_t w0 = quant_weight_span(first.weight, shape);
     const size_t w1 = quant_weight_span(second.weight, shape);
     const auto * dst0 = first.output.data.data();
     const auto * dst1 = second.output.data.data();
-    if (!c0 || !c1 || !w0 || !w1 || overlaps(dst0, c0, dst1, c1) ||
+    if (!c0 || !c1 || !w0 || !w1 || !outside_scratch(ctx, first.weight.data, w0) ||
+        !outside_scratch(ctx, second.weight.data, w1) || overlaps(dst0, c0, dst1, c1) ||
         overlaps(dst0, c0, first.weight.data, w0) || overlaps(dst0, c0, second.weight.data, w1) ||
         overlaps(dst1, c1, first.weight.data, w0) || overlaps(dst1, c1, second.weight.data, w1)) {
         return false;
@@ -218,12 +245,13 @@ bool validate_ffn(const quant_problem<q41_block> (&problems)[2], const gemm_cont
     return true;
 }
 
-inline int8_t * aligned_workspace(gemm_buffer workspace, size_t count, size_t stride) {
-    const size_t bytes = scratch_bytes(count, stride, workspace_align - 1);
-    if (!workspace.data.data() || !bytes || bytes > workspace.size) {
+inline int8_t * aligned_workspace(gemm_buffer workspace, size_t count, size_t stride, size_t alignment = workspace_align) {
+    auto * base = workspace.data.data();
+    const size_t bytes = scratch_bytes(count, stride, alignment - 1);
+    if (!base || !count || !bytes || bytes > workspace.size) {
         return nullptr;
     }
-    return reinterpret_cast<int8_t *>(GGML_PAD(uintptr_t(workspace.data.data()), workspace_align));
+    return base + (-uintptr_t(base) & (alignment - 1));
 }
 
 inline size_t partials_bytes(size_t mt, size_t nt, size_t slices, size_t table_bytes = 0) {
@@ -274,6 +302,13 @@ struct int8_q41_plan {
     int8_t *  cache;
     int8_t ** bases;
     size_t    state_offset;
+    size_t    a_offset;
+    size_t    scales_offset;
+};
+
+struct int8_q51_plan {
+    int8_t * a;
+    float *  scales;
 };
 
 struct int8_partition {
@@ -281,8 +316,7 @@ struct int8_partition {
     size_t m_end;
     size_t n_first;
     size_t n_end;
-    size_t lane;
-    size_t lanes;
+    size_t n_step;
     int8_t * a;
     float * scales;
 };
@@ -304,25 +338,23 @@ struct int8_schedule {
                k % block_k == 0 && k <= INT32_MAX / (127 * 127) && tcm_size >= panel_bytes + tile_bytes;
     }
 
-    int8_t * plan_q51() const {
-        return k64 ? aligned_workspace(workspace, mt, tile_bytes) : nullptr;
+    int8_q51_plan plan_q51() const {
+        auto * a = k64 ? aligned_workspace(workspace, mt, tile_bytes) : nullptr;
+        return { a, a ? reinterpret_cast<float *>(a + mt * m_tile * k) : nullptr };
     }
 
     int8_q41_plan plan_q41() const {
         // A K32 panel can also hold the per-column FP32 fallback (K is a multiple of 64).
         static_assert(hp_k * sizeof(_Float16) >= n_tile * sizeof(float), "K32 panel must fit fallback scales");
-        // Share B only for multiple M rounds. PP128's single-round A exchange cannot overlap it.
-        // The shared panels and their per-panel HP flags live until the graph's node barrier.
         const size_t state_offset = (tcm_size - sizeof(panel_state)) & ~(alignof(panel_state) - 1);
         const size_t local_tiles = (tcm_size - panel_bytes) / tile_bytes;
-        auto *       cache       = k64 && mt > local_tiles * nth ?
-                                       aligned_workspace(workspace, nt, panel_bytes + 1) : nullptr;
-        size_t       capacity    = cache ? tcm_size / tile_bytes : local_tiles;
+        auto * cache = k64 && local_tiles < div_round_up(mt, nth) ? aligned_workspace(workspace, nt, panel_bytes + 1) : nullptr;
+        size_t capacity = cache ? tcm_size / tile_bytes : local_tiles;
         const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
         const bool   split_by_m    = k64 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
         size_t       groups        = split_by_m ? target_groups : 1;
         if (!split_by_m) {
-            while (groups < nth && (groups * capacity < mt || nth / groups > nt)) {
+            while (groups < nth && (capacity < div_round_up(mt, groups) || nth / groups > nt)) {
                 do {
                     ++groups;
                 } while (nth % groups);
@@ -330,7 +362,7 @@ struct int8_schedule {
         }
         // With one M16 tile per worker, partition packing independently of GEMM.
         const bool pp128 = nth == 8 && mt == 8 && nt >= 8;
-        auto * shared_a = pp128 && groups * capacity >= mt ? aligned_workspace(workspace, mt, tile_bytes) : nullptr;
+        auto * shared_a = pp128 && groups < nth && capacity >= div_round_up(mt, groups) ? aligned_workspace(workspace, mt, tile_bytes) : nullptr;
         if (pp128 && !shared_a && !split_by_m) {
             groups = std::max(groups, size_t(4));
         }
@@ -341,11 +373,20 @@ struct int8_schedule {
                               state_offset >= panel_bytes + local_tiles * tile_bytes;
         bool ping_pong = false;
         int8_t ** bases = nullptr;
-        if (can_pair && !cache && mt == 32 && (k == 2048 || k == 3072) && groups * capacity >= mt) {
+        if (shared_a && k64 && k >= 1024 && groups == 2 && nt % (2 * lanes) == 0 &&
+            state_offset >= panel_bytes + lanes * tile_bytes) {
+            const size_t offset = mt * tile_bytes;
+            if (aligned_workspace(workspace, 1, offset + nth * sizeof(int8_t *))) {
+                bases     = reinterpret_cast<int8_t **>(shared_a + offset);
+                capacity  = lanes;
+                ping_pong = state_offset >= 2 * panel_bytes + capacity * tile_bytes;
+            }
+        } else if (can_pair && !cache && mt == 32 && (k == 2048 || k == 3072) && capacity >= div_round_up(mt, groups)) {
             bases = reinterpret_cast<int8_t **>(aligned_workspace(workspace, nth, sizeof(int8_t *)));
         } else if (can_pair && cache && local_tiles >= 5 && mt % groups == 0 && nt % (2 * lanes) == 0) {
-            const size_t offset = (nt * (panel_bytes + 1) + 127) & ~size_t(127);
-            if (offset <= workspace.size && workspace.size - offset >= 127 + nth * sizeof(int8_t *)) {
+            const size_t offset = GGML_PAD(nt * (panel_bytes + 1), workspace_align);
+            const size_t available = workspace.size - (workspace_align - 1);
+            if (offset <= available && nth <= (available - offset) / sizeof(int8_t *)) {
                 const size_t tiles      = mt / groups;
                 const size_t rounds     = (tiles + local_tiles - 1) / local_tiles;
                 const size_t dual_tiles = (state_offset - 2 * panel_bytes) / tile_bytes;
@@ -354,18 +395,22 @@ struct int8_schedule {
                 bases     = reinterpret_cast<int8_t **>(cache + offset);
             }
         }
-        return { groups, capacity, shared_a, ping_pong, cache, bases, state_offset };
+        const size_t slots = cache && !bases ? 0 : (ping_pong ? 2 : 1);
+        const size_t a_offset = slots * panel_bytes;
+        const size_t scales_offset = a_offset + capacity * m_tile * k;
+        return { groups, capacity, shared_a, ping_pong, cache, bases, state_offset, a_offset, scales_offset };
     }
 
     int8_partition partition(const int8_q41_plan & plan, size_t ith, int8_t * tcm) const {
         const size_t lanes = nth / plan.groups;
         const size_t group = plan.bases ? (ith / 2 / lanes) * 2 + (ith & 1) : ith / lanes;
         const size_t lane  = plan.bases ? ith / 2 % lanes : ith % lanes;
-        const size_t slots = plan.cache && !plan.bases ? 0 : (plan.ping_pong ? 2 : 1);
-        auto * a = tcm + panel_bytes * slots;
-        auto * scales = reinterpret_cast<float *>(a + plan.capacity * m_tile * k);
+        auto * a = tcm + plan.a_offset;
+        auto * scales = reinterpret_cast<float *>(tcm + plan.scales_offset);
+        const bool interleave = plan.shared_a && plan.bases;
         return { mt * group / plan.groups, mt * (group + 1) / plan.groups,
-                 nt * lane / lanes, nt * (lane + 1) / lanes, lane, lanes, a, scales };
+                 interleave ? 2 * lane : nt * lane / lanes, interleave ? nt : nt * (lane + 1) / lanes,
+                 interleave ? 2 * lanes : 2, a, scales };
     }
 };
 
@@ -545,6 +590,13 @@ q8_ime2_plan plan_q8_ime2(
 
 enum class f16_path { split_n, split_n_blocked, split_mn, paired_k, split_k, stream_k };
 
+struct alignas(pack_align) f16_panel_state {
+    std::atomic<uint64_t> ready{ 0 };
+    std::atomic<uint64_t> done{ 0 };
+};
+
+static_assert(sizeof(f16_panel_state) == pack_align);
+
 struct f16_plan {
     f16_path path;
     size_t kb;
@@ -554,6 +606,8 @@ struct f16_plan {
     size_t slices = 0;
     size_t slots = 0;
     _Float16 * partials = nullptr;
+    uint64_t * bases = nullptr;
+    size_t state_offset = 0;
 };
 
 struct f16_schedule {
@@ -636,7 +690,8 @@ struct f16_schedule {
             }
         }
 
-        plan = { f16_path::paired_k, ks, m_fit, 0, 0, groups, slots, shared };
+        auto * bases = reinterpret_cast<uint64_t *>(shared + groups * mt_count * nt_count * c_panel::tile_elems);
+        plan = { f16_path::paired_k, ks, m_fit, 0, 0, groups, slots, shared, bases, (tcm_size - pack_align) & ~(pack_align - 1) };
         return true;
     }
 
@@ -649,7 +704,7 @@ struct f16_schedule {
                     return { f16_path::stream_k, pitch ? pitch : kb };
                 }
                 if (pitch >= block_k) {
-                    return { f16_path::split_n, pitch };
+                    return { f16_path::split_n, pitch, mt_count * m_tile };
                 }
                 const size_t m_fit = m_capacity(kb);
                 if (m_fit >= m_tile) {
@@ -685,7 +740,10 @@ struct f16_schedule {
 };
 
 inline size_t ffn_pack_bytes(gemm_shape shape) {
-    return GGML_PAD(shape.m, m_tile) * shape.k * sizeof(_Float16) + pack_align - 1;
+    if (!shape.m || !shape.k || shape.m > INT32_MAX || shape.k > INT32_MAX) {
+        return 0;
+    }
+    return scratch_bytes(GGML_PAD(shape.m, m_tile), shape.k * sizeof(_Float16), pack_align - 1);
 }
 
 struct ffn_plan {
@@ -695,11 +753,12 @@ struct ffn_plan {
 
 inline ffn_plan plan_ffn(const f16_schedule & schedule) {
     const size_t kb = schedule.k_capacity(schedule.mt_count * m_tile);
-    const auto & ws = schedule.workspace;
-    if (kb < q41_k || !ws.data.data() || ws.size < ffn_pack_bytes(schedule.shape)) {
+    if (kb < q41_k) {
         return {};
     }
-    return { kb, reinterpret_cast<_Float16 *>(GGML_PAD(uintptr_t(ws.data.data()), pack_align)) };
+    auto * packed = aligned_workspace(schedule.workspace, schedule.mt_count * m_tile,
+                                     schedule.k * sizeof(_Float16), pack_align);
+    return { kb, reinterpret_cast<_Float16 *>(packed) };
 }
 
 // K extent of one block: the packed rows of all M panels, m_pad * kc F16, fit the L2 of a core cluster.
@@ -716,6 +775,7 @@ inline int64_t dense_f16_k_block(int64_t k, int64_t m_pad) {
 struct dense_workspace_layout {
     size_t m_pad;
     size_t k_pad;
+    size_t a_bytes;
     size_t worker_bytes;
     size_t bytes;
 };
@@ -727,24 +787,27 @@ inline dense_workspace_layout dense_layout(size_t nth, size_t m, size_t k) {
     const size_t m_pad = GGML_PAD(m, m_tile);
     const size_t k_pad = GGML_PAD(k, 8);
     const size_t worker_bytes = n_tile * (k_pad * sizeof(_Float16) + m_pad * sizeof(float));
-    const size_t bytes = scratch_bytes(nth, worker_bytes, workspace_align - 1 + m_pad * k_pad * sizeof(_Float16));
-    return { m_pad, k_pad, worker_bytes, bytes };
+    const size_t packed_bytes = m_pad * k_pad * sizeof(_Float16);
+    const size_t bytes = scratch_bytes(nth, worker_bytes, packed_bytes);
+    return { m_pad, k_pad, packed_bytes, worker_bytes, bytes };
 }
 
 struct dense_plan {
     dense_workspace_layout layout;
     _Float16 * a;
+    _Float16 * b;
+    float * tiles;
     size_t kc;
-    size_t tcm_panels;
+    size_t panels;
 };
 
 inline dense_plan plan_dense(gemm_shape shape, const gemm_im2col_3x3 * col, const gemm_context & ctx) {
     const auto layout = dense_layout(ctx.nth, shape.m, shape.k);
-    if (!layout.bytes || ctx.workspace.size < layout.bytes) {
+    if (!layout.bytes) {
         return {};
     }
-    auto * a = reinterpret_cast<_Float16 *>(aligned_workspace(ctx.workspace, layout.m_pad * layout.k_pad, sizeof(_Float16)));
-    if (!a) {
+    auto * base = aligned_workspace(ctx.workspace, 1, layout.bytes);
+    if (!base) {
         return {};
     }
     size_t kc = dense_f16_k_block(layout.k_pad, layout.m_pad);
@@ -753,9 +816,15 @@ inline dense_plan plan_dense(gemm_shape shape, const gemm_im2col_3x3 * col, cons
     }
     const size_t panel_bytes = n_tile * kc * sizeof(_Float16);
     const size_t tile_bytes = layout.m_pad * n_tile * sizeof(float);
-    const size_t panels = ctx.tcm.data.data() && ctx.tcm.size >= panel_bytes + tile_bytes ?
-                          (ctx.tcm.size - panel_bytes) / tile_bytes : 0;
-    return { layout, a, kc, panels };
+    const bool blocked = col || kc < layout.k_pad;
+    auto * scratch = base + layout.a_bytes + ctx.ith * layout.worker_bytes;
+    size_t panels = 1;
+    if (blocked && ctx.tcm.size >= panel_bytes + tile_bytes && uintptr_t(ctx.tcm.data.data()) % pack_align == 0) {
+        scratch = ctx.tcm.data.data();
+        panels = (ctx.tcm.size - panel_bytes) / tile_bytes;
+    }
+    auto * tiles = blocked ? reinterpret_cast<float *>(scratch + panel_bytes) : nullptr;
+    return { layout, reinterpret_cast<_Float16 *>(base), reinterpret_cast<_Float16 *>(scratch), tiles, kc, panels };
 }
 
 const float * up_at(const epilogue_params & params, size_t row, size_t col) {
@@ -1139,22 +1208,18 @@ template <typename View, typename Kernel> struct int8_gemm {
         Kernel::run(a, b, sa, k, direct, { dst, params, m * m_tile, n, m_tile, n_tile });
     }
 
-    void share_a(int8_t * base, int8_t * a, float * sa, size_t first, size_t count, size_t lane) const {
+    void share_a(int8_t * base, const int8_partition & part) const {
         const size_t bytes = m_tile * k;
+        const size_t count = part.m_end - part.m_first;
         auto * scales = reinterpret_cast<float *>(base + nth * bytes);
-        std::memcpy(base + ith * bytes, a + lane * bytes, bytes);
-        std::memcpy(scales + ith * m_tile, sa + lane * m_tile, m_tile * sizeof(float));
+        Kernel::pack_a(input, ith, k, base + ith * bytes, scales + ith * m_tile);
         ctx.runtime.sync();
-        for (size_t i = 0; i < count; ++i) {
-            if (i != lane) {
-                std::memcpy(a + i * bytes, base + (first + i) * bytes, bytes);
-                std::memcpy(sa + i * m_tile, scales + (first + i) * m_tile, m_tile * sizeof(float));
-            }
-        }
+        rvv::memcpy1d(part.a, base + part.m_first * bytes, count * bytes);
+        std::memcpy(part.scales, scales + part.m_first * m_tile, count * m_tile * sizeof(float));
     }
 
-    void run(const gemm_weight<q51_block> & weight, int8_t * a) const {
-        auto * sa = reinterpret_cast<float *>(a + mt * m_tile * k);
+    void run(const gemm_weight<q51_block> & weight, const int8_q51_plan & plan) const {
+        const auto [a, sa] = plan;
         for (size_t m = mt * ith / nth; m < mt * (ith + 1) / nth; ++m) {
             Kernel::pack_a(input, m, k, a + m * m_tile * k, sa + m * m_tile);
         }
@@ -1173,8 +1238,6 @@ template <typename View, typename Kernel> struct int8_gemm {
         };
 
         const auto part = schedule.partition(plan, ith, tcm);
-        const bool hit = plan.shared_a && ctx.reuse_a;
-        ctx.retain_a = plan.shared_a != nullptr;
 
         auto * modes = plan.cache ? plan.cache + nt * panel_bytes : nullptr;
         const size_t side = ith & 1;
@@ -1192,7 +1255,9 @@ template <typename View, typename Kernel> struct int8_gemm {
                 modes[n] = pack_b(n, plan.cache + n * panel_bytes);
             }
         }
-        if (plan.cache || plan.bases) {
+        if (plan.shared_a) {
+            share_a(plan.shared_a, part);
+        } else if (plan.cache || plan.bases) {
             ctx.runtime.sync();
         }
         if (plan.bases) {
@@ -1202,10 +1267,7 @@ template <typename View, typename Kernel> struct int8_gemm {
         size_t seq = 0;
         for (size_t m = part.m_first; m < part.m_end; m += plan.capacity) {
             const size_t count = std::min(plan.capacity, part.m_end - m);
-            if (!hit && plan.shared_a && part.lanes > 1) {
-                Kernel::pack_a(input, ith, k, part.a + part.lane * m_tile * k, part.scales + part.lane * m_tile);
-                share_a(plan.shared_a, part.a, part.scales, m, count, part.lane);
-            } else if (!hit) {
+            if (!plan.shared_a) {
                 for (size_t i = 0; i < count; ++i) {
                     Kernel::pack_a(input, m + i, k, part.a + i * m_tile * k, part.scales + i * m_tile);
                 }
@@ -1224,7 +1286,7 @@ template <typename View, typename Kernel> struct int8_gemm {
             }
             // Peer ready for round r is published after its last read of our slot from r - 1.
             // With alternating slots this precedes reuse in r + 1, even across M chunks.
-            for (size_t n = part.n_first; n + 1 < part.n_end; n += 2) {
+            for (size_t n = part.n_first; n + 1 < part.n_end; n += part.n_step) {
                 const size_t slot   = plan.ping_pong ? (seq & 1) : 0;
                 const size_t offset = slot * panel_bytes;
                 auto *       panel  = b + offset;
@@ -1306,7 +1368,6 @@ template <typename View, typename Kernel> struct f16_gemm {
     const size_t nt_count = div_round_up(n, n_tile);
     const size_t ith = ctx.ith;
     const size_t nth = ctx.nth;
-    const size_t tcm_size = ctx.tcm.size;
     _Float16 * const tcm = reinterpret_cast<_Float16 *>(ctx.tcm.data.data());
 
     void pack_a(_Float16 * a, size_t row, size_t rows, size_t k0, size_t kk, size_t pitch) const {
@@ -1326,7 +1387,7 @@ template <typename View, typename Kernel> struct f16_gemm {
 
     void resident_a(size_t mb, size_t block, size_t pitch, size_t first, size_t end, size_t step) const {
         const size_t rows = std::min(block, m - mb);
-        auto * b = tcm + GGML_PAD(block, m_tile) * pitch;
+        auto * b = tcm + block * pitch;
         for (size_t k0 = 0; k0 < k; k0 += pitch) {
             const size_t kk = std::min(pitch, k - k0);
             for (size_t i = 0; i < rows; i += m_tile) {
@@ -1341,20 +1402,12 @@ template <typename View, typename Kernel> struct f16_gemm {
         }
     }
 
-    void split_n_blocked(size_t kb, size_t m_fit) const {
-        auto * b = tcm + m_fit * kb;
-        for (size_t nt = ith; nt < nt_count; nt += nth) {
-            for (size_t k0 = 0; k0 < k; k0 += kb) {
-                const size_t kk = std::min(kb, k - k0);
-                pack_b(b, problem.weight, nt, k0, kk);
-                for (size_t mb = 0; mb < m; mb += m_fit) {
-                    const size_t rows = std::min(m_fit, m - mb);
-                    for (size_t i = 0; i < rows; i += m_tile) {
-                        pack_a(tcm + i * kb, mb + i, std::min(m_tile, rows - i), k0, kk, kb);
-                        compute_tile(tcm + i * kb, b, problem.output, mb + i, nt, k0, kk);
-                    }
-                }
-            }
+    void split_n(const f16_plan & plan) const {
+        if (ith >= nt_count) {
+            return;
+        }
+        for (size_t mb = 0; mb < m; mb += plan.m_block) {
+            resident_a(mb, plan.m_block, plan.kb, ith, nt_count, nth);
         }
     }
 
@@ -1410,24 +1463,18 @@ template <typename View, typename Kernel> struct f16_gemm {
         const size_t chunks = div_round_up(nt_count, size_t(2));
         const size_t slots = plan.slots;
         const size_t m_fit = plan.m_block;
-        GGML_ASSERT(a_panel::is_aligned(tcm));
         const size_t group = ith / 2;
         const size_t side = ith % 2;
         const size_t k0 = group * ks;
         const size_t slot_size = n_tile * ks;
         // Per-worker TCM: [m_fit x ks A][slots x 32 x ks B][64B ready/done flags].
-        auto * bases = reinterpret_cast<uint64_t *>(plan.partials + groups * mt_count * nt_count * c_panel::tile_elems);
+        auto * bases = plan.bases;
         auto * b = tcm + m_fit * ks;
-        const auto flags = [&](uint64_t base) {
-            return reinterpret_cast<volatile uint64_t *>(base + tcm_size - pack_align);
-        };
         bases[ith] = reinterpret_cast<uint64_t>(tcm);
-        auto * self = flags(bases[ith]);
-        self[0] = 0;
-        self[1] = 0;
+        auto * self = new (ctx.tcm.data.data() + plan.state_offset) f16_panel_state{};
         ctx.runtime.sync();
         const auto * peer_b = reinterpret_cast<const _Float16 *>(bases[ith ^ 1]) + m_fit * ks;
-        const auto * peer = flags(bases[ith ^ 1]);
+        const auto * peer = reinterpret_cast<const f16_panel_state *>(bases[ith ^ 1] + plan.state_offset);
         const auto fill = [&](size_t pos) {
             const size_t nt = (pos + group) % chunks * 2 + side;
             if (nt < nt_count) {
@@ -1441,8 +1488,7 @@ template <typename View, typename Kernel> struct f16_gemm {
             const size_t row = side ? mb + first : mb;
             const size_t count = side ? rows - first : first;
             fill(0);
-            __sync_synchronize();
-            self[0] = seq + 1;
+            self->ready.store(seq + 1, std::memory_order_release);
             for (size_t i = 0; i < count; i += m_tile) {
                 pack_a(tcm + i * ks, row + i, std::min(m_tile, count - i), k0, ks, ks);
             }
@@ -1459,22 +1505,19 @@ template <typename View, typename Kernel> struct f16_gemm {
                 };
                 ++seq;
                 multiply_panel(nt0 + side, b);
-                while (peer[0] < seq) {
+                while (peer->ready.load(std::memory_order_acquire) < seq) {
                 }
-                __sync_synchronize();
                 multiply_panel(nt0 + 1 - side, peer_b);
-                __sync_synchronize();
-                self[1] = seq;
+                self->done.store(seq, std::memory_order_release);
                 // The peer releases a slot after seq for single buffering, seq-1 for double buffering.
                 if (j + 1 < chunks) {
-                    while (peer[1] < seq - (slots - 1)) {
+                    while (peer->done.load(std::memory_order_acquire) < seq - (slots - 1)) {
                     }
                     fill(j + 1);
-                    __sync_synchronize();
-                    self[0] = seq + 1;
+                    self->ready.store(seq + 1, std::memory_order_release);
                 }
             }
-            while (peer[1] < seq) {
+            while (peer->done.load(std::memory_order_acquire) < seq) {
             }
         }
         reduce(plan.partials, groups, nth);
@@ -1550,12 +1593,9 @@ template <typename Kernel> struct dense_gemm {
     // Per-worker scratch is [K block of B][N panels of F32 sums], in TCM when possible.
     void run_blocked() const {
         const int64_t kc = plan.kc;
-        const size_t panel_bytes = n_tile * kc * sizeof(_Float16);
-        auto * scratch = plan.tcm_panels ? reinterpret_cast<char *>(ctx.tcm.data.data()) :
-                                           reinterpret_cast<char *>(a + m_pad * k) + ctx.ith * plan.layout.worker_bytes;
-        const int64_t nb = plan.tcm_panels ? plan.tcm_panels : 1;
-        auto * b     = reinterpret_cast<_Float16 *>(scratch);
-        auto * tiles = reinterpret_cast<float *>(scratch + panel_bytes);
+        const int64_t nb = plan.panels;
+        auto * b = plan.b;
+        auto * tiles = plan.tiles;
         const int64_t panels = (n + 31) / 32;
         const int64_t p_end  = panels * (ctx.ith + 1) / ctx.nth;
         for (int64_t p = panels * ctx.ith / ctx.nth; p < p_end; p += nb) {
@@ -1588,12 +1628,11 @@ template <typename Kernel> struct dense_gemm {
             Kernel::pack_a(a + i * k, problem.input, problem.shape.k, i, int(std::min<int64_t>(16, m - i)));
         }
         ctx.runtime.sync();
-        if (problem.weight.col || plan.kc < size_t(k)) {
+        if (plan.tiles) {
             run_blocked();
             return;
         }
-        auto * b = a + (m_pad + 32 * ctx.ith) * k;
-        GGML_ASSERT((uintptr_t) (b + 32 * k) <= (uintptr_t) ctx.workspace.data.data() + ctx.workspace.size);
+        auto * b = plan.b;
         for (int64_t j = ctx.ith * 32; j < n; j += ctx.nth * 32) {
             const int cols = int(std::min<int64_t>(32, n - j));
             Kernel::pack_b(b, problem.weight, problem.shape.k, j, cols, 0, k);
@@ -1632,18 +1671,19 @@ template <typename Kernel, typename Block, typename View>
 bool run_int8(const quant_problem<Block, View> & problem, gemm_context & ctx, epilogue_params params) {
     const auto & [shape, input, weight, output, epilogue] = problem;
     const int8_schedule schedule{ shape, ctx.nth, ctx.tcm.size, ctx.workspace };
-    if (__riscv_vlenb() != 128 || !schedule.supported(input.is_2d, weight.standalone, gemm_traits<Block>::block_k)) {
+    if (__riscv_vlenb() != 128 || uintptr_t(ctx.tcm.data.data()) % alignof(panel_state) ||
+        !schedule.supported(input.is_2d, weight.standalone, gemm_traits<Block>::block_k)) {
         return false;
     }
     const int8_gemm<View, Kernel> executor{ input, output, ctx, params, schedule };
     if constexpr (std::is_same_v<Block, q41_block>) {
         executor.run(weight, schedule.plan_q41());
     } else {
-        auto * a = schedule.plan_q51();
-        if (!a) {
+        const auto plan = schedule.plan_q51();
+        if (!plan.a) {
             return false;
         }
-        executor.run(weight, a);
+        executor.run(weight, plan);
     }
     return complete<Kernel>(problem, ctx, params);
 }
@@ -1658,13 +1698,12 @@ bool run_f16(const quant_problem<q41_block, View> & problem, gemm_context & ctx,
     const auto plan = schedule.plan(native_output_v<View>);
     const auto executor = [&] { return f16_gemm<View, Kernel>{ problem, ctx, params }; };
     switch (plan.path) {
-        case f16_path::split_n:         executor().resident_a(0, shape.m, plan.kb, ctx.ith, schedule.nt_count, ctx.nth); break;
-        case f16_path::split_n_blocked: executor().split_n_blocked(plan.kb, plan.m_block); break;
+        case f16_path::split_n:
+        case f16_path::split_n_blocked: executor().split_n(plan); break;
         case f16_path::split_mn:        executor().split_mn(plan); break;
         case f16_path::paired_k:        executor().paired_k(plan); break;
         case f16_path::split_k:         executor().split_k(plan); break;
         case f16_path::stream_k: {
-            GGML_ASSERT(plan.kb >= q41_k);
             const Stream kernel(problem.weight.mode, ctx, plan.kb);
             run_tiles(kernel, problem, ctx, params);
             return complete<Stream>(problem, ctx, params);
@@ -1710,14 +1749,13 @@ struct kernel_selection<arch::IME2, compute_type::W16A16,
 template <auto Run, typename A, typename B, typename C>
 bool dispatch(const gemm_problem<A, B, C> & problem, gemm_context & ctx, epilogue_params params) {
     const auto & shape = problem.shape;
-    ctx.retain_a = false;
     if (!validate_shape(shape, ctx)) {
         return false;
     }
     if (!shape.m || !shape.n) {
         return true;
     }
-    return validate_operands(problem, ctx, params) && Run(problem, ctx, params);
+    return validate_scratch(ctx) && validate_operands(problem, ctx, params) && Run(problem, ctx, params);
 }
 
 template <auto Run, typename A, typename B, typename C, typename E>
@@ -1758,11 +1796,15 @@ q8_ime2_result gemm_q8_ime2(gemm_shape shape, const float * input, const uint8_t
 }
 
 size_t gemm_q41_workspace(gemm_shape shape, bool is_2d, int n_threads) {
-    GGML_ASSERT(n_threads > 0);
+    if (n_threads <= 0 || shape.m > INT32_MAX || shape.n > INT32_MAX || !shape.k || shape.k > INT32_MAX) {
+        return 0;
+    }
     const size_t mt = div_round_up(shape.m, m_tile);
     const size_t nt = div_round_up(shape.n, n_tile);
     const size_t partials = partials_bytes(mt, nt, n_threads, max_paired_workers * sizeof(uint64_t));
-    GGML_ASSERT(!mt || !nt || partials);
+    if (mt && nt && !partials) {
+        return 0;
+    }
     const size_t gemv = plan_small_m(shape, is_2d, false, 0).workspace_bytes;
     return std::max(partials, GGML_PAD(gemv, sizeof(int64_t)));
 }
@@ -1772,12 +1814,12 @@ size_t gemm_f16_ffn_workspace(gemm_shape shape) {
 }
 
 size_t dense_f16_workspace(int n_threads, size_t m, size_t k) {
-    return dense_layout(n_threads, m, k).bytes;
+    const size_t bytes = n_threads > 0 ? dense_layout(n_threads, m, k).bytes : 0;
+    return bytes ? scratch_bytes(1, bytes, workspace_align - 1) : 0;
 }
 
 bool gemm_dispatch_ffn(const quant_problem<q41_block> (&problems)[2], gemm_context & ctx, bool trace) {
-    ctx.retain_a = false;
-    if (!validate_ffn(problems, ctx)) {
+    if (!validate_scratch(ctx) || !validate_ffn(problems, ctx)) {
         return false;
     }
     const auto plan = plan_ffn({ problems[0].shape, ctx.nth, ctx.tcm.size, ctx.workspace });

@@ -141,7 +141,6 @@ bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx)
         return gemm_dispatch<arch::IME2, compute_type::W16A16>(problem, ctx);
     } else if constexpr (std::is_same_v<B, q51_block>) {
         if (!w8a8_prefill_enabled() && problem.shape.m && problem.shape.n) {
-            ctx.retain_a = false;
             return false;
         }
         return gemm_dispatch<arch::IME2, compute_type::W8A8>(problem, ctx);
@@ -328,12 +327,11 @@ using spacemit_kernels::q41_block;
 using spacemit_kernels::q41_zero_point_mode;
 using spacemit_kernels::q51_block;
 
-static gemm::gemm_context make_gemm_context(ggml::spacemit::context & ctx, const ggml_tensor * activation) {
+static gemm::gemm_context make_gemm_context(ggml::spacemit::context & ctx, size_t tcm_size) {
     return {
         *ctx.runtime, ctx.ith, ctx.nth,
         { gemm::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
-        { gemm::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
-        ctx.a_reuse_src == activation,
+        { gemm::gemm_byte_view::from_raw(ctx.shared.data), tcm_size },
     };
 }
 
@@ -611,7 +609,7 @@ private:
         if constexpr (std::is_same_v<BLOC_TYPE, block_q5_K> && INTER_SIZE == 32 && NB_COLS == 32) {
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
                 src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
-                auto exec = make_gemm_context(ctx, src1);
+                auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
                 if (gemm::gemm_dispatch(make_gemm_problem<q51_block>(op), exec)) {
                     return;
                 }
@@ -673,7 +671,7 @@ private:
         if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> && NB_COLS == 32 && INTER_SIZE == QK8_0) {
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && quantize_a_i8_r4 && tcm_buffer) {
                 const auto result = gemm::gemm_q8_ime2(gemm_shape_of(op), feature, static_cast<const uint8_t *>(w_data),
-                                                       output, row_stride_a, row_stride_b, make_gemm_context(ctx, src1));
+                                                       output, row_stride_a, row_stride_b, make_gemm_context(ctx, ctx.shared.size));
                 if (result.completed_rows == gemm_m) {
                     return;
                 }
@@ -1644,7 +1642,7 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
 
 static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op,
                                    const gemm::gemm_im2col_3x3 * col = nullptr) {
-    auto exec = make_gemm_context(ctx, op->src[1]);
+    auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
     using input  = gemm::row_major_view<const _Float16>;
     using output = gemm::row_major_view<float>;
     const gemm::gemm_problem<input, _Float16, output> problem{
@@ -2287,12 +2285,8 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        auto exec = make_gemm_context(ctx, op->src[1]);
-        const bool ok = gemm::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
-        if (ok && exec.retain_a) {
-            ctx.a_retained_src = op->src[1];
-        }
-        return ok;
+        auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+        return gemm::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
     }
 
     bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
@@ -2304,7 +2298,7 @@ class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
         static const bool trace = getenv("GGML_SPACEMIT_FFN_TRACE") != nullptr;
         const bool eligible = ggml_spacemit_ffn_f16_eligible(first, second);
         if (eligible) {
-            auto exec = make_gemm_context(ctx, first->src[1]);
+            auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
             const quant_gemm_problem<q41_block> problems[] = {
                 make_gemm_problem<q41_block>(first, Mode), make_gemm_problem<q41_block>(second, Mode),
             };

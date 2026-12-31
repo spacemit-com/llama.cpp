@@ -137,8 +137,6 @@ struct gemm_context {
     uint32_t nth;
     gemm_buffer workspace;
     gemm_buffer tcm;
-    bool reuse_a;
-    bool retain_a = false;
 };
 
 template <typename View, typename T>
@@ -301,7 +299,8 @@ bool execute_small_m(const gemm_problem<row_major_view<const float>, q41_block, 
 
 }  // namespace detail
 
-// An explicit request never changes precision. All workers must use the same problem and scratch sizes.
+// An explicit request never changes precision. Workers share a problem and workspace, and lend disjoint TCM spans
+// capped at the smallest available worker capacity. Synchronize the team before reusing shared scratch.
 // On failure the output is untouched, so the caller may retry with a different implementation.
 template <arch Arch, compute_type Compute, typename A, typename B, typename C, typename E>
 bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx) {
