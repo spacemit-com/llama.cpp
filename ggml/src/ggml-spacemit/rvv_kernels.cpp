@@ -155,8 +155,7 @@ __attribute__((noinline)) static void vec_dot_bf16_columns(
     __riscv_vse32(out, __riscv_vfncvt_f(sum, vl), vl);
 }
 
-// One lane per output column. Load eight rows of the existing N128 weight panel before
-// the widening shifts. Keep each product in F32 and accumulate it in K order in F64.
+// Each lane maps to one output column of the N128 weight panel.
 static inline void dot_bf16_8rows(size_t k, const uint16_t * w, const float * x, float * out) {
     asm volatile(
         "vsetvli         t0, zero, e64, m2, ta, ma  \n\t"
@@ -5796,7 +5795,6 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const int64_t i1 = ir % op->ne[1];
 
         if (i2 != last_i2) {
-            // Text tokens can share one angle sequence across the four IMROPE sections.
             if (simple_angles && pos[i2] == pos[i2 + ne2] && pos[i2] == pos[i2 + 2 * ne2] &&
                 pos[i2] == pos[i2 + 3 * ne2]) {
                 float theta = static_cast<float>(pos[i2]);
@@ -5885,7 +5883,6 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         T * dst_row   = (T *) ((char *) op->data + i3 * op->nb[3] + i2 * op->nb[2] + i1 * op->nb[1]);
 
         if constexpr (std::is_same_v<T, float>) {
-            // All heads at one position share the same 32 rotation pairs.
             if (rotate_heads) {
                 constexpr size_t vl = 32;
                 const auto pairs = __riscv_vlseg2e32_v_f32m1x2(cache, vl);

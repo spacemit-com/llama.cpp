@@ -548,8 +548,6 @@ static __attribute__((noinline)) void mul_mat_bf16_4x32(
     __riscv_vse32_v_f32m1(out[3], __riscv_vfncvt_f_f_w_f32m1(sum3, vl), vl);
 }
 
-// Process eight tokens against 32 weights at once. Each output retains its own
-// F64 accumulator and consumes the four successive K rows in order.
 static __attribute__((noinline)) void mul_mat_bf16_8x32(
         size_t k, const float * w, const float * rhs, float * out, size_t stride) {
     const float * a0 = rhs;
@@ -730,7 +728,7 @@ static void forward_mul_mat_bf16_blocked(ggml::spacemit::context & ctx, ggml_ten
         for (int64_t r = first; widen && r < end; ++r) {
             widen = bf16_widen_safe(reinterpret_cast<const float *>(rhs_batch + r * src1->nb[1]), k);
         }
-        // Stage the original F32 rows after the packed weights in worker-local TCM.
+        // The F32 rows follow the packed weights in worker-local TCM.
         const bool unroll = widen && vl == channels && k % 4 == 0 && src1->nb[1] == (size_t) k * sizeof(float) &&
                             ctx.shared.data && scratch_stride + 4 * src1->nb[1] <= ctx.shared.size;
         int64_t token = first;
