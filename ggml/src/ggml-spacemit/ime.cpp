@@ -778,15 +778,47 @@ private:
         GGML_ASSERT(barrier_idx < static_cast<int64_t>(spine_init_barrier_count));
         spine_barrier_t * cur_barrier = &global_spine_env_info.init_barrier[barrier_idx];
 
-        bool    direct_decode = false;
-        bool    overlap_first = false;
-        bool    overlap_tail  = false;
-        int64_t staged_n_cols = NB_COLS;
+        int32_t * next_panel    = nullptr;
+        bool      direct_decode = false;
+        bool      overlap_first = false;
+        bool      overlap_tail  = false;
+        int64_t   staged_n_cols = NB_COLS;
 #if defined(RISCV64_SPACEMIT_IME2)
         if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> &&
                       NB_COLS == q8_ime2_plan::panel_cols && INTER_SIZE == QK8_0) {
+            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_F32 && nth == q8_ime2_plan::workers &&
+                gemm_k == 2048 && gemm_n == 256 && quantize_a_i8_r4 && tcm_buffer != nullptr &&
+                ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+                const auto * weights = static_cast<const uint8_t *>(w_data);
+                if (gemm_m == 512 && spacemit_kernels::ime2::gemm_q8_0_tiled(
+                        feature, weights, output, gemm_k, gemm_n, ith, tcm_buffer, tcm_buffer_size)) {
+                    return;
+                }
+                constexpr int64_t packed_row = 2048 + (2048 / QK8_0) * sizeof(float);
+                if (__riscv_vlenb() == 128 && gemm_m == 1 && tcm_buffer_size >= packed_row &&
+                    gemm_workspace_size >= packed_row) {
+                    spacemit_kernels::ime2::gemm_q8_0_m1_split(ctx, feature, weights, output, quant_a_buffer, gemm_k);
+                    return;
+                }
+            }
             if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && nth == q8_ime2_plan::workers &&
                 quantize_a_i8_r4 && tcm_buffer != nullptr) {
+                const bool short_k = (gemm_k == 256 || gemm_k == 512) && gemm_n >= 2048 && gemm_n % 128 == 0;
+                if (gemm_m == 512 && (short_k || (gemm_k >= 2048 && gemm_k % 2048 == 0 && gemm_n >= 256)) &&
+                    ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    spacemit_kernels::ime2::gemm_q8_0_tiled(feature, (const uint8_t *) w_data, output,
+                                                           gemm_k, gemm_n, ith,
+                                                           tcm_buffer, tcm_buffer_size)) {
+                    return;
+                }
+                constexpr int64_t packed_row = 4096 + (4096 / QK8_0) * sizeof(float);
+                if (__riscv_vlenb() == 128 && gemm_m == 1 && gemm_k == 4096 && gemm_n == 2048 &&
+                    tcm_buffer_size >= packed_row && gemm_workspace_size >= packed_row + (int64_t) sizeof(int32_t) &&
+                    ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+                    spacemit_kernels::ime2::gemm_q8_0_m1_split(ctx, feature, static_cast<const uint8_t *>(w_data),
+                                                              output, quant_a_buffer, gemm_k);
+                    return;
+                }
                 constexpr int64_t group = q8_ime2_plan::workers * q8_ime2_plan::kernel_rows;
                 const int64_t head_m = gemm_m > group ? gemm_m - gemm_m % group : gemm_m;
                 const auto plan = plan_q8_ime2(head_m, gemm_n, b_k_blks, nth, row_stride_a, row_stride_b,
@@ -807,9 +839,9 @@ private:
                     const int64_t step = direct_b ? nth : 1;
                     for (int64_t offset = 0; offset < rows; offset += tile_m) {
                         const int64_t m = m0 + offset * step;
-                        for (int64_t i = 0; i < tile_m; i += row_align) {
+                        for (int64_t i = 0; i < tile_m; i += q8_ime2_plan::kernel_rows) {
                             const float * x = feature + (m + i) * gemm_k;
-                            spacemit_kernels::rvv::quantize_q8_0_m4(x, gemm_k, a + i * row_stride_a);
+                            spacemit_kernels::rvv::quantize_q8_0_m8(x, gemm_k, a + i * row_stride_a);
                         }
                         for (int64_t n = n0; n < gemm_n; n += n_parts * tile_n) {
                             const int64_t count = std::min(tile_n, gemm_n - n);
@@ -837,23 +869,63 @@ private:
                     overlap_first = plan.overlap_first;
                     overlap_tail  = plan.overlap_tail;
                     staged_n_cols = plan.tile_n;
+
+                    if (gemm_m == 1 && gemm_n % (nth * NB_COLS) == 0 && gemm_workspace_size <= tcm_buffer_size) {
+                        if (__riscv_vlenb() == 128 && gemm_k == 512 && gemm_n == 2048) {
+                            constexpr int64_t readers = 3;
+                            const int64_t rank = 2 * (ith % 4) + ith / 4;
+                            if (rank < readers) {
+                                const int64_t panels = gemm_n / NB_COLS;
+                                const int64_t lo = rank * panels / readers * NB_COLS;
+                                const int64_t hi = (rank + 1) * panels / readers * NB_COLS;
+                                const auto * b = static_cast<const uint8_t *>(w_data) + lo * row_stride_b;
+                                spacemit_kernels::ime2::gemm_q8_0_m1_512(feature, b, output + lo, hi - lo,
+                                                                         static_cast<uint8_t *>(tcm_buffer));
+                            }
+                            return;
+                        }
+                        if (gemm_k > 0 && gemm_k <= 512 && gemm_n >= 2048) {
+                            if (ith % 4 < 2) {
+                                auto *        a       = static_cast<uint8_t *>(tcm_buffer);
+                                const auto *  weights = static_cast<const uint8_t *>(w_data);
+                                const int64_t cols    = gemm_n / (nth / 2);
+                                const int64_t first   = (2 * (ith % 4) + ith / 4) * cols;
+                                quantize_a_i8_r1(a_blk_len, feature, gemm_k, a);
+                                gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, weights + first * row_stride_b,
+                                            nullptr, output + first, 1, cols, b_k_blks, gemm_n);
+                            }
+                            return;
+                        }
+                        const size_t row_bytes = a_k_blks * spacemit_kernels::q8_blk_size(a_blk_len, true);
+                        const size_t offset    = GGML_PAD(row_bytes, 64);
+                        if (gemm_n >= 512 && gemm_k >= 2048 && gemm_n <= INT32_MAX &&
+                            offset + sizeof(int32_t) <= (size_t) gemm_workspace_size) {
+                            // The counter follows the quantized row at a 64-byte boundary.
+                            next_panel = reinterpret_cast<int32_t *>(quant_a_buffer + offset);
+                            if (ith == 0) {
+                                *next_panel = 0;
+                            }
+                            overlap_first = false;
+                        }
+                    }
                 }
             }
         }
 #endif
 
+        const bool staged_tail = overlap_tail && gemm_k == 8192 && gemm_n == 260;
+        const int  rank = 2 * (ith % 4) + ith / 4;
         if (gemm_m == 1) {
             const int64_t blk_stride_1row =
                 q8_al_layout() ? (int64_t) spacemit_kernels::q8_blk_size(a_blk_len, true) : block_stride_a;
-            // Even workers stage the first weight panels while the odd workers quantize disjoint K blocks.
             const int nquant          = overlap_first ? nth / 2 : nth;
-            const int iquant          = overlap_first ? ith / 2 : ith;
+            const int iquant          = staged_tail ? std::max(rank - 3, 0) : (overlap_first ? ith / 2 : ith);
             const int task_per_thread = spacemit_kernels::div_round_up(a_k_blks, nquant);
             const int a_blk_start     = iquant * task_per_thread;
             const int a_blk_end       = std::min(a_blk_start + task_per_thread, (int) a_k_blks);
-            if (overlap_first && ith % 2 == 0) {
+            if (overlap_first && (staged_tail ? (rank < 3 || rank == 7) : ith % 2 == 0)) {
                 const int64_t bytes = per_nb_cols_wsize;
-                const int64_t panel = overlap_tail && ith == 0 ? nth : ith;
+                const int64_t panel = staged_tail ? (rank == 7 ? nth : rank) : (overlap_tail && ith == 0 ? nth : ith);
                 auto *       dst = static_cast<uint8_t *>(tcm_buffer) + gemm_workspace_size;
                 const auto * src = static_cast<const uint8_t *>(w_data) + panel * bytes;
                 // q8_0x32_lane_arrange stores each group of eight columns as
@@ -861,7 +933,7 @@ private:
                 // lanes of the second. Preserve the full K32 pitch for GEMV.
                 constexpr size_t lanes = 8;
                 constexpr size_t half_k = QK8_0 / 2;
-                const size_t tail = overlap_tail && ith == 0 ? gemm_n - nth * NB_COLS : 0;
+                const size_t tail = overlap_tail && panel == nth ? gemm_n - nth * NB_COLS : 0;
                 const size_t used = NB_COLS * sizeof(ggml_fp16_t) + (lanes + tail) * half_k;
                 if (tail && tail <= lanes && used <= __riscv_vsetvlmax_e8m2()) {
                     const int64_t pitch = bytes / b_k_blks;
@@ -902,12 +974,45 @@ private:
 
         ctx.sync();
 
+        if (next_panel != nullptr) {
+            if (ith % 4 < 2) {
+                auto * a = static_cast<uint8_t *>(tcm_buffer);
+                spacemit_kernels::rvv::memcpy1d(a, quant_a_buffer, a_k_blks * spacemit_kernels::q8_blk_size(QK8_0, true));
+                const auto * weights = static_cast<const uint8_t *>(w_data);
+                for (;;) {
+                    const int64_t index = __atomic_fetch_add(next_panel, 1, __ATOMIC_RELAXED);
+                    if (index >= gemm_n / NB_COLS) {
+                        break;
+                    }
+                    const bool    spread = gemm_k == 4096 && gemm_n == 64 * NB_COLS;
+                    const int64_t n      = (spread ? (index * 7 % 64) : index) * NB_COLS;
+                    gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, weights + n * row_stride_b, nullptr,
+                                output + n, 1, NB_COLS, b_k_blks, gemm_n);
+                }
+            }
+            return;
+        }
+
         if (overlap_first || direct_decode) {
             auto * a = static_cast<uint8_t *>(tcm_buffer);
             auto * b = a + gemm_workspace_size;
             spacemit_kernels::rvv::memcpy1d(a, quant_a_buffer, gemm_workspace_size);
             const bool odd = ith % 2 != 0;
             const int64_t panel_bytes = NB_COLS * row_stride_b;
+            if (staged_tail) {
+                if (rank < 3 || rank == 7) {
+                    const int64_t col = (rank == 7 ? nth : rank) * NB_COLS;
+                    const int64_t len = rank == 7 ? gemm_n - col : NB_COLS;
+                    gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, b, nullptr, output + col, 1, len, b_k_blks, gemm_n);
+                }
+                if (rank < 5) {
+                    const int64_t col = (rank + 3) * NB_COLS;
+                    const auto * panel = static_cast<const uint8_t *>(w_data) + col * row_stride_b;
+                    gemm_kernel(spacemit_kernels::a_pack::r1, b_blk_len, a, panel, nullptr, output + col, 1,
+                                NB_COLS, b_k_blks, gemm_n);
+                }
+                return;
+            }
             if (overlap_tail) {
                 // Worker 0 stages the padded ninth panel and writes only the valid tail columns.
                 if (ith == 0) {

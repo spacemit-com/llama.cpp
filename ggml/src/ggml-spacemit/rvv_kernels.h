@@ -58,6 +58,8 @@ constexpr size_t q8_hp_al_align = 128;
 constexpr size_t q8_m4al_hdr_size     = (4 * (sizeof(float) + sizeof(int16_t)) + 63) / 64 * 64;
 constexpr size_t q8_m4al_blk_size     = q8_m4al_hdr_size + 4 * 32;
 constexpr size_t q8_m4al_row_blk_size = q8_m4al_blk_size / 4;
+constexpr size_t q8_m8_hdr_size       = 2 * q8_m4al_hdr_size;
+constexpr size_t q8_m8_blk_size       = 2 * q8_m4al_blk_size;
 static_assert(q8_m4al_hdr_size == 64 && q8_m4al_blk_size == 192, "i8i8 group layout");
 
 namespace rvv {
@@ -366,7 +368,7 @@ void forward_mul_mat_f32_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst, c
 void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
                               const uint16_t * packed_weights, size_t block_cols);
 #endif
-void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
+void quantize_q8_0_m8(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
 void quantize_a_i8_r4_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
 void quantize_a_i8_r4_hp_al(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr);
 void quantize_a_i8_r4_hp_rows(size_t blk_len, const float * const rows[4], size_t count_k, uint8_t * quant_a_ptr);
