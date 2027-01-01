@@ -526,25 +526,14 @@ static int repack_q3_k_to_q3_k_32_bl(ggml_tensor *              t,
                     }
                 }
 
-                //memcpy(dst->hmask + i * 32, src_block->hmask, 32);
-
-                // from nrows_interleaved * [32byte]
-                // to 16 * [nrows_interleaved * uint16_t]
-                uint16_t * dst_mask = ((uint16_t *) dst->hmask) + i;
-                for (int j = 0; j < 16; j++, dst_mask += nrows_interleaved) {
-                    uint8_t   b_shift    = j / 2;
-                    uint8_t * b_mask_col = (uint8_t *) (src_block->hmask + (j % 2) * 16);
-                    // b0 - b15
-                    uint16_t  msk_out_0  = 0;
-
-                    for (int k = 0; k < 8; k++) {
-                        msk_out_0 |= (uint16_t) ((b_mask_col[k] >> b_shift) & 0x01) << k;
+                // Each 16-bit mask covers one K16 group. The two halves alternate in K order.
+                for (int half = 0; half < 2; ++half) {
+                    const auto h = __riscv_vle8_v_u8m1(src_block->hmask + half * 16, 16);
+                    for (int bit = 0; bit < 8; ++bit) {
+                        const auto plane = __riscv_vand_vx_u8m1(h, 1u << bit, 16);
+                        const auto mask  = __riscv_vmsne_vx_u8m1_b8(plane, 0, 16);
+                        __riscv_vsm_v_b8(dst->hmask + ((2 * bit + half) * nrows_interleaved + i) * 2, mask, 16);
                     }
-                    for (int k = 8; k < 16; k++) {
-                        msk_out_0 |= (uint16_t) ((b_mask_col[k] >> b_shift) & 0x01) << k;
-                    }
-
-                    dst_mask[0] = msk_out_0;
                 }
 
                 dst->scales16[i] = src_block->d;
