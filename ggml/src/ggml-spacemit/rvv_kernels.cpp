@@ -8,6 +8,7 @@
 #include "../ggml-cpu/vec.h"
 #include "string.h"
 
+#include "prefix.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -1122,6 +1123,20 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
 
         const int64_t k_tile_byte_stride = ic_tile_step * (int64_t) sizeof(_Float16);
 
+        static const bool trim_enabled = k3_mask::enabled("K3_FA_DECODE");
+        if (trim_enabled && mp && slope == 1.0f && DK == 128 && DV == 128 && nek1 > 0 && nek1 <= 256) {
+            int limit = 0;
+            for (int m = 0; m < n_mask_rows; ++m) {
+                const auto * row = (const ggml_fp16_t *) ((const char *) mp + m * mask_row_stride);
+                const int visible = k3_mask::row_length(row, (int) nek1);
+                if (visible < 0) {
+                    limit = (int) nek1;
+                    break;
+                }
+                limit = std::max(limit, visible);
+            }
+            nek1 = limit;
+        }
         int64_t ic_step = 0;
         for (int64_t ic = 0; ic < nek1; ++ic) {
             // No pending tile needs flushing when all preceding rows were masked.
