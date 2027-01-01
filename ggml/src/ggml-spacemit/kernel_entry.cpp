@@ -344,13 +344,15 @@ struct int8_schedule {
         return { a, a ? reinterpret_cast<float *>(a + mt * m_tile * k) : nullptr };
     }
 
-    int8_q41_plan plan_q41() const {
+    int8_q41_plan plan_q41(size_t extra_per_tile = 0) const {
         // A K32 panel can also hold the per-column FP32 fallback (K is a multiple of 64).
         static_assert(hp_k * sizeof(_Float16) >= n_tile * sizeof(float), "K32 panel must fit fallback scales");
         const size_t state_offset = (tcm_size - sizeof(panel_state)) & ~(alignof(panel_state) - 1);
-        const size_t local_tiles = (tcm_size - panel_bytes) / tile_bytes;
+        // A fused head needs one private accumulator tile per resident M16 input.
+        const size_t resident_bytes = tile_bytes + extra_per_tile;
+        const size_t local_tiles = (tcm_size - panel_bytes) / resident_bytes;
         auto * cache = k64 && local_tiles < div_round_up(mt, nth) ? aligned_workspace(workspace, nt, panel_bytes + 1) : nullptr;
-        size_t capacity = cache ? tcm_size / tile_bytes : local_tiles;
+        size_t capacity = cache ? tcm_size / resident_bytes : local_tiles;
         const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
         const bool   split_by_m    = k64 && nth == 8 && mt >= target_groups && nt >= 8 / target_groups;
         size_t       groups        = split_by_m ? target_groups : 1;
@@ -369,12 +371,13 @@ struct int8_schedule {
         }
 
         const size_t lanes = nth / groups;
-        // TCM: [one or two N32 panels][A tiles][A scales][pair state].
+        // TCM: [optional N32 panels][A tiles][A scales][optional head tiles][pair state].
         const bool can_pair = k64 && nth == 8 && groups >= 2 && nt >= 2 * lanes &&
-                              state_offset >= panel_bytes + local_tiles * tile_bytes;
+                              state_offset >= panel_bytes + local_tiles * resident_bytes;
         bool ping_pong = false;
         int8_t ** bases = nullptr;
-        if (shared_a && k64 && k >= 1024 && groups == 2 && nt % (2 * lanes) == 0 &&
+        // Interleaving N32 pairs across workers would split a head.
+        if (!extra_per_tile && shared_a && k64 && k >= 1024 && groups == 2 && nt % (2 * lanes) == 0 &&
             state_offset >= panel_bytes + lanes * tile_bytes) {
             const size_t offset = mt * tile_bytes;
             if (aligned_workspace(workspace, 1, offset + nth * sizeof(int8_t *))) {
@@ -390,7 +393,8 @@ struct int8_schedule {
             if (offset <= available && nth <= (available - offset) / sizeof(int8_t *)) {
                 const size_t tiles      = mt / groups;
                 const size_t rounds     = (tiles + local_tiles - 1) / local_tiles;
-                const size_t dual_tiles = (state_offset - 2 * panel_bytes) / tile_bytes;
+                const size_t dual_tiles = state_offset >= 2 * panel_bytes ?
+                    (state_offset - 2 * panel_bytes) / resident_bytes : 0;
                 ping_pong = dual_tiles * rounds >= tiles;
                 capacity  = ping_pong ? dual_tiles : local_tiles;
                 bases     = reinterpret_cast<int8_t **>(cache + offset);
@@ -782,6 +786,8 @@ template <typename View> struct int8_kernel {
     }
 };
 
+constexpr size_t imrope_width = 256;
+constexpr size_t imrope_dims = 64;
 constexpr size_t head_dim = 128;
 using head_tile = row_major_tile<float, m_tile, head_dim, tile_scope::full_row>;
 
@@ -800,22 +806,73 @@ struct rmsnorm_rope_stage {
 
 bool valid_rope_inputs(const quant_problem<q41_block> & problem, const rmsnorm_rope_params & p, const gemm_context & ctx) {
     const auto & shape = problem.shape;
-    if (!validate_shape(shape, ctx) || !shape.m || !shape.n || shape.n % head_dim || shape.k % hp_k ||
+    const size_t width = p.imrope ? imrope_width : head_dim;
+    if (!validate_shape(shape, ctx) || !shape.m || !shape.n || shape.n % width || shape.k % hp_k ||
+        (p.query && (!p.imrope || shape.n % (2 * width))) ||
         problem.weight.mode != q41_zero_point_mode::fixed_8 || !validate_scratch(ctx) ||
         (p.position_count != 1 && p.position_count != shape.m) || !p.n_dims || p.n_dims > head_dim || p.n_dims % 2 ||
         !p.norm.weight || !std::isfinite(p.norm.eps) || !(p.freq_base > 0) || !std::isfinite(p.freq_base) ||
         !(p.freq_scale > 0) || !std::isfinite(p.freq_scale) || !std::isfinite(p.attn_factor)) {
         return false;
     }
-    const auto & out = problem.output;
-    const size_t bytes = checked_output_span(shape, problem.input, out, ctx);
-    const auto valid = [&](const auto * ptr, size_t count) {
-        return uintptr_t(ptr) % alignof(std::remove_reference_t<decltype(*ptr)>) == 0 && outside_scratch(ctx, ptr, count * sizeof(*ptr)) &&
-               !overlaps(ptr, count * sizeof(*ptr), out.data.data(), bytes);
+    if (p.imrope) {
+        if (p.n_dims != imrope_dims || p.position_count != shape.m || p.neox) {
+            return false;
+        }
+        size_t pairs = 0;
+        for (int section : p.sections) {
+            if (section < 0 || size_t(section) > imrope_dims / 2) {
+                return false;
+            }
+            pairs += section;
+        }
+        if (pairs != imrope_dims / 2) {
+            return false;
+        }
+    }
+    const auto valid_output = [&](const f32_output & out, size_t cols) {
+        const size_t bytes = checked_output_span({ shape.m, cols, shape.k }, problem.input, out, ctx);
+        auto projection = problem;
+        projection.output = out;  // validate against the entire original weight, including Gate
+        const auto valid = [&](const auto * ptr, size_t count) {
+            return uintptr_t(ptr) % alignof(float) == 0 && outside_scratch(ctx, ptr, count * sizeof(float)) &&
+                   !overlaps(ptr, count * sizeof(float), out.data.data(), bytes);
+        };
+        return bytes && validate_weight(projection, ctx, bytes) &&
+               validate_epilogue({ false, nullptr, &p.norm }, { shape.m, width, shape.k }, ctx, out.data.data(), bytes) &&
+               valid(p.positions, p.position_count * (p.imrope ? 4 : 1)) && (!p.freq_factors || valid(p.freq_factors, p.n_dims / 2));
     };
-    return bytes && validate_weight(problem, ctx, bytes) &&
-           validate_epilogue({ false, nullptr, &p.norm }, { shape.m, head_dim, shape.k }, ctx, out.data.data(), bytes) &&
-           valid(p.positions, p.position_count) && (!p.freq_factors || valid(p.freq_factors, p.n_dims / 2));
+    const auto & out = problem.output;
+    if (!valid_output(out, shape.n)) {
+        return false;
+    }
+    if (!p.query) {
+        return true;
+    }
+    const size_t stride = shape.n / 2 * sizeof(float);
+    return valid_output({ row_major_view<float>(p.query), stride }, shape.n / 2) &&
+           !overlaps(p.query, shape.m * stride, out.data.data(), span_bytes(out.data, out.stride_bytes, shape.m, shape.n));
+}
+
+// Interleave temporal/height/width frequencies, using the fourth plane for the
+// remainder. Advance all four angles per pair, just like forward_rope_impl.
+void prepare_imrope_angles(const rmsnorm_rope_params & p, float * angles, const gemm_context & ctx) {
+    const float step = std::pow(p.freq_base, -2.0f / imrope_dims);
+    const size_t m = p.position_count;
+    for (size_t i = ctx.ith; i < m; i += ctx.nth) {
+        float theta[] = { float(p.positions[i]), float(p.positions[m + i]),
+                          float(p.positions[2 * m + i]), float(p.positions[3 * m + i]) };
+        float * row = angles + i * imrope_dims;
+        for (size_t j = 0; j < imrope_dims / 2; ++j) {
+            const size_t axis = j < 3 * size_t(p.sections[j % 3]) ? j % 3 : 3;
+            const float angle = p.freq_scale * (theta[axis] / (p.freq_factors ? p.freq_factors[j] : 1.0f));
+            row[j] = std::cos(angle) * p.attn_factor;
+            row[j + imrope_dims / 2] = std::sin(angle) * p.attn_factor;
+            for (float & value : theta) {
+                value *= step;
+            }
+        }
+    }
 }
 
 void prepare_rope_angles(const rmsnorm_rope_params & p, float * angles, const gemm_context & ctx) {
@@ -1110,6 +1167,14 @@ template <typename View, typename Kernel> struct int8_gemm {
     }
 
     void run(const gemm_weight<q41_block> & weight, const int8_q41_plan & plan) const {
+        run_panels(weight, plan, [&](const int8_t * a, const int8_t * panel, const float * scales,
+                                     size_t m, size_t n, bool direct, size_t) {
+            multiply(a, panel, scales, m, n, direct);
+        });
+    }
+
+    template <typename Multiply>
+    void run_panels(const gemm_weight<q41_block> & weight, const int8_q41_plan & plan, Multiply compute) const {
         const auto pack_b = [&](size_t n, int8_t * panel) {
             return Kernel::pack_b(weight, n, k, panel);
         };
@@ -1151,7 +1216,7 @@ template <typename View, typename Kernel> struct int8_gemm {
             }
             const auto multiply_panel = [&](size_t n, const int8_t * panel, bool direct) {
                 for (size_t i = 0; i < count; ++i) {
-                    multiply(part.a + i * m_tile * k, panel, part.scales + i * m_tile, m + i, n, direct);
+                    compute(part.a + i * m_tile * k, panel, part.scales + i * m_tile, m + i, n, direct, i);
                 }
             };
             if (!plan.bases) {
@@ -1192,6 +1257,66 @@ template <typename View, typename Kernel> struct int8_gemm {
         }
     }
 };
+
+// Eight full K=2560 panels cannot reside together in a K3 worker's TCM.
+// Reuse the Q41 panel stream, keeping only the current M16 x 256 heads in TCM.
+bool run_imrope(const quant_problem<q41_block> & problem, const rmsnorm_rope_params & params, gemm_context & ctx) {
+    using kernel = int8_kernel<row_major_view<float>>;
+    using tile = row_major_tile<float, m_tile, imrope_width, tile_scope::full_row>;
+    constexpr size_t panels = imrope_width / n_tile;
+    const auto & shape = problem.shape;
+    const size_t angle_bytes = shape.m * imrope_dims * sizeof(float);
+    auto * base = aligned_workspace(ctx.workspace, 1, angle_bytes);
+    if (!base) {
+        return false;
+    }
+    const gemm_buffer rest{ gemm_byte_view(base + angle_bytes), ctx.workspace.size - (workspace_align - 1) - angle_bytes };
+    const int8_schedule schedule{ shape, ctx.nth, ctx.tcm.size, rest };
+    if (!schedule.supported(problem.input.is_2d, problem.weight.standalone, q41_k) ||
+        ctx.tcm.size < schedule.panel_bytes + schedule.tile_bytes + tile::storage_bytes) {
+        return false;
+    }
+    const auto plan = schedule.plan_q41(tile::storage_bytes);
+    const size_t lanes = ctx.nth / plan.groups;
+    const size_t head_offset = plan.scales_offset + plan.capacity * m_tile * sizeof(float);
+    const size_t limit = plan.bases ? plan.state_offset : ctx.tcm.size;
+    // Each worker must own complete heads; a paired worker visits (1,0), (3,2), ...
+    // instead of (0,1), (2,3), ... but still completes one head every eight panels.
+    if (schedule.nt % (lanes * panels) || (plan.shared_a && plan.bases) ||
+        !plan.capacity || head_offset + plan.capacity * tile::storage_bytes > limit) {
+        return false;
+    }
+    auto * angles = reinterpret_cast<float *>(base);
+    prepare_imrope_angles(params, angles, ctx);
+    if (!plan.shared_a && !plan.cache && !plan.bases) {
+        ctx.runtime.sync();  // otherwise run_panels already synchronizes the packers
+    }
+    auto * heads = ctx.tcm.data.data() + head_offset;
+    const size_t side = plan.bases ? (ctx.ith & 1) : 0;
+    const f32_output dst = params.query ? f32_output{ row_major_view<float>(params.query), shape.n / 2 * sizeof(float) }
+                                        : problem.output;
+    const int8_gemm<row_major_view<float>, kernel> executor{ problem.input, problem.output, ctx, {}, schedule };
+    executor.run_panels(problem.weight, plan, [&](const int8_t * a, const int8_t * panel, const float * scales,
+                                                  size_t m, size_t n, bool direct, size_t slot) {
+        const size_t head = n / panels;
+        const size_t row = m * m_tile;
+        if (params.query && (head & 1)) {
+            // Gate retains its original stride and lifetime; never normalize it.
+            executor.multiply(a, panel, scales, m, n, direct);
+            return;
+        }
+        auto * data = reinterpret_cast<float *>(heads + slot * tile::storage_bytes);
+        const f32_output local{ row_major_view<float>(data), tile::stride_bytes };
+        kernel::run(a, panel, scales, shape.k, direct, { local, {}, 0, n % panels, m_tile, n_tile });
+        if ((n ^ side) % panels == panels - 1) {
+            const size_t h = params.query ? head / 2 : head;
+            rvv::rms_norm_mul_imrope_256_f32(data, m_tile, params.norm.weight, params.norm.eps,
+                                             angles + row * imrope_dims, tile_address(dst, row, h * panels).data(),
+                                             dst.stride_bytes / sizeof(float));
+        }
+    });
+    return true;
+}
 
 void run_q8_tiles(const q8_ime2_plan & plan, int64_t head_m, int64_t gemm_n, int64_t gemm_k,
                   const float * input, const uint8_t * weight, float * output, int64_t row_stride_a,
@@ -1680,6 +1805,9 @@ bool gemm_w8a8_rmsnorm_rope(const quant_problem<q41_block> & problem, const rmsn
     if (!valid_rope_inputs(problem, params, ctx) || __riscv_vlenb() != 128 ||
         uintptr_t(ctx.tcm.data.data()) % pack_align || ctx.tcm.size < head_tile::storage_bytes) {
         return false;
+    }
+    if (params.imrope) {
+        return run_imrope(problem, params, ctx);
     }
     const auto & shape  = problem.shape;
     const auto & input  = problem.input;

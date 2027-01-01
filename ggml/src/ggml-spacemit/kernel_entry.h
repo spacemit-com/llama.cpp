@@ -343,7 +343,10 @@ q8_ime2_result gemm_q8_ime2(gemm_shape shape, const q8_ime2_plan & plan, const f
                             const uint8_t * weight, float * output, int64_t row_stride_a, int64_t row_stride_b,
                             const gemm_context & ctx);
 
-// The output is M rows of consecutive 128-channel heads. A single position broadcasts over M.
+// Standard RoPE: consecutive 128-channel heads, optionally one broadcast position.
+// IMRoPE: 256-channel heads, 64 rotary channels, four planes of position_count positions.
+// For a split Q/Gate projection output holds the interleaved Gate slices only;
+// query points at a separate contiguous M x (N/2) normalized/rotated result.
 struct rmsnorm_rope_params {
     epilogue_rmsnorm norm;
     const int32_t *  positions;
@@ -354,6 +357,9 @@ struct rmsnorm_rope_params {
     float            freq_base;
     float            freq_scale;
     float            attn_factor;
+    bool             imrope = false;
+    int32_t          sections[4] = {};
+    float *          query = nullptr;
 };
 
 bool gemm_w8a8_rmsnorm_rope(const gemm_problem<row_major_view<const float>, q41_block, row_major_view<float>> & problem,

@@ -2376,6 +2376,29 @@ void rms_norm_mul_rope_f32(float * data, size_t rows, const float * weight, floa
     }
 }
 
+void rms_norm_mul_imrope_256_f32(const float * data, size_t rows, const float * weight, float eps,
+                                 const float * angles, float * dst, size_t dst_stride) {
+    constexpr size_t width = 256, pairs = 32;
+    const auto w = __riscv_vle32_v_f32m8(weight, width);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (size_t r = 0; r < rows; ++r) {
+        const auto x = __riscv_vle32_v_f32m8(data + r * width, width);
+        const auto sum = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(x, x, width), zero, width);
+        const float inv = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / width + eps);
+        auto y = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(x, inv, width), w, width);
+        const auto c = __riscv_vle32_v_f32m1(angles + r * 2 * pairs, pairs);
+        const auto s = __riscv_vle32_v_f32m1(angles + r * 2 * pairs + pairs, pairs);
+        const auto x0 = __riscv_vget_v_f32m8_f32m1(y, 0);
+        const auto x1 = __riscv_vget_v_f32m8_f32m1(y, 1);
+        // Keep the same rounding as forward_rope_impl; lanes 64..255 need only RMSNorm and MUL.
+        const auto y0 = __riscv_vfsub_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, c, pairs), __riscv_vfmul_vv_f32m1(x1, s, pairs), pairs);
+        const auto y1 = __riscv_vfadd_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, s, pairs), __riscv_vfmul_vv_f32m1(x1, c, pairs), pairs);
+        y = __riscv_vset_v_f32m1_f32m8(y, 0, y0);
+        y = __riscv_vset_v_f32m1_f32m8(y, 1, y1);
+        __riscv_vse32_v_f32m8(dst + r * dst_stride, y, width);
+    }
+}
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;

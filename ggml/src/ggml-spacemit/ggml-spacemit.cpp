@@ -803,13 +803,42 @@ static int add_streams_end(const ggml_cgraph * graph, int start) {
 }
 
 #if defined(RISCV64_SPACEMIT_IME2)
+// Only the odd 256-channel slices of the joint Q/Gate projection survive.
+// Include the later Gate view in the use check, but leave its consumers in place:
+// the graph allocator can reuse the RoPE buffer for CONT after attention.
+static bool can_fuse_q_gate(const ggml_cgraph * graph, int i, int end) {
+    const auto * mm = graph->nodes[i];
+    const auto * q = graph->nodes[i + 1];
+    if (!ggml_node_has_n_uses(graph, i, 2) || tensor_data_overlaps(mm, graph->nodes[end])) {
+        return false;
+    }
+    const size_t offset = q->ne[0] * sizeof(float);
+    for (int j = end + 1; j < graph->n_nodes; ++j) {
+        const auto * gate = graph->nodes[j];
+        if (gate->src[0] != mm) {
+            continue;
+        }
+        if (gate->op != GGML_OP_VIEW || gate->view_src != mm || gate->view_offs != offset ||
+            gate->data != static_cast<const char *>(mm->data) + offset || gate->type != q->type ||
+            !ggml_are_same_shape(q, gate) || !ggml_are_same_stride(q, gate)) {
+            return false;
+        }
+        const int idx[] = { i, i + 1, i + 2, i + 3, end, j };
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW };
+        const int outputs[] = { end, j };
+        return ggml_can_fuse_subgraph_ext(graph, idx, 6, ops, outputs, 2);
+    }
+    return false;
+}
+
 static bool try_w8a8_rope_chain(const ggml_cgraph * graph, int & i, std::vector<spacemit_opnode> & nodes) {
     ggml_tensor * mm = graph->nodes[i];
     if (mm->op != GGML_OP_MUL_MAT || mm->ne[1] % 16 || i + 3 >= graph->n_nodes) {
         return false;
     }
     const bool reshape = graph->nodes[i + 1]->op == GGML_OP_RESHAPE;
-    const int r = i + 1 + int(reshape);
+    const bool q_gate = graph->nodes[i + 1]->op == GGML_OP_VIEW;
+    const int r = i + 1 + int(reshape || q_gate);
     const int end = r + 2;
     if (end >= graph->n_nodes || graph->nodes[r]->op != GGML_OP_RMS_NORM || graph->nodes[end]->op != GGML_OP_ROPE) {
         return false;
@@ -820,10 +849,14 @@ static bool try_w8a8_rope_chain(const ggml_cgraph * graph, int & i, std::vector<
     ggml_tensor * rms  = graph->nodes[r];
     ggml_tensor * mul  = graph->nodes[r + 1];
     ggml_tensor * rope = graph->nodes[end];
-    if ((reshape && (x->src[0] != mm || x->view_src != mm || x->view_offs || x->data != mm->data)) ||
+    if (((reshape || q_gate) && (x->src[0] != mm || x->view_src != mm || x->view_offs || x->data != mm->data)) ||
         rms->src[0] != x || !rms_norm_mul_fusable(rms, mul) || rope->src[0] != mul ||
-        !ggml_can_fuse_subgraph(graph, i, end - i + 1, reshape ? ops : direct, &end, 1) ||
         !ggml_spacemit_w8a8_rope_eligible(mm, rms, mul, rope)) {
+        return false;
+    }
+    const bool safe = q_gate ? can_fuse_q_gate(graph, i, end) :
+                               ggml_can_fuse_subgraph(graph, i, end - i + 1, reshape ? ops : direct, &end, 1);
+    if (!safe) {
         return false;
     }
     nodes.emplace_back(mm, std::vector<ggml_tensor *>{ rms, mul, rope }, SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE);
@@ -1236,6 +1269,13 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         cached->nodes.reserve(graph->n_nodes);
         auto ssm_plan = build_ssm_fusion_plan(graph);
         add_conv2d_fusion_plan(graph, ssm_plan);
+#if defined(RISCV64_SPACEMIT_IME2)
+        // Only gate the projection-to-RoPE chain; keep W8A8 GEMM and other fusions on.
+        static const bool rope_fusion = [] {
+            const char * value = getenv("GGML_SPACEMIT_ROPE_FUSION");
+            return !value || strcmp(value, "0") != 0;
+        }();
+#endif
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!op_is_compute(n)) {
@@ -1249,7 +1289,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                 continue;
             }
 #if defined(RISCV64_SPACEMIT_IME2)
-            if (try_w8a8_rope_chain(graph, i, cached->nodes)) {
+            if (rope_fusion && try_w8a8_rope_chain(graph, i, cached->nodes)) {
                 continue;
             }
 #endif
