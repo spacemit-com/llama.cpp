@@ -727,7 +727,7 @@ void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, flo
 // Q41Block[32,K32] -> B[K/16][32][16] followed by the original FP16 sb[K/32][32].
 asm(R"(
 .text
-.macro pack_i8_n32 name,fixed8
+.macro pack_i8_n32 name,fixed8,q51=0
 .hidden \name
 .globl \name
 .type \name,@function
@@ -736,14 +736,28 @@ asm(R"(
     slli t1,a2,10
     add t1,a1,t1
     li t2,32
-    .if \fixed8 == 0
+    .if \q51
+        li t3,16
+    .elseif \fixed8 == 0
         vsetvli zero,t2,e8,m1,ta,ma
         vmv.v.i v3,0
     .endif
-1:  vl4re8.v v4,(a0)
-    addi t4,a0,544
+1:
+    .if \q51
+        addi t4,a0,224
+        vl4re8.v v4,(t4)
+        addi t4,a0,96
+        vl1re8.v v0,(t4)
+    .else
+        vl4re8.v v4,(a0)
+        addi t4,a0,544
+    .endif
     vsetvli zero,t2,e16,m1,ta,ma
-    vle16.v v1,(t4)
+    .if \q51
+        vle16.v v1,(a0)
+    .else
+        vle16.v v1,(t4)
+    .endif
     vse16.v v1,(t1)
     addi t1,t1,64
     vsetvli t0,zero,e16,m8,tu,mu
@@ -756,10 +770,16 @@ asm(R"(
         vsetvli t0,zero,e8,m8,ta,ma
         vadd.vi v24,v24,-8
     .elseif \fixed8 == 0
-        addi t4,a0,512
+        .if \q51
+            addi t4,a0,64
+        .else
+            addi t4,a0,512
+        .endif
         vsetvli zero,t2,e8,m1,ta,ma
         vle8.v v2,(t4)
-        vmaxu.vv v3,v3,v2
+        .if \q51 == 0
+            vmaxu.vv v3,v3,v2
+        .endif
         vsetvli t0,zero,e8,m1,ta,ma
         vpack.vv v4,v2,v2,0
         vsetvli t0,zero,e16,m1,ta,ma
@@ -773,7 +793,12 @@ asm(R"(
         vpack.vv v10,v17,v17,1
         vpack.vv v12,v18,v18,1
         vpack.vv v14,v19,v19,1
-        vsetvli t0,zero,e8,m8,ta,ma
+        .if \q51
+            vsetvli t0,zero,e8,m8,ta,mu
+            vadd.vx v24,v24,t3,v0.t
+        .else
+            vsetvli t0,zero,e8,m8,ta,ma
+        .endif
         vsub.vv v24,v24,v8
     .else
         .error "Q41 zero point mode must be dynamic or fixed at 8"
@@ -787,10 +812,14 @@ asm(R"(
         vs1r.v v\r,(a1)
         addi a1,a1,128
     .endr
-    addi a0,a0,608
+    .if \q51
+        addi a0,a0,736
+    .else
+        addi a0,a0,608
+    .endif
     addi a2,a2,-1
     bnez a2,1b
-    .if \fixed8
+    .if \fixed8 || \q51
         li a0,1
     .else
         vsetvli zero,t2,e8,m1,ta,ma
@@ -805,6 +834,7 @@ asm(R"(
 .endm
 pack_i8_n32 pack_q40_i8_hp_n32,1
 pack_i8_n32 pack_q41_i8_hp_n32,0
+pack_i8_n32 pack_q51_i8_hp_n32,0,1
 .purgem pack_i8_n32
 )");
 

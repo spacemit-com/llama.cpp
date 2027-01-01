@@ -107,6 +107,18 @@ static bool spacemit_cpy_dense_transpose_supported(const ggml_tensor * op) {
 // clang-format on
 
 namespace ggml::cpu::riscv64_spacemit {
+static bool q5k_hybrid_enabled() {
+#if defined(RISCV64_SPACEMIT_IME2)
+    static const bool enabled = [] {
+        const char * q5 = std::getenv("GGML_SPACEMIT_I4_Q5K_RESIDENT");
+        const char * i4 = std::getenv("GGML_SPACEMIT_INT4_PREFILL");
+        return q5 && std::strcmp(q5, "1") == 0 && i4 && std::strcmp(i4, "1") == 0 && i4b::enabled();
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
@@ -731,6 +743,31 @@ private:
         const int64_t gemm_k = ne10;
         const int64_t gemm_n = ne01;
 
+#if defined(RISCV64_SPACEMIT_IME2)
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q5_K> && INTER_SIZE == 32 && NB_COLS == 32) {
+            if (q5k_hybrid_enabled() && global_spine_env_info.use_ime2 &&
+                !src0->view_src && ggml_is_contiguous(src0) && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+                ggml_is_matrix(dst) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+                src1->nb[1] % sizeof(float) == 0 && dst->nb[1] % sizeof(float) == 0 &&
+                gemm_m >= 16 && gemm_m % 16 == 0 && gemm_k > 0 && gemm_k % 64 == 0) {
+                namespace kernel = spacemit_kernels::kernel;
+                kernel::gemm_context exec{
+                    *ctx.runtime, ctx.ith, ctx.nth,
+                    { kernel::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+                    { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
+                };
+                exec.q51_weights = true;
+                if (kernel::gemm_kernel<kernel::isa::IME2>(
+                        kernel::gemm_activation_view::from_raw(src1->data), src1->nb[1] / sizeof(float),
+                        kernel::gemm_weight_view::from_raw(src0->data), gemm_k / 32, false,
+                        kernel::gemm_output_view::from_raw(dst->data), dst->nb[1] / sizeof(float),
+                        {size_t(gemm_m), size_t(gemm_n), size_t(gemm_k)}, exec)) {
+                    return;
+                }
+            }
+        }
+#endif
         const gemm_path_i8 & path = dense_ops_;
         if (!path.kernel) {
             GGML_ABORT("no kernel implementation found for the block type");
@@ -2475,6 +2512,41 @@ class tensor_traits_bf16 : public tensor_traits_common {
 
 static const tensor_traits_bf16 bf16_impl;
 
+static bool use_i4_q5_k(const ggml_tensor * cur) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    if (!q5k_hybrid_enabled() || !global_spine_env_info.use_ime2 || cur->type != GGML_TYPE_Q5_K ||
+            cur->view_src || !ggml_is_matrix(cur) || !ggml_is_contiguous(cur) || cur->op != GGML_OP_NONE ||
+            cur->ne[0] <= 0 || cur->ne[0] % QK_K || cur->ne[1] <= 0 || cur->ne[1] % 32 ||
+            std::strncmp(cur->name, "blk.", 4) != 0) {
+        return false;
+    }
+    const char * begin = cur->name + 4;
+    char * end = nullptr;
+    const long layer = std::strtol(begin, &end, 10);
+    if (begin == end || layer < 0) {
+        return false;
+    }
+
+    // Lossy conversion is limited to the selected Qwen3.5 projection shapes.
+    if (cur->ne[0] == 4096 && cur->ne[1] == 2560 && std::strcmp(end, ".ssm_out.weight") == 0) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("GGML_I4_Q5K_SSM_OUT");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        return enabled;
+    }
+    if (layer < 2 || layer >= 22) {
+        return false;
+    }
+    return (cur->ne[0] == 2048 && cur->ne[1] == 6144 &&
+            (std::strcmp(end, ".ffn_gate.weight") == 0 || std::strcmp(end, ".ffn_up.weight") == 0)) ||
+           (cur->ne[0] == 6144 && cur->ne[1] == 2048 && std::strcmp(end, ".ffn_down.weight") == 0);
+#else
+    GGML_UNUSED(cur);
+    return false;
+#endif
+}
+
 // Dense 2-D Q4 uses Q41Block/F16; MoE experts retain the integer path.
 static bool use_f16_link(const ggml_tensor * cur) {
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -2482,7 +2554,7 @@ static bool use_f16_link(const ggml_tensor * cur) {
         cur->ne[0] % 32 != 0) {
         return false;
     }
-    return cur->type == GGML_TYPE_Q4_0 || cur->type == GGML_TYPE_Q4_1 || cur->type == GGML_TYPE_Q4_K;
+    return cur->type == GGML_TYPE_Q4_0 || cur->type == GGML_TYPE_Q4_1 || cur->type == GGML_TYPE_Q4_K || use_i4_q5_k(cur);
 #else
     GGML_UNUSED(cur);
     return false;
@@ -2505,7 +2577,8 @@ static bool use_int4_prefill(const ggml_tensor * t, size_t m, size_t n, size_t k
         const char * value = std::getenv("GGML_SPACEMIT_INT4_PREFILL");
         return value && std::strcmp(value, "1") == 0;
     }();
-    return enabled && t->type == GGML_TYPE_Q4_0 && use_f16_link(t) && !t->view_src && ggml_is_contiguous(t) &&
+    return enabled && (t->type == GGML_TYPE_Q4_0 || use_i4_q5_k(t)) && use_f16_link(t) &&
+           !t->view_src && ggml_is_contiguous(t) &&
            m >= 32 && m % 32 == 0 && n >= 32 && n % 32 == 0 && k > 0 && k % 32 == 0;
 }
 #endif
@@ -2989,6 +3062,7 @@ private:
                 { kernel::gemm_byte_view::from_raw(ctx.shared.data), ctx.shared.size },
                 ctx.a_reuse_src == src1 ? ctx.a_layout : ggml::spacemit::a_pack::NONE,
             };
+            gemm_exec.resident_q5_weights = src0->type == GGML_TYPE_Q5_K;
             if (kernel::gemm_kernel<kernel::isa::IME2>(
                     activation, a_src_stride / sizeof(float), weight, K / KB, Mode == q41_zero_point_mode::fixed_8,
                     output, out_row_stride / sizeof(float), { M, N, K }, gemm_exec)) {
@@ -3566,6 +3640,17 @@ private:
                     return i4b::repack(t, data, data_size);
                 }
                 return ggml::cpu::riscv64_spacemit::repack_q4_0_to_q41(t, data, data_size);
+#if defined(RISCV64_SPACEMIT_IME2)
+            case GGML_TYPE_Q5_K:
+                if (use_i4_q5_k(t)) {
+                    if (std::getenv("GGML_SPACEMIT_INT4_TRACE")) {
+                        std::fprintf(stderr, "SPACEMIT_Q5K_I4_RESIDENT %s N=%lld K=%lld\n", t->name,
+                                     (long long) t->ne[1], (long long) t->ne[0]);
+                    }
+                    return repack_q5_k_to_i4_resident(t, data, data_size);
+                }
+                GGML_ABORT("Q5_K resident I4 conversion not enabled");
+#endif
             case GGML_TYPE_Q4_1:
                 return ggml::cpu::riscv64_spacemit::repack_q4_1_to_q41(t, data, data_size);
             case GGML_TYPE_Q4_K:
@@ -3577,6 +3662,12 @@ private:
 
     void unpack(const ggml_tensor * t, void * data, size_t data_size) const override {
         GGML_LOG_DEBUG("%s: unpack tensor %s from q4_0_q41block_f16\n", __func__, t->name);
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (t->type == GGML_TYPE_Q5_K) {
+            GGML_ASSERT(unpack_q5_k_from_i4_resident(t, data, data_size) == 0);
+            return;
+        }
+#endif
         auto ok = t->type == GGML_TYPE_Q4_0 && i4b::enabled() ? i4b::unpack(t, data, data_size) :
                   ggml::cpu::riscv64_spacemit::unpack_q41_to_q4_0_common(t, data, data_size);
         GGML_ASSERT(ok == 0);
@@ -3943,6 +4034,9 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q5_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
+                if (ggml::cpu::riscv64_spacemit::use_i4_q5_k(cur)) {
+                    return &f16_traits<mlir::speir::spekernel::ime2::q41_zero_point_mode::fixed_8>();
+                }
                 if (cur->ne[1] % 32 == 0 && (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
                     return &i8_traits<block_q5_K, 32, 32>();
                 }
@@ -4083,7 +4177,9 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             nbytes = remap_block_nbytes(sizeof(block_q3_K), sizeof(spacemit_kernels::nrow_block_q3_k<1>));
             break;
         case GGML_TYPE_Q5_K:
-            nbytes = remap_block_nbytes(sizeof(block_q5_K), sizeof(spacemit_kernels::nrow_block_q5_1<1>) * 8);
+            nbytes = ggml::cpu::riscv64_spacemit::use_i4_q5_k(tensor) ?
+                         remap_block_nbytes(sizeof(block_q5_K), (i4b::block_bytes / 32) * (QK_K / 32)) :
+                         remap_block_nbytes(sizeof(block_q5_K), sizeof(spacemit_kernels::nrow_block_q5_1<1>) * 8);
             break;
         case GGML_TYPE_Q5_1:
             nbytes = remap_block_nbytes(sizeof(block_q5_1), sizeof(spacemit_kernels::nrow_block_q5_1<1>));

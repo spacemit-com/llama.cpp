@@ -52,6 +52,10 @@ int unpack_q8_0_32_to_q8_0(const ggml_tensor * t, void * data, size_t data_size)
 int unpack_q8_0_32_to_f32(const ggml_tensor * t, void * data, size_t data_size);
 
 #if defined(RISCV64_SPACEMIT_IME2)
+// Experimental, lossy Q5_K -> centered signed I4 with the resident Q4_0 layout.
+int repack_q5_k_to_i4_resident(ggml_tensor * t, const void * data, size_t size);
+int unpack_q5_k_from_i4_resident(const ggml_tensor * t, void * data, size_t size);
+
 // N32/K256: d[32], scales[16][32], 64-byte padding, then sixteen 384-byte payloads.
 struct q6_compact_layout {
     static constexpr size_t tile_bytes = 6784;

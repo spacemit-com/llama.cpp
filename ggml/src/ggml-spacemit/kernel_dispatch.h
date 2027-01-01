@@ -39,6 +39,8 @@ struct gemm_context {
     gemm_buffer tcm;
     ggml::spacemit::a_pack reuse_a = ggml::spacemit::a_pack::NONE;
     ggml::spacemit::a_pack retain_a = ggml::spacemit::a_pack::NONE;
+    bool q51_weights = false;
+    bool resident_q5_weights = false;
 };
 
 bool gemm_int4_rms(gemm_activation_view activation, size_t activation_stride, gemm_weight_view weight,

@@ -363,6 +363,9 @@ void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, flo
 extern "C" bool pack_q41_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 extern "C" bool pack_q40_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
 void            pack_q41_i8_n32(const void * src, size_t k, int8_t * dst);
+extern "C" bool pack_q51_i8_hp_n32(const void * src, int8_t * dst, size_t blocks);
+static_assert(sizeof(nrow_block_q5_1<32>) == 736 && offsetof(nrow_block_q5_1<32>, zp) == 64 &&
+              offsetof(nrow_block_q5_1<32>, qh) == 96 && offsetof(nrow_block_q5_1<32>, qs) == 224);
 // Pack one INT8-prefill N32 panel; returns true when the HP layout was produced.
 bool pack_int8_prefill_b_n32(const void * blocks, size_t k, bool q40, int8_t * panel);
 

@@ -241,13 +241,19 @@ static bool gemm_int4_prefill(gemm_activation_view activation, size_t activation
     if ((rope && !f16_tiles) || (gamma && nt % head_tiles) || ctx.tcm.size < panel_bytes + tile_bytes + c_tile_bytes) {
         return false;
     }
-    const size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
+    const bool ready_b = resident::enabled();
+    const size_t local_capacity = (ctx.tcm.size - panel_bytes) / (tile_bytes + c_tile_bytes);
+    size_t target_groups = shape.m >= 2048 ? 8 : shape.m >= 256 ? 4 : 2;
+    if (ctx.resident_q5_weights && ctx.nth == 8 && (shape.m == 128 || shape.m == 256)) {
+        target_groups = 1;
+        while (target_groups < 8 && mt > target_groups * local_capacity) {
+            target_groups *= 2;
+        }
+    }
     size_t groups = std::min({size_t(ctx.nth), target_groups, mt});
     while (ctx.nth % groups) {
         --groups;
     }
-    const bool ready_b = resident::enabled();
-    const size_t local_capacity = (ctx.tcm.size - panel_bytes) / (tile_bytes + c_tile_bytes);
     const size_t lanes = ctx.nth / groups;
     static const bool share_a = [] {
         const char * value = std::getenv("GGML_SPACEMIT_I4_SHARE_A");
@@ -564,7 +570,7 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     const size_t nt          = shape.n / 32;
     const size_t tile_bytes  = 16 * (k + sizeof(float));
     const size_t panel_bytes = k64 ? 32 * k + k * sizeof(_Float16) : 32 * (k + sizeof(float));
-    if (shape.m % 16 || shape.n % 32 || shape.k % 32 || !nth || ith >= nth ||
+    if (shape.m % 16 || shape.n % 32 || shape.k % 32 || (ctx.q51_weights && !k64) || !nth || ith >= nth ||
         !tcm || tcm_size < panel_bytes + tile_bytes || __riscv_vlenb() != 128) {
         return false;
     }
@@ -634,6 +640,10 @@ bool gemm_kernel<isa::IME2>(gemm_activation_view activation, size_t activation_s
     ctx.retain_a = shared_pack ? a_pack::INT8 : a_pack::NONE;
     const bool legacy_b = fixed_zp_8 && resident::enabled();
     auto pack_panel = [&](size_t n, int8_t * dst) {
+        if (ctx.q51_weights) {
+            const auto * q51 = reinterpret_cast<const nrow_block_q5_1<32> *>(weight.data());
+            return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_q51_i8_hp_n32(q51 + n * (k / 32), dst, k / 32));
+        }
         const auto * blocks = legacy_b ? resident::restore(resident::panel(weight.data(), n, k / 32), k / 32) :
                                        weight.tile_ptr_strided(n, 0, weight_stride);
         return (prefill_phase_timer(phase, phase.b, phase.bc), ime2::pack_int8_prefill_b_n32(blocks, k, fixed_zp_8, dst));

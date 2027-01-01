@@ -8,9 +8,13 @@
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "ime_kernels.h"
+#if defined(RISCV64_SPACEMIT_IME2)
+#    include "i4_resident.h"
+#endif
 #include "rvv_kernels.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -2019,6 +2023,138 @@ template <> int repack<block_q5_1, 32, 32>(ggml_tensor * t, const void * data, s
 template <> int repack<block_q5_K, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q5_k_to_q5_1_32_bl(t, 32, data, data_size);
 }
+
+#if defined(RISCV64_SPACEMIT_IME2)
+int repack_q5_k_to_i4_resident(ggml_tensor * t, const void * data, size_t size) {
+    namespace layout = spacemit_kernels::resident;
+    if (t->type != GGML_TYPE_Q5_K || !ggml_is_matrix(t) || t->ne[0] % QK_K || t->ne[1] % 32 ||
+            !t->ne[0] || !t->ne[1] || size != ggml_nbytes(t)) {
+        return -1;
+    }
+    const size_t k32 = t->ne[0] / QK5_1;
+    const size_t input_panel_bytes = 32 * (t->ne[0] / QK_K) * sizeof(block_q5_K);
+    // Each K32 row uses signed I4 codes with one fitted scale, stored as FP16 d and 16*d.
+    static const auto nibble = [] {
+        std::array<std::array<std::array<int8_t, 63>, 4>, 63> table{};
+        for (int peak = -31; peak <= 31; ++peak) {
+            for (int seed = 0; seed < 4; ++seed) {
+                const float factor = (seed >= 2 ? 1.f : -1.f) * ((seed & 1) ? 8.5f : 7.5f);
+                for (int x = -31; x <= 31; ++x) {
+                    table[peak + 31][seed][x + 31] = peak == 0 ? 0 :
+                        static_cast<int8_t>(std::clamp(int(std::lround(factor * x / peak)), -8, 7));
+                }
+            }
+        }
+        return table;
+    }();
+    std::vector<spacemit_kernels::nrow_block_q5_1<32>> q51(k32);
+    ggml_tensor tile = *t;
+    tile.ne[1] = 32;
+    tile.data = q51.data();
+    for (size_t n = 0; n < size_t(t->ne[1]) / 32; ++n) {
+        const auto * src = static_cast<const uint8_t *>(data) + n * input_panel_bytes;
+        if (repack_q5_k_to_q5_1_32_bl(&tile, 32, src, input_panel_bytes) != 0) {
+            return -1;
+        }
+        constexpr size_t payload_bytes = 32 * QK5_1 / 2;
+        constexpr size_t scale_bytes = 32 * sizeof(_Float16);
+        static_assert(payload_bytes + 2 * scale_bytes == layout::block_bytes);
+        auto * panel = static_cast<uint8_t *>(t->data) + n * k32 * layout::block_bytes;
+        auto * scales = panel + k32 * payload_bytes;
+        bool invalid = false;
+        for (size_t k = 0; k < k32; ++k) {
+            auto * packed = panel + k * payload_bytes;
+            auto * meta = scales + k * 2 * scale_bytes;
+            for (size_t c = 0; c < 32; ++c) {
+                int8_t vals[32];
+                int peak = 0;
+                const int zp = q51[k].zp[c];
+                for (size_t j = 0; j < 32; ++j) {
+                    const unsigned low = (q51[k].qs[c * 16 + j / 2] >> (4 * (j & 1))) & 15;
+                    const unsigned high = (q51[k].qh[c * 4 + j / 8] >> (j & 7)) & 1;
+                    const int x = int(low | (high << 4)) - zp;
+                    vals[j] = x;
+                    if (std::abs(x) > std::abs(peak)) {
+                        peak = x;
+                    }
+                }
+                const auto & luts = nibble[peak + 31];
+                float best_score = -1.f;
+                float gain = 0.f;
+                size_t best = 0;
+                if (peak) {
+                    for (size_t seed = 0; seed < luts.size(); ++seed) {
+                        int sum_xq = 0, sum_q2 = 0;
+                        const auto & lut = luts[seed];
+                        for (const int x : vals) {
+                            const int q = lut[x + 31];
+                            sum_xq += x * q;
+                            sum_q2 += q * q;
+                        }
+                        if (sum_q2) {
+                            const float scale = float(sum_xq) / float(sum_q2);
+                            const float score = scale * sum_xq;
+                            if (score > best_score) {
+                                best = seed;
+                                best_score = score;
+                                gain = scale;
+                            }
+                        }
+                    }
+                }
+                const auto & lut = luts[best];
+                for (size_t j = 0; j < 16; ++j) {
+                    const unsigned q0 = uint8_t(lut[vals[2 * j] + 31]) & 15;
+                    const unsigned q1 = uint8_t(lut[vals[2 * j + 1] + 31]) & 15;
+                    packed[c * 16 + j] = uint8_t(q0 | (q1 << 4));
+                }
+                ggml_half d;
+                std::memcpy(&d, &q51[k].scales16[c], sizeof(d));
+                const _Float16 scale = _Float16(gain * GGML_FP16_TO_FP32(d));
+                const _Float16 scale16 = _Float16(16.f * float(scale));
+                uint16_t bits;
+                std::memcpy(&bits, &scale, sizeof(bits));
+                invalid |= (bits & 0x7fff) >= 0x6c00;
+                std::memcpy(meta + c * sizeof(scale), &scale, sizeof(scale));
+                std::memcpy(meta + scale_bytes + c * sizeof(scale16), &scale16, sizeof(scale16));
+            }
+        }
+        if (invalid) {
+            const uint16_t nan = 0x7e00;
+            std::memcpy(scales + scale_bytes, &nan, sizeof(nan));
+        }
+    }
+    return 0;
+}
+
+int unpack_q5_k_from_i4_resident(const ggml_tensor * t, void * data, size_t size) {
+    namespace layout = spacemit_kernels::resident;
+    if (t->type != GGML_TYPE_Q5_K || !ggml_is_matrix(t) || t->ne[0] % QK_K || t->ne[1] % 32 ||
+            !t->ne[0] || !t->ne[1] || size != ggml_nbytes(t)) {
+        return -1;
+    }
+    const size_t k32 = t->ne[0] / QK5_1;
+    const size_t k256 = t->ne[0] / QK_K;
+    auto * dst = static_cast<block_q5_K *>(data);
+    for (size_t n = 0; n < size_t(t->ne[1]) / 32; ++n) {
+        const auto * q4 = layout::restore(layout::panel(t->data, n, k32), k32);
+        for (size_t c = 0; c < 32; ++c) {
+            for (size_t k = 0; k < k256; ++k) {
+                float row[QK_K];
+                for (size_t i = 0; i < QK_K / QK5_1; ++i) {
+                    const auto & b = q4[k * (QK_K / QK5_1) + i];
+                    for (size_t j = 0; j < 32; ++j) {
+                        const int q = (b.data[c * 16 + j / 2].val >> (4 * (j & 1))) & 15;
+                        row[i * 32 + j] = float(b.scale[c]) * (q - 8);
+                    }
+                }
+                quantize_row_q5_K_ref(row, &dst[(n * 32 + c) * k256 + k], QK_K);
+            }
+        }
+    }
+    return 0;
+}
+#endif
 
 int repack_q4_0_to_q41(ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(t->type == GGML_TYPE_Q4_0);
