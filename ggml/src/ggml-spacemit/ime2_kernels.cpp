@@ -6945,7 +6945,7 @@ void forward_flash_attn_ext_f16_tiled_ime2(ggml::spacemit::context & ctx,
     static const bool prefix_enabled = k3_mask::enabled("K3_FA_TILE");
     int prefix[128];
     int64_t kv_end = nek1;
-    bool compact = prefix_enabled && mask && mask->type == GGML_TYPE_F16 && max_bias == 0.0f &&
+    bool compact = ir0 < ir1 && prefix_enabled && mask && mask->type == GGML_TYPE_F16 && max_bias == 0.0f &&
                    neq1 > 0 && neq1 <= 128 && neq3 == 1 && nek1 > 0 && nek1 <= 256 &&
                    mask->ne[0] == nek1 && mask->ne[1] >= neq1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
                    mask->nb[0] == sizeof(ggml_fp16_t) && mask->nb[1] % sizeof(ggml_fp16_t) == 0;
