@@ -21,15 +21,19 @@ struct context {
     void *                  workspace     = nullptr;
     size_t                  workspace_size = 0;
     spert::SharedBufferView shared        = {};
+    const context *         workers       = nullptr;
+    size_t                  tcm_limit     = 0;
 
     void reset(spert::Context & runtime_in, uint32_t ith_in, uint32_t nth_in,
-               void * workspace_in, size_t workspace_size_in, spert::SharedBufferView shared_in) {
+               void * workspace_in, size_t workspace_size_in, spert::SharedBufferView shared_in, const context * workers_in) {
         runtime        = &runtime_in;
         ith            = ith_in;
         nth            = nth_in;
         workspace      = workspace_in;
         workspace_size = workspace_size_in;
         shared         = shared_in;
+        workers        = workers_in;
+        tcm_limit      = shared.size;
     }
 
     void clear() {
@@ -39,9 +43,30 @@ struct context {
         workspace      = nullptr;
         workspace_size = 0;
         shared         = {};
+        workers        = nullptr;
+        tcm_limit      = 0;
     }
 
     void sync() { runtime->sync(); }
+
+    // Worker spans are fixed for this launch. Only their common capacity survives a request.
+    size_t common_tcm_size() {
+        if (workers) {
+            sync();
+            for (uint32_t i = 0; i < nth; ++i) {
+                const auto & span = workers[i].shared;
+                if (!span.data || uintptr_t(span.data) % 64 || span.size > UINTPTR_MAX - uintptr_t(span.data)) {
+                    tcm_limit = 0;
+                    break;
+                }
+                if (span.size < tcm_limit) {
+                    tcm_limit = span.size;
+                }
+            }
+            workers = nullptr;
+        }
+        return tcm_limit;
+    }
 };
 
 class tensor_traits_base {

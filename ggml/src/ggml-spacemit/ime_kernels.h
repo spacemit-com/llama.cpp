@@ -1,6 +1,10 @@
 #pragma once
 
 #include "spacemit-context.h"
+#if defined(RISCV64_SPACEMIT_IME2)
+#    include "repack.h"
+#    include "spe_kernels.h"
+#endif
 
 #include <array>
 #include <cassert>
@@ -52,6 +56,12 @@ template <int N> struct __attribute__((packed)) nrow_block_q5_1 {
 
 static_assert(sizeof(nrow_block_q5_1<1>) == sizeof(uint8_t) + 22, "wrong nrow_block_q5_1 block size/padding");
 
+#if defined(RISCV64_SPACEMIT_IME2)
+using q41_block = ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>;
+using q51_block = nrow_block_q5_1<32>;
+using mlir::speir::spekernel::ime2::q41_zero_point_mode;
+#endif
+
 template <int N> struct __attribute__((packed)) nrow_block_q5_0 {
     uint16_t scales16[N];
     // n0 [bh0, bh1, bh2, bh3, bh4, bh5, bh6, bh7] ....
@@ -68,6 +78,13 @@ enum class a_pack : int {
     r4,     // 4-row group, the family's natural group layout
     r8,     // 8-row group (k256 hp aligned family only)
     r4_al,  // 4-row group, aligned (SoA) layout
+};
+
+struct im2col_3x3_input {
+    mlir::speir::PackedPtr<const float, mlir::speir::Tile2D<1, 1>> image;
+    int64_t width, height, channels;
+    int64_t out_width, out_height;
+    size_t row_bytes, channel_bytes, batch_bytes;
 };
 
 using gemm_kernel_quantize_def = std::function<
@@ -382,6 +399,35 @@ void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
                            size_t          count_n,
                            size_t          k_blks);
 
+// K3 VLEN=1024, RNE. A: [K/16][16][16], B: [K/16][N][16]. Input strides in floats, output strides in bytes.
+void pack_q8_rows_m16(const float * src, size_t stride, int k, int8_t * dst, float * sa);
+#if defined(RISCV64_SPACEMIT_IME2)
+// True selects the HP layout. Q41 falls back to per-column scales for K % 64 or a zero point > 128.
+bool pack_int8_prefill_b_n32(const q41_block * blocks, size_t k, int8_t * panel, q41_zero_point_mode mode);
+bool pack_int8_prefill_b_n32(const q51_block * blocks, size_t k, int8_t * panel);
+#endif
+
+// The integer kernel takes K/32 blocks. HP takes K elements (K % 64 == 0).
+extern "C" void gemm_kernel_i8i8_m16n32(const int8_t * a,
+                                        const int8_t * b,
+                                        size_t         blocks,
+                                        void *         out,
+                                        size_t         stride,
+                                        const float *  sa,
+                                        const float *  sb);
+void            gemm_kernel_i8i8_hp_m16n32(const int8_t * a,
+                                           const int8_t * b,
+                                           size_t         k,
+                                           uint8_t *      out,
+                                           size_t         stride,
+                                           const float *  sa);
+void            gemm_int8_prefill_m16n32(const int8_t * a,
+                                         const int8_t * panel,
+                                         size_t         k,
+                                         uint8_t *      out,
+                                         size_t         stride,
+                                         const float *  sa,
+                                         bool           hp);
 // Interleave GEMV A rows: input K32 block = [f32 scale][i16 -sum][32 i8].
 // Output = k_blks * 152 bytes, each [4 f32 scales][4 i16 -sum][4x32 i8].
 // count_m is 1..4; missing rows are zero padded. Source/destination cannot overlap.
@@ -420,6 +466,10 @@ void gemm_kernel_i8i4_m1_q41_expanded(const uint8_t * a, const uint8_t * b, floa
                                     size_t n, size_t k, const uint8_t * expanded);
 void gemm_kernel_i8i4_m1_q40_expanded(const uint8_t * a, const uint8_t * b, float * c,
                                     size_t n, size_t k, const uint8_t * expanded);
+
+// Pack output pixels [j, j + cols) and channels [c0, c0 + cn) as zero-padded [ceil(9 * cn / 8)][32][8].
+// The 3x3 convolution uses stride 2 and padding 1. cn is a multiple of 8 or 1 for a single-channel image.
+void pack_im2col_3x3_f16_n32(_Float16 * dst, const im2col_3x3_input & col, int64_t j, int cols, int64_t c0, int64_t cn);
 
 // A/B layouts: [K/8][M16|N32][K8]; gemm_k is the K extent.
 void gemm_kernel_f16f16f16_m16_vfwmadot(size_t           gemm_k,

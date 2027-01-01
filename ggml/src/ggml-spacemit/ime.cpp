@@ -9,6 +9,7 @@
 #include "ggml-cpu.h"
 #include "ime_kernels.h"
 #include "repack.h"
+#include "kernel_entry.h"
 #include "rvv_kernels.h"
 #include "scalar_kernels.h"
 #include "spacemit-context.h"
@@ -18,15 +19,12 @@
 #include "spine_mem_pool.h"
 #include "vec.h"
 
-#include "spe_kernels.h"
-
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>  // for GGML_ASSERT
@@ -35,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
@@ -115,7 +114,71 @@ static bool spacemit_cont_transpose_supported(const ggml_tensor * op) {
 
 // clang-format on
 
+#if defined(RISCV64_SPACEMIT_IME2)
+namespace spacemit_kernels::kernel_entry::gemm {
+
+static bool w8a8_prefill_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SPACEMIT_W8A8_PREFILL");
+        if (!value) {
+            value = std::getenv("GGML_SPACEMIT_INT8_PREFILL");
+        }
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Preserve the automatic entry for callers that do not request a compute type.
+template <typename A, typename B, typename C, typename E>
+bool gemm_dispatch(const gemm_problem<A, B, C, E> & problem, gemm_context & ctx) {
+    if constexpr (std::is_same_v<B, q41_block>) {
+        if (detail::use_small_m(problem.shape, problem.input.is_2d)) {
+            return detail::execute_small_m(problem, ctx);
+        }
+        if (w8a8_prefill_enabled() && gemm_dispatch<arch::IME2, compute_type::W8A8>(problem, ctx)) {
+            return true;
+        }
+        return gemm_dispatch<arch::IME2, compute_type::W16A16>(problem, ctx);
+    } else if constexpr (std::is_same_v<B, q51_block>) {
+        if (!w8a8_prefill_enabled() && problem.shape.m && problem.shape.n) {
+            return false;
+        }
+        return gemm_dispatch<arch::IME2, compute_type::W8A8>(problem, ctx);
+    } else {
+        return gemm_dispatch<arch::IME2, compute_type::W16A16>(problem, ctx);
+    }
+}
+
+#define INSTANTIATE_GEMM(A, B, C, E) \
+    template bool gemm_dispatch(const gemm_problem<A, B, C, E> &, gemm_context &)
+
+#define INSTANTIATE_ELEMENTWISE(A, B, C) \
+    INSTANTIATE_GEMM(A, B, C, epilogue_none); \
+    INSTANTIATE_GEMM(A, B, C, epilogue_silu); \
+    INSTANTIATE_GEMM(A, B, C, epilogue_swiglu<row_major_view<const float>>)
+
+#define INSTANTIATE_QUANT(B) \
+    INSTANTIATE_ELEMENTWISE(row_major_view<const float>, B, row_major_view<float>); \
+    INSTANTIATE_ELEMENTWISE(row_major_view<const float>, B, row_major_view<_Float16>); \
+    INSTANTIATE_ELEMENTWISE(row_major_view<const float>, B, tile_8x8_view<float>); \
+    INSTANTIATE_ELEMENTWISE(row_major_view<const float>, B, tile_8x8_view<_Float16>); \
+    INSTANTIATE_GEMM(row_major_view<const float>, B, row_major_view<float>, epilogue_rmsnorm)
+
+INSTANTIATE_QUANT(q41_block);
+INSTANTIATE_QUANT(q51_block);
+INSTANTIATE_ELEMENTWISE(row_major_view<const _Float16>, _Float16, row_major_view<float>);
+INSTANTIATE_GEMM(row_major_view<const _Float16>, _Float16, row_major_view<float>, epilogue_rmsnorm);
+
+#undef INSTANTIATE_QUANT
+#undef INSTANTIATE_ELEMENTWISE
+#undef INSTANTIATE_GEMM
+
+}  // namespace spacemit_kernels::kernel_entry::gemm
+#endif
+
 namespace ggml::cpu::riscv64_spacemit {
+
+template <typename> inline constexpr bool always_false_v = false;
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0>) {
@@ -133,8 +196,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr siz
     } else if constexpr (std::is_same_v<BLOC_TYPE, block_q5_0>) {
         return sizeof(spacemit_kernels::nrow_block_q5_0<1>);
     } else {
-        assert(false);
-        return 0;
+        static_assert(always_false_v<BLOC_TYPE>, "Unsupported repacked block type");
     }
 }
 
@@ -148,8 +210,7 @@ template <typename BLOC_TYPE> constexpr bool block_type_has_zp() {
                          std::is_same_v<BLOC_TYPE, block_q5_K>) {
         return true;
     } else {
-        assert(false);
-        return false;
+        static_assert(always_false_v<BLOC_TYPE>, "Unsupported zero-point block type");
     }
 }
 
@@ -260,54 +321,200 @@ static gemm_path_i8 resolve_gemm_i8() {
     return {};
 }
 
-struct gemm_path_f16 {
-    mlir::speir::spekernel::spe_pack_cast_function_def castpack_a;     // f32 -> f16 [K/8][16][8]
-    mlir::speir::spekernel::spe_pack_cast_function_def dequantpack_b;  // Q41Block -> f16 [K/8][32][8]
-    decltype(&spacemit_kernels::ime2::reduce_kernel<
-             mlir::speir::ConstAlignedPackedPtr<
-                 _Float16,
-                 mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>,
-                 64,
-                 mlir::speir::RowMajor>,
-             mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>>) reducesum;  // split-K -> F32
+#if defined(RISCV64_SPACEMIT_IME2)
+namespace gemm = spacemit_kernels::kernel_entry::gemm;
+using spacemit_kernels::q41_block;
+using spacemit_kernels::q41_zero_point_mode;
+using spacemit_kernels::q51_block;
 
-    // Decode uses INT32 GEMV directly over Q41Block.
-    spacemit_kernels::quantize_a_row_def quantize_a_gemv;
-    using dot_gemv_def   = decltype(&spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41);
-    dot_gemv_def dot_gemv;
+static gemm::gemm_context make_gemm_context(ggml::spacemit::context & ctx, size_t tcm_size) {
+    return {
+        *ctx.runtime, ctx.ith, ctx.nth,
+        { gemm::gemm_byte_view::from_raw(ctx.workspace), ctx.workspace_size },
+        { gemm::gemm_byte_view::from_raw(ctx.shared.data), tcm_size },
+    };
+}
+
+static gemm::gemm_shape gemm_shape_of(const ggml_tensor * op) {
+    const auto * a = op->src[1];
+    return { size_t(a->ne[1] * a->ne[2] * a->ne[3]), size_t(op->src[0]->ne[1]), size_t(a->ne[0]) };
+}
+
+// K3 estimates for the critical worker. Time is in ns unless marked ps.
+struct q8_ime2_cost_model {
+    static constexpr int64_t bytes_per_kib                = 1024;
+    static constexpr int64_t half_ns_per_ns               = 2;
+    static constexpr int64_t ps_per_ns                    = 1000;
+    static constexpr int64_t excess_bytes_per_ns          = 32;
+    static constexpr int64_t pair_barrier_ns              = 109;
+
+    static constexpr int64_t tg_quant_ns_per_k32          = 64;
+    static constexpr int64_t tg_copy_ns_per_k32           = 283;
+    static constexpr int64_t tg_dot_ns_per_k32            = 52;
+    static constexpr int64_t tg_dot_fixed_ns              = 30;
+    static constexpr int64_t tg_direct_ns_per_k32         = 314;
+    static constexpr int64_t tg_direct_fixed_ns           = 90;
+    static constexpr int64_t tg_launch_ns                 = 190;
+    static constexpr int64_t tg_startup_fixed_ns          = 1600;
+    static constexpr int64_t tg_startup_ns_per_k32        = 35;
+    static constexpr int64_t tg_overlap_ns_per_k32        = 1;
+    static constexpr int64_t tg_burst_bytes               = 32 * bytes_per_kib;
+
+    static constexpr int64_t pp_quant_ns_per_k32          = 36;
+    static constexpr int64_t pp_tcm_ns_per_k32            = 86;
+    static constexpr int64_t pp_direct_half_ns_per_k32    = 197;
+    static constexpr int64_t pp_dot_fixed_ns              = 120;
+    static constexpr int64_t pp_scan_ns_per_k32           = 26;
+    static constexpr int64_t pp_copy_fixed_ns             = 610;
+    static constexpr int64_t pp_copy_ps_per_byte          = 90;
+    static constexpr int64_t pp_extra_stream_ps_per_byte  = 12;
+    static constexpr int64_t pp_startup_ns_per_stream     = 12000;
+    static constexpr int64_t pp_burst_bytes               = 256 * bytes_per_kib;
 };
 
-using q41_zero_point_mode = mlir::speir::spekernel::ime2::q41_zero_point_mode;
-
-template <typename BLOC_TYPE, size_t NB, size_t KB, q41_zero_point_mode Mode>
-static gemm_path_f16 resolve_gemm_f16() {
-    static_assert(std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>>, "the f16 link has a single B layout");
-    // A100 dispatch requires IME2, 128-byte vectors and RVV.
-    SpineArchInfoDef march{};
-    march.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
-    march.fields.matrix_info  = 128;
-    march.fields.vector_info  = 128;
-    march.fields.core_ext_info.fields.rvv = (1 << 0);
-    march.fields.core_ext_info.fields.ime = (1 << 1);
-
-    gemm_path_f16 o;
-    o.castpack_a = mlir::speir::spekernel::ime2::get_spe_pack_cast_function(
-        march.value, typeid(float), typeid(_spe_fp16_), 1, 1, 16, 8);
-    o.dequantpack_b = mlir::speir::spekernel::ime2::get_spe_pack_cast_function(
-        march.value, typeid(BLOC_TYPE), typeid(_spe_fp16_), NB, KB, NB, 8, Mode);
-    o.reducesum      = &spacemit_kernels::ime2::reduce_kernel;
-    o.quantize_a_gemv = &spacemit_kernels::rvv::quantize_a_i8_r1;
-    if constexpr (Mode == q41_zero_point_mode::fixed_8) {
-        o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40;
-    } else {
-        o.dot_gemv = &spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41;
+static __attribute__((noinline)) gemm::q8_ime2_plan plan_q8_ime2(
+        int64_t m, int64_t n, int64_t k_blocks, int64_t nth,
+        int64_t a_stride, int64_t b_stride, int64_t workspace, int64_t tcm) {
+    using model = q8_ime2_cost_model;
+    constexpr int64_t panel        = gemm::q8_ime2_plan::panel_cols;
+    constexpr int64_t growth       = 2;
+    constexpr int     single_panel = 1;
+    const int64_t wave        = nth * panel;
+    const int64_t panel_bytes = panel * b_stride;
+    gemm::q8_ime2_plan plan;
+    if (nth != gemm::q8_ime2_plan::workers || tcm <= 0 || n <= 0 || k_blocks <= 0) {
+        return plan;
     }
-    if (!o.castpack_a || !o.dequantpack_b || !o.reducesum) {
-        GGML_ABORT("f16 link: spe dispatch getter returned null (pack=%d q41=%d reduce=%d)",
-                   o.castpack_a ? 1 : 0, o.dequantpack_b ? 1 : 0, o.reducesum ? 1 : 0);
+
+    if (m == gemm::q8_ime2_plan::gemv_rows) {
+        if (workspace > tcm) {
+            return plan;
+        }
+        const int64_t available = tcm - workspace;
+        if (n % wave != 0) {
+            plan.overlap_tail  = n > wave && n < wave + panel && panel_bytes <= available;
+            plan.overlap_first = plan.overlap_tail;
+            return plan;
+        }
+
+        const int64_t panels  = n / wave;
+        const int64_t quant   = model::tg_quant_ns_per_k32 * spacemit_kernels::div_round_up(k_blocks, nth);
+        const int64_t copy    = model::tg_copy_ns_per_k32 * k_blocks;
+        const int64_t dot     = model::tg_dot_ns_per_k32 * k_blocks + model::tg_dot_fixed_ns;
+        const int64_t stream  = panels * std::max(copy, dot);
+        const int64_t startup = model::tg_startup_fixed_ns + dot + model::tg_startup_ns_per_k32 * k_blocks;
+        int64_t best = quant + panels * (model::tg_direct_ns_per_k32 * k_blocks + model::tg_direct_fixed_ns);
+        plan.direct_b = true;
+        if (panel_bytes > available) {
+            return plan;
+        }
+
+        // One worker per pair quantizes while its partner stages the first panel.
+        constexpr int64_t workers_per_pair = 2;
+        constexpr int64_t panels_per_sync  = 2;
+        const int64_t waits   = spacemit_kernels::div_round_up(panels, panels_per_sync);
+        const int64_t overlap = std::max(workers_per_pair * quant, copy) + stream - copy + startup +
+                                panels * (model::tg_launch_ns + model::tg_overlap_ns_per_k32 * k_blocks) +
+                                waits * model::pair_barrier_ns;
+        if (overlap < best) {
+            best = overlap;
+            plan = { gemm::q8_ime2_plan::unsplit_n, gemm::q8_ime2_plan::shared_a, panel, false, true };
+        }
+
+        const int64_t burst = std::max<int64_t>(model::tg_burst_bytes, panel_bytes);
+        constexpr int64_t round_ns = model::tg_launch_ns + model::pair_barrier_ns;
+        int64_t rounds = panels;
+        for (int64_t width = single_panel; ; width *= growth) {
+            const int64_t extra = std::max<int64_t>(0, width * panel_bytes - burst);
+            const int64_t cost  = quant + stream + startup + (width - single_panel) * copy +
+                                  rounds * (round_ns + extra / model::excess_bytes_per_ns);
+            if (cost < best) {
+                best = cost;
+                plan = { gemm::q8_ime2_plan::unsplit_n, gemm::q8_ime2_plan::shared_a, width * panel };
+            }
+            if (rounds % growth != 0 || growth * width * panel_bytes > available ||
+                width * copy >= (rounds / growth) * round_ns) {
+                break;
+            }
+            rounds /= growth;
+        }
+        return plan;
     }
-    return o;
+
+    constexpr int64_t mr               = gemm::q8_ime2_plan::kernel_rows;
+    constexpr int64_t max_tile_m       = 64;
+    constexpr int64_t direct_a_divisor = 2;
+    constexpr int     direct_width     = 0;
+    constexpr int     double_panel     = 2;
+    constexpr int     quad_panel       = 4;
+    if (m % (nth * mr) != 0 || m <= 0) {
+        return plan;
+    }
+
+    const int64_t rows   = m / nth;
+    const int64_t panels = spacemit_kernels::div_round_up(n, panel);
+    const int64_t calls  = (rows / mr) * panels;
+    int64_t best = INT64_MAX;
+    for (int64_t n_parts = gemm::q8_ime2_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
+        const int64_t local_m = rows * n_parts;
+        for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
+            const bool    direct = width == direct_width;
+            const int64_t tile_n = direct ? panel : width * panel;
+            if (direct ? n_parts != gemm::q8_ime2_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
+                continue;
+            }
+            const int64_t b_bytes = width * panel_bytes;
+            if (mr * a_stride + b_bytes > tcm) {
+                continue;
+            }
+            const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
+            int64_t tile_m = mr;
+            while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
+                tile_m *= growth;
+            }
+            const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
+            const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
+            int64_t cost;
+            if (direct) {
+                const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
+                cost = quant + calls * (dot + model::pp_dot_fixed_ns) + sweeps * model::pp_scan_ns_per_k32 * k_blocks;
+            } else {
+                const int64_t burst  = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
+                const int64_t excess = std::max<int64_t>(0, b_bytes - burst);
+                const int64_t extra_streams = n_parts - gemm::q8_ime2_plan::unsplit_n;
+                const int64_t ps_per_byte = model::pp_copy_ps_per_byte + model::pp_extra_stream_ps_per_byte * extra_streams;
+                const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
+                                     excess / model::excess_bytes_per_ns;
+                const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
+                const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
+                cost = quant + calls * dot + startup + sweeps / width * copy;
+            }
+            if (cost < best) {
+                best = cost;
+                plan = { n_parts, tile_m, tile_n, direct };
+            }
+        }
+    }
+    return plan;
 }
+
+template <typename Block>
+using quant_gemm_problem = gemm::gemm_problem<gemm::row_major_view<const float>, Block, gemm::row_major_view<float>>;
+
+template <typename Block, typename... Metadata>
+static quant_gemm_problem<Block> make_gemm_problem(const ggml_tensor * op, Metadata... metadata) {
+    const auto * a = op->src[1];
+    const auto * w = op->src[0];
+    GGML_ASSERT(a->nb[0] == sizeof(float) && op->nb[0] == sizeof(float));
+    const bool standalone = !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w);
+    return {
+        gemm_shape_of(op),
+        { gemm::row_major_view<const float>::from_raw(a->data), a->nb[1], ggml_is_matrix(a) },
+        { static_cast<const Block *>(w->data), standalone, metadata... },
+        { gemm::row_major_view<float>::from_raw(op->data), op->nb[1] },
+    };
+}
+#endif
 
 #ifdef GGML_SPACEMIT_REPACK_PARALLEL
 // spert backend for the load-time repack: the X100 cores on K3, the AI cores on K1; nullptr elsewhere (serial repack)
@@ -532,182 +739,6 @@ private:
         return false;
     }
 
-#if defined(RISCV64_SPACEMIT_IME2)
-    // K3 estimates for the critical worker. Time is in ns unless marked ps.
-    struct q8_ime2_cost_model {
-        static constexpr int64_t bytes_per_kib                = 1024;
-        static constexpr int64_t half_ns_per_ns               = 2;
-        static constexpr int64_t ps_per_ns                    = 1000;
-        static constexpr int64_t excess_bytes_per_ns          = 32;
-        static constexpr int64_t pair_barrier_ns              = 109;
-
-        static constexpr int64_t tg_quant_ns_per_k32          = 64;
-        static constexpr int64_t tg_copy_ns_per_k32           = 283;
-        static constexpr int64_t tg_dot_ns_per_k32            = 52;
-        static constexpr int64_t tg_dot_fixed_ns              = 30;
-        static constexpr int64_t tg_direct_ns_per_k32         = 314;
-        static constexpr int64_t tg_direct_fixed_ns           = 90;
-        static constexpr int64_t tg_launch_ns                 = 190;
-        static constexpr int64_t tg_startup_fixed_ns          = 1600;
-        static constexpr int64_t tg_startup_ns_per_k32        = 35;
-        static constexpr int64_t tg_overlap_ns_per_k32        = 1;
-        static constexpr int64_t tg_burst_bytes               = 32 * bytes_per_kib;
-
-        static constexpr int64_t pp_quant_ns_per_k32          = 36;
-        static constexpr int64_t pp_tcm_ns_per_k32            = 86;
-        static constexpr int64_t pp_direct_half_ns_per_k32    = 197;
-        static constexpr int64_t pp_dot_fixed_ns              = 120;
-        static constexpr int64_t pp_scan_ns_per_k32           = 26;
-        static constexpr int64_t pp_copy_fixed_ns             = 610;
-        static constexpr int64_t pp_copy_ps_per_byte          = 90;
-        static constexpr int64_t pp_extra_stream_ps_per_byte  = 12;
-        static constexpr int64_t pp_startup_ns_per_stream     = 12000;
-        static constexpr int64_t pp_burst_bytes               = 256 * bytes_per_kib;
-    };
-
-    struct q8_ime2_plan {
-        static constexpr int64_t gemv_rows    = 1;
-        static constexpr int64_t workers      = 8;
-        static constexpr int64_t kernel_rows  = 8;
-        static constexpr int64_t panel_cols   = 32;
-        static constexpr int64_t shared_a     = 0;
-        static constexpr int64_t unsplit_n    = 1;
-
-        int64_t n_parts       = unsplit_n;
-        int64_t tile_m        = shared_a;  // Use the shared activation workspace until a private tile is selected.
-        int64_t tile_n        = panel_cols;
-        bool    direct_b      = false;
-        bool    overlap_first = false;
-        bool    overlap_tail  = false;
-    };
-
-    static __attribute__((noinline)) q8_ime2_plan plan_q8_ime2(
-            int64_t m, int64_t n, int64_t k_blocks, int64_t nth,
-            int64_t a_stride, int64_t b_stride, int64_t workspace, int64_t tcm) {
-        using model = q8_ime2_cost_model;
-        constexpr int64_t panel        = q8_ime2_plan::panel_cols;
-        constexpr int64_t growth       = 2;
-        constexpr int     single_panel = 1;
-        const int64_t wave        = nth * panel;
-        const int64_t panel_bytes = panel * b_stride;
-        q8_ime2_plan plan;
-        if (nth != q8_ime2_plan::workers || tcm <= 0 || n <= 0 || k_blocks <= 0) {
-            return plan;
-        }
-
-        if (m == q8_ime2_plan::gemv_rows) {
-            if (workspace > tcm) {
-                return plan;
-            }
-            const int64_t available = tcm - workspace;
-            if (n % wave != 0) {
-                plan.overlap_tail  = n > wave && n < wave + panel && panel_bytes <= available;
-                plan.overlap_first = plan.overlap_tail;
-                return plan;
-            }
-
-            const int64_t panels  = n / wave;
-            const int64_t quant   = model::tg_quant_ns_per_k32 * spacemit_kernels::div_round_up(k_blocks, nth);
-            const int64_t copy    = model::tg_copy_ns_per_k32 * k_blocks;
-            const int64_t dot     = model::tg_dot_ns_per_k32 * k_blocks + model::tg_dot_fixed_ns;
-            const int64_t stream  = panels * std::max(copy, dot);
-            const int64_t startup = model::tg_startup_fixed_ns + dot + model::tg_startup_ns_per_k32 * k_blocks;
-            int64_t best = quant + panels * (model::tg_direct_ns_per_k32 * k_blocks + model::tg_direct_fixed_ns);
-            plan.direct_b = true;
-            if (panel_bytes > available) {
-                return plan;
-            }
-
-            // One worker per pair quantizes while its partner stages the first panel.
-            constexpr int64_t workers_per_pair = 2;
-            constexpr int64_t panels_per_sync  = 2;
-            const int64_t waits   = spacemit_kernels::div_round_up(panels, panels_per_sync);
-            const int64_t overlap = std::max(workers_per_pair * quant, copy) + stream - copy + startup +
-                                    panels * (model::tg_launch_ns + model::tg_overlap_ns_per_k32 * k_blocks) +
-                                    waits * model::pair_barrier_ns;
-            if (overlap < best) {
-                best = overlap;
-                plan = { q8_ime2_plan::unsplit_n, q8_ime2_plan::shared_a, panel, false, true };
-            }
-
-            const int64_t burst = std::max<int64_t>(model::tg_burst_bytes, panel_bytes);
-            constexpr int64_t round_ns = model::tg_launch_ns + model::pair_barrier_ns;
-            int64_t rounds = panels;
-            for (int64_t width = single_panel; ; width *= growth) {
-                const int64_t extra = std::max<int64_t>(0, width * panel_bytes - burst);
-                const int64_t cost  = quant + stream + startup + (width - single_panel) * copy +
-                                      rounds * (round_ns + extra / model::excess_bytes_per_ns);
-                if (cost < best) {
-                    best = cost;
-                    plan = { q8_ime2_plan::unsplit_n, q8_ime2_plan::shared_a, width * panel };
-                }
-                if (rounds % growth != 0 || growth * width * panel_bytes > available ||
-                    width * copy >= (rounds / growth) * round_ns) {
-                    break;
-                }
-                rounds /= growth;
-            }
-            return plan;
-        }
-
-        constexpr int64_t mr               = q8_ime2_plan::kernel_rows;
-        constexpr int64_t max_tile_m       = 64;
-        constexpr int64_t direct_a_divisor = 2;
-        constexpr int     direct_width     = 0;
-        constexpr int     double_panel     = 2;
-        constexpr int     quad_panel       = 4;
-        if (m % (nth * mr) != 0 || m <= 0) {
-            return plan;
-        }
-
-        const int64_t rows   = m / nth;
-        const int64_t panels = spacemit_kernels::div_round_up(n, panel);
-        const int64_t calls  = (rows / mr) * panels;
-        int64_t best = INT64_MAX;
-        for (int64_t n_parts = q8_ime2_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
-            const int64_t local_m = rows * n_parts;
-            for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
-                const bool    direct = width == direct_width;
-                const int64_t tile_n = direct ? panel : width * panel;
-                if (direct ? n_parts != q8_ime2_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
-                    continue;
-                }
-                const int64_t b_bytes = width * panel_bytes;
-                if (mr * a_stride + b_bytes > tcm) {
-                    continue;
-                }
-                const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
-                int64_t tile_m = mr;
-                while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
-                    tile_m *= growth;
-                }
-                const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
-                const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
-                int64_t cost;
-                if (direct) {
-                    const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
-                    cost = quant + calls * (dot + model::pp_dot_fixed_ns) + sweeps * model::pp_scan_ns_per_k32 * k_blocks;
-                } else {
-                    const int64_t burst  = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
-                    const int64_t excess = std::max<int64_t>(0, b_bytes - burst);
-                    const int64_t extra_streams = n_parts - q8_ime2_plan::unsplit_n;
-                    const int64_t ps_per_byte = model::pp_copy_ps_per_byte + model::pp_extra_stream_ps_per_byte * extra_streams;
-                    const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
-                                         excess / model::excess_bytes_per_ns;
-                    const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
-                    const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
-                    cost = quant + calls * dot + startup + sweeps / width * copy;
-                }
-                if (cost < best) {
-                    best = cost;
-                    plan = { n_parts, tile_m, tile_n, direct };
-                }
-            }
-        }
-        return plan;
-    }
-#endif
-
     // Other layouts and incomplete row groups retain the generic tiling paths.
     void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * op) const {
         constexpr size_t a_blk_len = INTER_SIZE;
@@ -731,6 +762,18 @@ private:
         int64_t       gemm_m = ne11 * ne12 * ne13;
         const int64_t gemm_k = ne10;
         const int64_t gemm_n = ne01;
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q5_K> && INTER_SIZE == 32 && NB_COLS == 32) {
+            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q5_K &&
+                src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
+                auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+                if (gemm::gemm_dispatch(make_gemm_problem<q51_block>(op), exec)) {
+                    return;
+                }
+            }
+        }
+#endif
 
         const gemm_path_i8 & path = dense_ops_;
         if (!path.kernel) {
@@ -783,61 +826,29 @@ private:
         bool    overlap_tail  = false;
         int64_t staged_n_cols = NB_COLS;
 #if defined(RISCV64_SPACEMIT_IME2)
-        if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> &&
-                      NB_COLS == q8_ime2_plan::panel_cols && INTER_SIZE == QK8_0) {
-            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && nth == q8_ime2_plan::workers &&
-                quantize_a_i8_r4 && tcm_buffer != nullptr) {
-                constexpr int64_t group = q8_ime2_plan::workers * q8_ime2_plan::kernel_rows;
-                const int64_t head_m = gemm_m > group ? gemm_m - gemm_m % group : gemm_m;
-                const auto plan = plan_q8_ime2(head_m, gemm_n, b_k_blks, nth, row_stride_a, row_stride_b,
-                                               gemm_workspace_size, tcm_buffer_size);
-                if (plan.tile_m != q8_ime2_plan::shared_a) {
-                    const bool direct_b   = plan.direct_b;
-                    const int64_t n_parts = plan.n_parts;
-                    const int64_t rows    = head_m / (nth / n_parts);
-                    const int64_t tile_m  = plan.tile_m;
-                    const int64_t tile_n  = plan.tile_n;
-                    const int64_t a_bytes = tile_m * row_stride_a;
-                    const int64_t b_bytes = direct_b ? 0 : tile_n * row_stride_b;
-                    // Direct tiles share the same N32 panel across workers. Only packed activations occupy TCM.
-                    auto * a = static_cast<uint8_t *>(tcm_buffer);
-                    auto * b = a + a_bytes;
-                    const int64_t n0 = ith % n_parts * tile_n;
-                    const int64_t m0 = ith / n_parts * (direct_b ? tile_m : rows);
-                    const int64_t step = direct_b ? nth : 1;
-                    for (int64_t offset = 0; offset < rows; offset += tile_m) {
-                        const int64_t m = m0 + offset * step;
-                        for (int64_t i = 0; i < tile_m; i += row_align) {
-                            const float * x = feature + (m + i) * gemm_k;
-                            spacemit_kernels::rvv::quantize_q8_0_m4(x, gemm_k, a + i * row_stride_a);
-                        }
-                        for (int64_t n = n0; n < gemm_n; n += n_parts * tile_n) {
-                            const int64_t count = std::min(tile_n, gemm_n - n);
-                            const uint8_t * panel = static_cast<const uint8_t *>(w_data) + n * row_stride_b;
-                            if (!direct_b) {
-                                spacemit_kernels::rvv::memcpy1d(b, panel, b_bytes);
-                                panel = b;
-                            }
-                            for (int64_t i = 0; i < tile_m; i += q8_ime2_plan::kernel_rows) {
-                                spacemit_kernels::ime2::gemm_i8i8_m8_k32(a + i * row_stride_a, panel,
-                                                                        output + (m + i) * gemm_n + n, count, b_k_blks, gemm_n);
-                            }
-                        }
-                    }
-                    if (head_m == gemm_m) {
-                        return;
-                    }
-                    feature += head_m * gemm_k;
-                    output  += head_m * gemm_n;
-                    gemm_m  -= head_m;
+        if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> && NB_COLS == 32 && INTER_SIZE == QK8_0) {
+            if (global_spine_env_info.use_ime2 && src0->type == GGML_TYPE_Q8_0 && quantize_a_i8_r4 && tcm_buffer) {
+                const auto shape = gemm_shape_of(op);
+                constexpr int64_t group = gemm::q8_ime2_plan::workers * gemm::q8_ime2_plan::kernel_rows;
+                const int64_t head_m = shape.m > group ? shape.m - shape.m % group : shape.m;
+                const auto plan = plan_q8_ime2(head_m, shape.n, shape.k / QK8_0, ctx.nth, row_stride_a, row_stride_b,
+                                               GGML_PAD(shape.m * row_stride_a, alignof(int64_t)), ctx.shared.size);
+                const auto result = gemm::gemm_q8_ime2(shape, plan, feature, static_cast<const uint8_t *>(w_data),
+                                                       output, row_stride_a, row_stride_b, make_gemm_context(ctx, ctx.shared.size));
+                if (result.completed_rows == gemm_m) {
+                    return;
+                }
+                if (result.completed_rows) {
+                    feature += result.completed_rows * gemm_k;
+                    output  += result.completed_rows * gemm_n;
+                    gemm_m  -= result.completed_rows;
                     row_blks            = spacemit_kernels::div_round_up(gemm_m, row_align);
                     gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
-                } else {
-                    direct_decode = plan.direct_b;
-                    overlap_first = plan.overlap_first;
-                    overlap_tail  = plan.overlap_tail;
-                    staged_n_cols = plan.tile_n;
                 }
+                direct_decode = result.direct_decode;
+                overlap_first = result.overlap_first;
+                overlap_tail  = result.overlap_tail;
+                staged_n_cols = result.staged_n_cols;
             }
         }
 #endif
@@ -1792,242 +1803,18 @@ static bool dense_f16_pair_supported(const ggml_tensor * op) {
            w->ne[1] > 0 && w->ne[1] <= 1024 && w->ne[1] % 16 == 0 && x->ne[1] >= 32;
 }
 
-// Row-major F16 rows into one [depth/8][panel][8] panel, two 64-bit words per K8 group.
-static void pack_f16_rows_k8(_Float16 * dst, const char * src, size_t row_bytes, int rows, int depth, int panel) {
-    const size_t step = (size_t) panel * 2;
-    for (int r = 0; r < rows; ++r) {
-        const char * in  = src + r * row_bytes;
-        uint64_t *   out = (uint64_t *) dst + r * 2;
-        for (int k = 0; k < depth; k += 8, in += 16, out += step) {
-            memcpy(out, in, 16);
-        }
-    }
-}
-
-// Columns [k0, k0 + kb) of rows [start, start + rows) as one zero-padded [kb/8][panel][8] panel.
-static void pack_f16_panel(_Float16 * dst, const ggml_tensor * src, int64_t start, int rows, int panel,
-                           int64_t k0, int64_t kb) {
-    const char * data = (const char *) src->data + start * src->nb[1];
-    if (rows != panel || src->ne[0] == 9) {
-        memset(dst, 0, panel * GGML_PAD(kb, 8) * sizeof(_Float16));
-    }
-    if (src->ne[0] == 9) {
-        // The first single-channel 3x3 convolution needs one padded K8 block.
-        for (int r = 0; r < rows; ++r) {
-            const auto * in = (const _Float16 *) (data + r * src->nb[1]);
-            memcpy(dst + r * 8, in, 8 * sizeof(_Float16));
-            dst[(panel + r) * 8] = in[8];
-        }
-        return;
-    }
-    pack_f16_rows_k8(dst, data + k0 * sizeof(_Float16), src->nb[1], rows, (int) kb, panel);
-}
-
-// K extent of one block: the packed rows of all M panels, m_pad * kc F16, fit the L2 of a core cluster.
-// A multiple of 72 keeps whole groups of eight 3x3 input channels together.
-static int64_t dense_f16_k_block(int64_t k, int64_t m_pad) {
-    if (k % 8 != 0) {
-        return k;
-    }
-    int64_t kc = 416 * 1024 / (int64_t) (m_pad * sizeof(_Float16));
-    kc = kc >= 72 ? kc / 72 * 72 : std::max<int64_t>(8, kc / 8 * 8);
-    return kc * 3 / 2 >= k ? k : kc;
-}
-
-// Packed M panels, then one N panel and one [m][32] result tile per worker.
-static size_t dense_f16_work_size(int n_threads, int64_t m, int64_t k) {
-    const int64_t m_pad = GGML_PAD(m, 16);
-    return 127 + (size_t) m_pad * k * sizeof(_Float16) +
-           (size_t) n_threads * (32 * k * sizeof(_Float16) + m_pad * 32 * sizeof(float));
-}
-
-// Columns [j, j + cols) of the im2col matrix (one column per output pixel), input channels
-// [c0, c0 + cn), as one zero-padded [9 * cn / 8][32][8] panel packed from the im2col input.
-// cn is a multiple of 8, or 1 for a single-channel input, whose nine taps pad to two K8 blocks.
-static void pack_im2col_3x3_panel(_Float16 * dst, const ggml_tensor * col, int64_t j, int cols, int64_t c0, int64_t cn) {
-    const ggml_tensor * x  = col->src[1];
-    const int64_t       w  = x->ne[0];
-    const int64_t       h  = x->ne[1];
-    const int64_t       ow = col->ne[1];
-    const int64_t       oh = col->ne[2];
-    // runs of output pixels that share one output row
-    struct run {
-        const char * plane;
-        int64_t      oy;
-        int          ox;
-        int          len;
-        int          at;
+static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op,
+                                   const gemm::gemm_im2col_3x3 * col = nullptr) {
+    auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+    using input  = gemm::row_major_view<const _Float16>;
+    using output = gemm::row_major_view<float>;
+    const gemm::gemm_problem<input, _Float16, output> problem{
+        gemm_shape_of(op),
+        { input::from_raw(op->src[1]->data), op->src[1]->nb[1] },
+        { static_cast<const _Float16 *>(op->src[0]->data), op->src[0]->nb[1], col },
+        { output::from_raw(op->data), op->nb[1] },
     };
-    run runs[32];
-    int n_runs = 0;
-    for (int r = 0; r < cols; ) {
-        const int64_t row = (j + r) / ow;
-        const int     ox  = (int) ((j + r) % ow);
-        const int     len = (int) std::min<int64_t>(cols - r, ow - ox);
-        runs[n_runs++] = { (const char *) x->data + (row / oh) * x->nb[3], row % oh, ox, len, r };
-        r += len;
-    }
-    // t[9 * channel + 3 * ky + kx][pixel] for eight channels, i.e. nine K8 blocks
-    alignas(64) uint16_t t[72 * 32];
-    const int group  = cn == 1 ? 1 : 8;
-    const int blocks = cn == 1 ? 2 : 9;
-    if (cols < 32 || group < 8) {
-        memset(t, 0, sizeof(t));
-    }
-    const vfloat32m2_t zero = __riscv_vfmv_v_f_f32m2(0.0f, 64);
-    for (int64_t g = 0; g < cn; g += 8) {
-        for (int c = 0; c < group; ++c) {
-            // A large channel plane is first read here: fetch the rows of the next one early.
-            if (x->nb[2] >= 8192 && c0 + g + c + 1 < x->ne[2]) {
-                for (int i = 0; i < n_runs; ++i) {
-                    const run &  s     = runs[i];
-                    const char * plane = s.plane + (c0 + g + c + 1) * x->nb[2];
-                    for (int64_t y = std::max<int64_t>(0, 2 * s.oy - 1); y <= std::min<int64_t>(h - 1, 2 * s.oy + 1); ++y) {
-                        const int64_t first = std::max<int64_t>(0, 2 * (int64_t) s.ox - 1);
-                        const int64_t count = std::min<int64_t>(w - first, 2 * s.len + 1);
-                        const char * row = plane + y * x->nb[1] + first * sizeof(float);
-                        for (int64_t o = 0; o < count * (int64_t) sizeof(float); o += 64) {
-                            __builtin_prefetch(row + o, 0, 3);
-                        }
-                    }
-                }
-            }
-            for (int ky = 0; ky < 3; ++ky) {
-                uint16_t * taps = t + (c * 9 + ky * 3) * 32;
-                for (int i = 0; i < n_runs; ++i) {
-                    const run &   s = runs[i];
-                    const int64_t y = 2 * s.oy - 1 + ky;
-                    if (y < 0 || y >= h) {
-                        for (int kx = 0; kx < 3; ++kx) {
-                            memset(taps + kx * 32 + s.at, 0, s.len * sizeof(uint16_t));
-                        }
-                        continue;
-                    }
-                    // Even and odd input pixels of the run are the centre and right taps; the left tap is
-                    // the right tap of the previous output pixel.
-                    const float * in    = (const float *) (s.plane + (c0 + g + c) * x->nb[2] + y * x->nb[1]) + 2 * s.ox;
-                    const size_t  avail = (size_t) std::min<int64_t>(2 * s.len, w - 2 * s.ox);
-                    const vfloat16m1_t v      = __riscv_vfncvt_f_f_w_f16m1(__riscv_vle32_v_f32m2_tu(zero, in, avail), 64);
-                    const vuint32m1_t  pairs  = __riscv_vreinterpret_v_u16m1_u32m1(__riscv_vreinterpret_v_f16m1_u16m1(v));
-                    const vuint16mf2_t centre = __riscv_vnsrl_wx_u16mf2(pairs, 0, s.len);
-                    const vuint16mf2_t right  = __riscv_vnsrl_wx_u16mf2(pairs, 16, s.len);
-                    uint16_t first = 0;
-                    if (s.ox > 0) {
-                        const _Float16 f = (_Float16) in[-1];
-                        memcpy(&first, &f, sizeof(first));
-                    }
-                    __riscv_vse16_v_u16mf2(taps + s.at, __riscv_vslide1up_vx_u16mf2(right, first, s.len), s.len);
-                    __riscv_vse16_v_u16mf2(taps + 32 + s.at, centre, s.len);
-                    __riscv_vse16_v_u16mf2(taps + 64 + s.at, right, s.len);
-                }
-            }
-        }
-        // each [8][32] block becomes [32][8] panel rows
-        auto * out = (uint16_t *) (dst + g / 8 * 9 * 256);
-        for (int q = 0; q < blocks; ++q) {
-            const uint16_t * tq = t + q * 8 * 32;
-            const vuint16mf2x8_t block = __riscv_vcreate_v_u16mf2x8(
-                __riscv_vle16_v_u16mf2(tq, 32), __riscv_vle16_v_u16mf2(tq + 32, 32),
-                __riscv_vle16_v_u16mf2(tq + 64, 32), __riscv_vle16_v_u16mf2(tq + 96, 32),
-                __riscv_vle16_v_u16mf2(tq + 128, 32), __riscv_vle16_v_u16mf2(tq + 160, 32),
-                __riscv_vle16_v_u16mf2(tq + 192, 32), __riscv_vle16_v_u16mf2(tq + 224, 32));
-            __riscv_vsseg8e16_v_u16mf2x8(out + q * 256, block, 32);
-        }
-    }
-}
-
-// One K block at a time. A worker owns a range of N32 panels and keeps the F32 sums of a few of them
-// in [panel][m][32] tiles of its TCM, so each strided output row is written once.
-// With col set, the N panels are packed from the input of that im2col node instead of op->src[0].
-static void dense_f16_blocked(ggml::spacemit::context & ctx, ggml_tensor * op, const _Float16 * a, int64_t k, int64_t kc,
-                              const ggml_tensor * col) {
-    const ggml_tensor * x     = op->src[0];
-    const int64_t       n     = op->ne[0];
-    const int64_t       m     = op->ne[1];
-    const int64_t       m_pad = GGML_PAD(m, 16);
-    const size_t b_bytes    = (size_t) 32 * kc * sizeof(_Float16);
-    const size_t tile_bytes = (size_t) m_pad * 32 * sizeof(float);
-    char *  scratch = (char *) (a + m_pad * k) + ctx.ith * (32 * k * sizeof(_Float16) + tile_bytes);
-    int64_t nb      = 1;
-    if (ctx.shared.data && ctx.shared.size >= b_bytes + tile_bytes) {
-        scratch = (char *) ctx.shared.data;
-        nb      = (ctx.shared.size - b_bytes) / tile_bytes;
-    } else {
-        GGML_ASSERT((uintptr_t) (scratch + b_bytes + tile_bytes) <= (uintptr_t) ctx.workspace + ctx.workspace_size);
-    }
-    auto * b     = (_Float16 *) scratch;
-    auto * tiles = (float *) (scratch + b_bytes);
-    const int64_t panels = (n + 31) / 32;
-    const int64_t p_end  = panels * (ctx.ith + 1) / ctx.nth;
-    for (int64_t p = panels * ctx.ith / ctx.nth; p < p_end; p += nb) {
-        const int64_t count = std::min(nb, p_end - p);
-        for (int64_t k0 = 0; k0 < k; k0 += kc) {
-            const int64_t kb = std::min(kc, k - k0);
-            for (int64_t q = 0; q < count; ++q) {
-                const int64_t j    = (p + q) * 32;
-                const int     cols = (int) std::min<int64_t>(32, n - j);
-                if (col) {
-                    pack_im2col_3x3_panel(b, col, j, cols, k0 / 9, col->src[1]->ne[2] == 1 ? 1 : kb / 9);
-                } else {
-                    pack_f16_panel(b, x, j, cols, 32, k0, kb);
-                }
-                float * tile = tiles + q * m_pad * 32;
-                for (int64_t i = 0; i < m; i += 16) {
-                    // packed A is [k/8][16][8] per M panel: 16 F16 per unit of K
-                    const _Float16 * ai   = a + i * k + k0 * 16;
-                    const size_t     rows = (size_t) std::min<int64_t>(16, m - i);
-                    if (k0 == 0) {
-                        spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
-                            kb, b, const_cast<_Float16 *>(ai), tile + i * 32, rows, 32, 32);
-                    } else {
-                        spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot_add(kb, b, ai, tile + i * 32, rows, 32, 32);
-                    }
-                }
-            }
-        }
-        for (int64_t q = 0; q < count; ++q) {
-            const int64_t j     = (p + q) * 32;
-            const size_t  bytes = (size_t) std::min<int64_t>(32, n - j) * sizeof(float);
-            const float * tile  = tiles + q * m_pad * 32;
-            for (int64_t i = 0; i < m; ++i) {
-                memcpy((float *) op->data + i * n + j, tile + i * 32, bytes);
-            }
-        }
-    }
-}
-
-static _Float16 * dense_f16_pack_a(ggml::spacemit::context & ctx, const ggml_tensor * op, int64_t k) {
-    const int64_t m = op->ne[1];
-    auto * a = (_Float16 *) GGML_PAD((uintptr_t) ctx.workspace, 128);
-    for (int64_t i = ctx.ith * 16; i < m; i += ctx.nth * 16) {
-        pack_f16_panel(a + i * k, op->src[1], i, (int) std::min<int64_t>(16, m - i), 16, 0, op->src[1]->ne[0]);
-    }
-    ctx.sync();
-    return a;
-}
-
-static void forward_dense_f16_pair(ggml::spacemit::context & ctx, ggml_tensor * op) {
-    const ggml_tensor * x     = op->src[0];
-    const int64_t       k     = GGML_PAD(x->ne[0], 8);
-    const int64_t       n     = op->ne[0];
-    const int64_t       m     = op->ne[1];
-    const int64_t       m_pad = GGML_PAD(m, 16);
-    auto * a = dense_f16_pack_a(ctx, op, k);
-    const int64_t kc = dense_f16_k_block(k, m_pad);
-    if (kc < k) {
-        dense_f16_blocked(ctx, op, a, k, kc, nullptr);
-        return;
-    }
-    auto * b = a + (m_pad + 32 * ctx.ith) * k;
-    GGML_ASSERT((uintptr_t) (b + 32 * k) <= (uintptr_t) ctx.workspace + ctx.workspace_size);
-    for (int64_t j = ctx.ith * 32; j < n; j += ctx.nth * 32) {
-        const int cols = (int) std::min<int64_t>(32, n - j);
-        pack_f16_panel(b, x, j, cols, 32, 0, x->ne[0]);
-        for (int64_t i = 0; i < m; i += 16) {
-            spacemit_kernels::ime2::gemm_kernel_f16f16f32_m16_vfwmadot(
-                k, b, a + i * k, (float *) op->data + i * n + j, (size_t) std::min<int64_t>(16, m - i), cols, n);
-        }
-    }
+    GGML_ASSERT((gemm::gemm_dispatch<gemm::arch::IME2, gemm::compute_type::W16A16>(problem, exec)));
 }
 
 // ggml_conv_2d is mul_mat(reshape(im2col(x)), kernel). The product packs its N panels from x and the
@@ -2049,12 +1836,13 @@ static bool conv2d_im2col_fused_supported(const ggml_tensor * mm) {
 }
 
 static void forward_conv2d_im2col_f16(ggml::spacemit::context & ctx, ggml_tensor * mm) {
-    const ggml_tensor * col      = conv2d_im2col_of(mm);
-    const int64_t       channels = col->src[1]->ne[2];
-    const int64_t       k        = GGML_PAD(col->ne[0], 8);
-    // K blocks of whole groups of eight channels; a single channel is one padded block.
-    const int64_t kc = channels == 1 ? k : std::max<int64_t>(72, dense_f16_k_block(k, GGML_PAD(mm->ne[1], 16)) / 72 * 72);
-    dense_f16_blocked(ctx, mm, dense_f16_pack_a(ctx, mm, k), k, kc, col);
+    const auto * col = conv2d_im2col_of(mm);
+    const auto * x = col->src[1];
+    const gemm::gemm_im2col_3x3 image{
+        gemm::row_major_view<const float>::from_raw(x->data), x->ne[0], x->ne[1], x->ne[2],
+        col->ne[1], col->ne[2], x->nb[1], x->nb[2], x->nb[3],
+    };
+    forward_dense_f16_pair(ctx, mm, &image);
 }
 #endif
 
@@ -2067,7 +1855,7 @@ class tensor_traits_common : public ggml::spacemit::tensor_traits_base {
             case GGML_OP_MUL_MAT:
 #if defined(RISCV64_SPACEMIT_IME2)
                 if (dense_f16_pair_supported(op)) {
-                    size = dense_f16_work_size(n_threads, op->ne[1], GGML_PAD(op->src[0]->ne[0], 8));
+                    size = gemm::dense_f16_workspace(n_threads, op->ne[1], op->src[0]->ne[0]);
                     return true;
                 }
 #endif
@@ -2631,8 +2419,8 @@ class tensor_traits_bf16 : public tensor_traits_common {
 
 static const tensor_traits_bf16 bf16_impl;
 
-// Dense 2-D Q4 uses Q41Block/F16; MoE experts retain the integer path.
-static bool use_f16_link(const ggml_tensor * cur) {
+// Dense 2-D Q4 uses Q41Block; MoE experts retain the integer path.
+static bool use_q41_layout(const ggml_tensor * cur) {
 #if defined(RISCV64_SPACEMIT_IME2)
     if (!global_spine_env_info.use_ime2 || cur->ne[2] != 1 || cur->ne[3] != 1 || cur->ne[1] % 32 != 0 ||
         cur->ne[0] % 32 != 0) {
@@ -2645,965 +2433,103 @@ static bool use_f16_link(const ggml_tensor * cur) {
 #endif
 }
 
-constexpr size_t Q4_0_F16_SPLIT_K_MIN     = 2048;
-constexpr size_t Q4_0_F16_SPLIT_N_M_MAX   = 256;
-
-static bool q4_0_f16_split_n(const size_t K, const size_t M) {
-    return K < Q4_0_F16_SPLIT_K_MIN && M <= Q4_0_F16_SPLIT_N_M_MAX;
-}
-
-// Q4_1/Q4_K retain nibbles but round offsets to uint8 zero points; the 608B mapping is lossy.
-template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, q41_zero_point_mode Mode>
-class tensor_traits_f16 : public ggml::spacemit::tensor_traits_base {
-    static_assert(std::is_same_v<BLOC_TYPE, Q41Block<32, 32, 2>>, "f16 traits expect a Q41Block weight layout");
-    const gemm_path_f16 ops_;
-
-public:
-    tensor_traits_f16() : ops_(resolve_gemm_f16<BLOC_TYPE, NB_COLS, INTER_SIZE, Mode>()) {}
-
-private:
-    static constexpr size_t F16_M_TILE =
-        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>::tile_r;
-    static constexpr size_t F16_N_TILE =
-        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>::tile_c;
-
-    static constexpr size_t KB = (size_t) INTER_SIZE;   // K elements per block
-    static constexpr size_t NB = (size_t) NB_COLS;      // rows per block
-    static constexpr size_t KB_BYTES   = sizeof(BLOC_TYPE);
-    static constexpr size_t ROW_PITCH  = KB_BYTES / NB;  // bytes per row per block
-
-    static size_t partial_workspace_size(size_t M, size_t N, int n_threads) {
-        GGML_ASSERT(n_threads > 0);
-        const size_t m_pad = GGML_PAD(M, F16_M_TILE);
-        const size_t n_pad = GGML_PAD(N, F16_N_TILE);
-        if (m_pad == 0 || n_pad == 0) {
-            return 0;
-        }
-        // Include alignment and the largest cluster base-pointer table.
-        constexpr size_t metadata_size = 64 + 16 * sizeof(uint64_t);
-        const size_t slices = static_cast<size_t>(n_threads);
-        GGML_ASSERT(m_pad <= (SIZE_MAX - metadata_size) / n_pad / sizeof(_Float16) / slices);
-        return slices * m_pad * n_pad * sizeof(_Float16) + metadata_size;
-    }
-
-    // Dense Q41Block weights use the same activation quantization as M1 for
-    // short verifier batches, without M16 padding or split-K F16 partials.
-    static bool small_m_fused_supported(const size_t M, const size_t K) {
-        return M >= 2 && M <= 4 && K > 0 && K % KB == 0;
-    }
-
+#if defined(RISCV64_SPACEMIT_IME2)
+template <q41_zero_point_mode Mode>
+class tensor_traits_q41 : public ggml::spacemit::tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) const override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        const size_t N         = static_cast<size_t>(op->src[0]->ne[1]);
-        const size_t M         = static_cast<size_t>(op->src[1]->ne[1] * op->src[1]->ne[2] * op->src[1]->ne[3]);
-        const size_t K         = static_cast<size_t>(op->src[1]->ne[0]);
-        const size_t gemv_rows = small_m_fused_supported(M, K) && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 ? M : 1;
-        size_t gemv_size = gemv_rows * ((K + KB - 1) / KB) * 38;
-        if (gemv_rows > 1) {
-            // Keep the interleaved four-row tile separate from the original
-            // quantized rows and align its FP32 scale fields.
-            gemv_size = GGML_PAD(gemv_size, 64) + 4 * (K / KB) * 38;
-        }
-        size = std::max(partial_workspace_size(M, N, n_threads), GGML_PAD(gemv_size, sizeof(int64_t)));
+        size = gemm::gemm_q41_workspace(gemm_shape_of(op), ggml_is_matrix(op->src[1]), n_threads);
         return true;
-    }
-
-    // Pattern 3: the sibling FFN projections (gate/up) of one split SwiGLU share their activation.
-    // Cast it once into a graph-scoped M16 pack and drive both GEMMs from it, so the F32 -> F16
-    // conversion is paid once instead of twice. Emitted at the second projection's position (see
-    // try_fuse_node); SwiGLU stays a separate node.
-    bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
-        if (node.opcode != SPACEMIT_OP_MUL_MAT_FFN || node.fused.size() != 1) {
-            return false;
-        }
-        ggml_tensor * first  = node.fused[0];
-        ggml_tensor * second = node.node;
-
-        static const bool trace = getenv("GGML_SPACEMIT_FFN_TRACE") != nullptr;
-        const auto run_separately = [&](const char * why) {
-            if (trace && ctx.ith == 0) {
-                GGML_LOG_INFO("ffn_trace: fused op fell back to separate (%s)\n", why);
-            }
-            if (!compute_forward(ctx, first)) {
-                return false;
-            }
-            ctx.sync();
-            return compute_forward(ctx, second);
-        };
-
-        // Recheck the actual buffers and traits on a cached graph before any worker writes.
-        if (!ggml_spacemit_ffn_f16_eligible(first, second)) {
-            return run_separately("ineligible");
-        }
-        const size_t pack_bytes = ggml_spacemit_ffn_f16_workspace(first, second);
-        if (!ctx.shared.data || ctx.workspace_size < pack_bytes) {
-            return run_separately("no tcm or workspace");
-        }
-
-        const ggml_tensor * input = first->src[1];
-        const size_t        M     = static_cast<size_t>(input->ne[1]);
-        const size_t        K     = static_cast<size_t>(input->ne[0]);
-        const size_t        N     = static_cast<size_t>(first->ne[0]);
-
-        const size_t m_pad    = GGML_PAD(M, F16_M_TILE);
-        const size_t mt_count = m_pad / F16_M_TILE;
-        const size_t nt_count = N / F16_N_TILE;
-        const size_t ith      = ctx.ith;
-        const size_t nth      = ctx.nth;
-        constexpr int64_t in_tile_bytes =
-            mlir::speir::ConstAlignedPackedPtr<
-                _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                mlir::speir::RowMajor>::tile_elems * sizeof(_Float16);
-        constexpr int64_t weight_tile_bytes =
-            mlir::speir::ConstAlignedPackedPtr<
-                _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                mlir::speir::RowMajor>::tile_elems * sizeof(_Float16);
-
-        // A stays resident in TCM for every M16 tile, so kb covers all of them plus one B tile.
-        const size_t tcm_size = static_cast<size_t>(ctx.shared.size);
-        const size_t kb       = std::min(K, (tcm_size / ((m_pad + F16_N_TILE) * sizeof(_Float16))) & ~size_t{ KB - 1 });
-        if (kb < KB) {
-            return run_separately("tcm too small");
-        }
-        if (trace && ctx.ith == 0) {
-            GGML_LOG_INFO("ffn_trace: fused M=%zu K=%zu N=%zu kb=%zu\n", M, K, N, kb);
-        }
-
-        // All workers cast disjoint M16 tiles exactly once for both projections.
-        auto * packed = reinterpret_cast<_Float16 *>((reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
-        for (size_t mt = ith; mt < mt_count; mt += nth) {
-            const size_t m0 = mt * F16_M_TILE;
-            ops_.castpack_a((void *) input->data,
-                            static_cast<int64_t>(m0 * input->nb[1]),
-                            static_cast<int64_t>(input->nb[1]),
-                            (void *) (packed + m0 * K), 0,
-                            static_cast<int64_t>(K * F16_M_TILE * sizeof(_Float16)),
-                            static_cast<int64_t>(std::min(F16_M_TILE, M - m0)),
-                            static_cast<int64_t>(K), 1, static_cast<int64_t>(K / 8));
-        }
-        ctx.sync();  // publish the shared pack before any projection reads it
-
-        auto *        a_tile       = reinterpret_cast<_Float16 *>(ctx.shared.data);
-        auto *        b_tile       = a_tile + m_pad * kb;
-        const size_t  b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-        ggml_tensor * projections[2] = { first, second };
-
-        for (size_t k0 = 0; k0 < K; k0 += kb) {
-            const size_t kk = std::min(kb, K - k0);
-            // The pack is chunk-major ([K/8][M16][8], 128 halfs per chunk), so one K chunk is a
-            // contiguous run of whole 16x8 chunks. Both projections read this staged copy.
-            for (size_t mt = 0; mt < mt_count; ++mt) {
-                const _Float16 * src = packed + mt * F16_M_TILE * K + (k0 / 8) * F16_M_TILE * 8;
-                _Float16 *       tmp = a_tile + mt * F16_M_TILE * kb;
-                memcpy(tmp, src, (kk / 8) * F16_M_TILE * 8 * sizeof(_Float16));
-            }
-            // Each worker owns independent (projection, N32) columns; K chunks keep the existing
-            // F32 accumulation order. Neither vfwmadot kernel is changed.
-            for (size_t task = ith; task < 2 * nt_count; task += nth) {
-                const size_t  nt      = task % nt_count;
-                ggml_tensor * dst     = projections[task / nt_count];
-                auto *        weights = static_cast<uint8_t *>(dst->src[0]->data);
-                ops_.dequantpack_b((void *) (weights + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                                   0, static_cast<int64_t>(b_row_stride),
-                                   (void *) b_tile, 0,
-                                   static_cast<int64_t>((kk / 8) * 512),
-                                   1, static_cast<int64_t>(kk / KB),
-                                   1, static_cast<int64_t>(kk / 8));
-                for (size_t mt = 0; mt < mt_count; ++mt) {
-                    const size_t m0  = mt * F16_M_TILE;
-                    float *      out = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + m0 * dst->nb[1]) +
-                                       nt * F16_N_TILE;
-                    spacemit_kernels::ime2::gemm_kernel(
-                        mlir::speir::ConstAlignedPackedPtr<
-                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                            mlir::speir::RowMajor>(a_tile + mt * F16_M_TILE * kb),
-                        { int64_t(kk * F16_M_TILE * sizeof(_Float16)), in_tile_bytes },
-                        mlir::speir::ConstAlignedPackedPtr<
-                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                            mlir::speir::RowMajor>(b_tile),
-                        { int64_t(kk * F16_N_TILE * sizeof(_Float16)), weight_tile_bytes },
-                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out),
-                        { int64_t(F16_M_TILE * dst->nb[1]), int64_t(dst->nb[1]) },
-                        std::min(F16_M_TILE, M - m0), F16_N_TILE, kk, k0 != 0);
-                }
-            }
-        }
-        // The enclosing graph executor synchronizes before SwiGLU or a workspace reuse.
-        return true;
-    }
-
-    size_t fused_workspace_bytes(const spacemit_opnode & node) const override {
-        if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 1) {
-            return ggml_spacemit_ffn_f16_workspace(node.fused[0], node.node);
-        }
-        return 0;
     }
 
     bool compute_forward(ggml::spacemit::context & ctx, ggml_tensor * op) const override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
+        auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+        return gemm::gemm_dispatch(make_gemm_problem<q41_block>(op, Mode), exec);
+    }
 
-        const ggml_tensor * src0 = op->src[0];
-        const ggml_tensor * src1 = op->src[1];
-        ggml_tensor *       dst  = op;
-
-        const size_t K             = static_cast<size_t>(src1->ne[0]);
-        const size_t M             = static_cast<size_t>(src1->ne[1] * src1->ne[2] * src1->ne[3]);
-
-        const size_t N             = static_cast<size_t>(src0->ne[1]);
-        const size_t a_src_stride  = src1->nb[1];  // bytes
-        const size_t a_src_stride0 = src1->nb[0];  // bytes
-        GGML_ASSERT(a_src_stride0 == sizeof(float));
-        GGML_ASSERT(dst->nb[0] == sizeof(float));
-
-        const int ith = ctx.ith;
-        const int nth = ctx.nth;
-
-        const size_t out_row_stride = dst->nb[1];  // bytes
-
-        constexpr size_t m_tile = F16_M_TILE;
-        constexpr size_t n_tile = F16_N_TILE;
-        constexpr int64_t in_tile_bytes =
-            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
-                                               64, mlir::speir::RowMajor>::tile_elems *
-            sizeof(_Float16);
-        constexpr int64_t weight_tile_bytes =
-            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
-                                               64, mlir::speir::RowMajor>::tile_elems *
-            sizeof(_Float16);
-        constexpr int64_t out_tile_bytes =
-            mlir::speir::AlignedPackedPtr<
-                _Float16,
-                mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>, 64,
-                mlir::speir::RowMajor>::tile_elems *
-            sizeof(_Float16);
-        const std::array<int64_t, 2> out_stride = {
-            int64_t(m_tile * out_row_stride), int64_t(out_row_stride)};
-        const size_t     mt_count = (M + m_tile - 1) / m_tile;
-        const size_t     nt_count = (N + n_tile - 1) / n_tile;
-        const size_t partial_workspace = ctx.workspace_size;
-
-        void *      tcm_buffer      = ctx.shared.data;
-        const int64_t tcm_buffer_size = ctx.shared.size;
-        if (tcm_buffer == nullptr || tcm_buffer_size <= 0) {
-            GGML_ABORT("q4_0_f16: no shared TCM buffer");
-        }
-        const size_t tcm_size = static_cast<size_t>(tcm_buffer_size);
-
-        const gemm_path_f16 & ops = ops_;
-        const auto & pack_func   = ops.castpack_a;
-        const auto & q41_func    = ops.dequantpack_b;
-        const auto   gemv_func   = ops.dot_gemv;
-        const auto & reduce_func = ops.reducesum;
-
-        const auto * a_src = reinterpret_cast<const uint8_t *>(src1->data);
-        const auto * b_src = reinterpret_cast<const uint8_t *>(src0->data);
-        auto *       out   = reinterpret_cast<uint8_t *>(dst->data);
-
-        if (small_m_fused_supported(M, K) && src1->ne[2] == 1 && src1->ne[3] == 1) {
-            constexpr size_t a_blk_len = 32;
-            const size_t a_blk_stride = spacemit_kernels::q8_blk_size(a_blk_len, true);
-            const size_t k_blks = K / KB;
-            const size_t quant_row_stride = k_blks * a_blk_stride;
-            GGML_ASSERT(ctx.workspace_size >= M * quant_row_stride);
-            auto * quant_a = reinterpret_cast<uint8_t *>(ctx.workspace);
-
-            // Distribute all (row, K-block) pairs, but end each quantizer call at
-            // its source row boundary so non-contiguous row strides are honored.
-            const size_t tasks = M * k_blks;
-            const size_t tasks_per_thread = (tasks + static_cast<size_t>(nth) - 1) / nth;
-            const size_t task_end = std::min((static_cast<size_t>(ith) + 1) * tasks_per_thread, tasks);
-            for (size_t task = static_cast<size_t>(ith) * tasks_per_thread; task < task_end;) {
-                const size_t row = task / k_blks;
-                const size_t kb0 = task % k_blks;
-                const size_t count = std::min(task_end - task, k_blks - kb0);
-                ops.quantize_a_gemv(
-                    a_blk_len, reinterpret_cast<const float *>(a_src + row * a_src_stride) + kb0 * a_blk_len,
-                    count * a_blk_len, quant_a + row * quant_row_stride + kb0 * a_blk_stride);
-                task += count;
+    bool compute_forward_fused(ggml::spacemit::context & ctx, const spacemit_opnode & node) const override {
+        if (node.opcode == SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE && node.fused.size() == 3) {
+            const auto * rms = node.fused[0];
+            auto * mul = node.fused[1];
+            auto * rope = node.fused[2];
+            const auto * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+            const int mode = ggml_get_op_params_i32(rope, 2);
+            const bool q_gate = rms->src[0]->op == GGML_OP_VIEW;
+            const gemm::rmsnorm_rope_params params{
+                { static_cast<const float *>(weight->data), ggml_get_op_params_f32(rms, 0) },
+                static_cast<const int32_t *>(rope->src[1]->data), size_t(rope->ne[2]),
+                rope->src[2] ? static_cast<const float *>(rope->src[2]->data) : nullptr,
+                size_t(ggml_get_op_params_i32(rope, 1)), mode == GGML_ROPE_TYPE_NEOX,
+                ggml_get_op_params_f32(rope, 5), ggml_get_op_params_f32(rope, 6), ggml_get_op_params_f32(rope, 8),
+                mode == GGML_ROPE_TYPE_IMROPE,
+                { ggml_get_op_params_i32(rope, 11), ggml_get_op_params_i32(rope, 12),
+                  ggml_get_op_params_i32(rope, 13), ggml_get_op_params_i32(rope, 14) },
+                q_gate ? static_cast<float *>(rope->data) : nullptr,
+            };
+            auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+            auto problem = make_gemm_problem<q41_block>(node.node, Mode);
+            if (!q_gate) {
+                problem.output = { gemm::row_major_view<float>::from_raw(rope->data), problem.shape.n * sizeof(float) };
+            }
+            const bool fused = gemm::gemm_w8a8_rmsnorm_rope(problem, params, exec);
+            static const bool trace = getenv("GGML_SPACEMIT_ROPE_TRACE") != nullptr;
+            if (trace && ctx.ith == 0) {
+                GGML_LOG_INFO("rope_trace: %s %s M=%zu N=%zu K=%zu head=%lld dims=%zu mode=%d gate=%d\n",
+                              fused ? "fused" : "fallback", node.node->name, problem.shape.m, problem.shape.n,
+                              problem.shape.k, (long long) rope->ne[0], params.n_dims, mode, int(q_gate));
+            }
+            if (fused) {
+                return true;
+            }
+            if (!compute_forward(ctx, node.node)) {
+                return false;
             }
             ctx.sync();
-
-            const size_t packed_offset = GGML_PAD(M * quant_row_stride, 64);
-            GGML_ASSERT(ctx.workspace_size >= packed_offset + 4 * quant_row_stride);
-            uint8_t * quant_a_m4 = quant_a + packed_offset;
-            const size_t kb0 = k_blks * static_cast<size_t>(ith) / nth;
-            const size_t kb1 = k_blks * static_cast<size_t>(ith + 1) / nth;
-            if (kb1 > kb0) {
-                spacemit_kernels::ime2::pack_q8_rows_m4(quant_a + kb0 * a_blk_stride, quant_row_stride, M,
-                                                       kb1 - kb0, quant_a_m4 + kb0 * 4 * a_blk_stride);
-            }
+            spacemit_kernels::rvv::forward_rms_norm_mul_f32(ctx, rms, mul);
             ctx.sync();
-
-            const size_t b_row_stride = k_blks * ROW_PITCH;
-            constexpr size_t tile_cols = 32;
-            for (int64_t ni = static_cast<int64_t>(ith) * tile_cols; ni < static_cast<int64_t>(N);
-                 ni += static_cast<int64_t>(tile_cols) * nth) {
-                const size_t nb_real = std::min(N - static_cast<size_t>(ni), tile_cols);
-                const uint8_t * b_row = b_src + ni * b_row_stride;
-                GGML_ASSERT(out_row_stride % sizeof(float) == 0);
-                const auto fused = Mode == q41_zero_point_mode::fixed_8
-                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q40
-                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m4_q41;
-                fused(quant_a_m4, b_row, reinterpret_cast<float *>(out) + ni,
-                      M, nb_real, k_blks, out_row_stride / sizeof(float));
-            }
+            spacemit_kernels::rvv::forward_rope(ctx, rope);
             return true;
         }
-
-        // Decode quantizes A once; workers compute separate N32 weight tiles.
-        if (M == 1 && K % KB == 0) {
-            constexpr size_t a_blk_len      = 32;
-            const size_t     a_blk_stride   = spacemit_kernels::q8_blk_size(a_blk_len, true);
-            const size_t     a_k_blks       = K / KB;
-            const size_t     k_blks         = K / KB;
-            const size_t     gemv_ws_needed = a_k_blks * a_blk_stride;
-            if (ctx.workspace_size >= gemv_ws_needed) {
-                auto * quant_a = reinterpret_cast<uint8_t *>(ctx.workspace);
-
-                int task_per_thread = spacemit_kernels::div_round_up((int) a_k_blks, nth);
-                int a_blk_start     = ith * task_per_thread;
-                int a_blk_end       = std::min(a_blk_start + task_per_thread, (int) a_k_blks);
-                if (a_blk_start < a_blk_end) {
-                    ops.quantize_a_gemv(
-                        a_blk_len, reinterpret_cast<const float *>(a_src) + a_blk_start * a_blk_len,
-                        (a_blk_end - a_blk_start) * a_blk_len, quant_a + a_blk_start * a_blk_stride);
-                }
-
-                ctx.sync();
-
-                uint8_t * expanded = nullptr;
-                if (K <= 2048 && N >= 1024 && k_blks <= tcm_size / 512) {
-                    expanded = reinterpret_cast<uint8_t *>(tcm_buffer);
-                    spacemit_kernels::ime2::expand_q8_gemv_a(quant_a, expanded, k_blks);
-                }
-                const auto expanded_gemv = Mode == q41_zero_point_mode::fixed_8
-                    ? spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q40_expanded
-                    : spacemit_kernels::ime2::gemm_kernel_i8i4_m1_q41_expanded;
-
-                const uint8_t * gemv_a = quant_a;
-                const size_t stage_offset = expanded ? GGML_PAD(k_blks * 512, 128) : 0;
-                if ((!expanded || Mode != q41_zero_point_mode::fixed_8) &&
-                    K >= 256 && N >= 256 && stage_offset <= tcm_size &&
-                    gemv_ws_needed <= tcm_size - stage_offset) {
-                    auto * local_a = reinterpret_cast<uint8_t *>(tcm_buffer) + stage_offset;
-                    // Retain the compact 38-byte layout and all scale/sum bits.
-                    // The optional expanded operand occupies a disjoint prefix.
-                    memcpy(local_a, quant_a, gemv_ws_needed);
-                    gemv_a = local_a;
-                }
-
-                const size_t b_row_stride = k_blks * ROW_PITCH;
-                constexpr size_t tile_cols = 32;
-                for (int64_t ni = (int64_t) ith * tile_cols; ni < (int64_t) N;
-                     ni += (int64_t) tile_cols * nth) {
-                    const int64_t nb_real = std::min((int64_t) N - ni, (int64_t) tile_cols);
-                    const uint8_t * b_row = b_src + ni * b_row_stride;
-                    auto *          c_row = reinterpret_cast<float *>(out) + ni;
-                    if (expanded) {
-                        expanded_gemv(gemv_a, b_row, c_row, (size_t) nb_real, k_blks, expanded);
-                    } else {
-                        gemv_func(gemv_a, b_row, c_row, (size_t) nb_real, k_blks);
-                    }
-                }
-                return true;
-            }
+        if (node.opcode != SPACEMIT_OP_MUL_MAT_FFN || node.fused.size() != 1) {
+            return false;
         }
-
-        if (q4_0_f16_split_n(K, M) && K % KB == 0) {
-            // Keep all padded A rows in TCM and reuse them across this worker's N tiles.
-            const size_t m_pad  = (M + m_tile - 1) & ~size_t{ m_tile - 1 };
-            const size_t kb_res = (tcm_size / ((m_pad + n_tile) * sizeof(_Float16))) & ~size_t{ 31 };
-            const size_t kb_a   = std::min(K, kb_res);
-            if (kb_a >= 32 && (m_pad + n_tile) * kb_a * sizeof(_Float16) <= tcm_size) {
-                auto * a_tile = reinterpret_cast<_Float16 *>(tcm_buffer);
-                auto * b_tile = a_tile + m_pad * kb_a;
-                const size_t b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-                const size_t m_tiles = (M + m_tile - 1) / m_tile;
-                for (size_t k0 = 0; k0 < K; k0 += kb_a) {
-                    const size_t kk = std::min(kb_a, K - k0);
-                    for (size_t mt = 0; mt < m_tiles; ++mt) {
-                        const size_t tm0 = mt * m_tile;
-                        pack_func((void *) (a_src + tm0 * a_src_stride),
-                                  static_cast<int64_t>(k0 * sizeof(float)),
-                                  static_cast<int64_t>(a_src_stride),
-                                  (void *) (a_tile + mt * m_tile * kb_a), 0,
-                                  static_cast<int64_t>(kb_a * m_tile * sizeof(_Float16)),
-                                  static_cast<int64_t>(std::min(m_tile, M - tm0)),
-                                  static_cast<int64_t>(kk),
-                                  1, static_cast<int64_t>(kk / 8));
-                    }
-                    for (size_t nt_i = (size_t) ith; nt_i < nt_count; nt_i += (size_t) nth) {
-                        const size_t n0 = nt_i * n_tile;
-                        const size_t nc = std::min(n_tile, N - n0);
-                        q41_func((void *) (b_src + nt_i * b_row_stride + (k0 / KB) * KB_BYTES),
-                                 0,
-                                 static_cast<int64_t>(b_row_stride),
-                                 (void *) b_tile, 0,
-                                 static_cast<int64_t>(kk / 8) * 512,
-                                 1, static_cast<int64_t>(kk / KB),
-                                 1, static_cast<int64_t>(kk / 8));
-                        for (size_t mt = 0; mt < m_tiles; ++mt) {
-                            const size_t tm0    = mt * m_tile;
-                            float *     c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                            spacemit_kernels::ime2::gemm_kernel(
-                                mlir::speir::ConstAlignedPackedPtr<
-                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                    mlir::speir::RowMajor>(a_tile + mt * m_tile * kb_a),
-                                { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
-                                mlir::speir::ConstAlignedPackedPtr<
-                                    _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                    mlir::speir::RowMajor>(b_tile),
-                                { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
-                                mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
-                                std::min(m_tile, M - tm0), nc, kk, k0 != 0);
-                        }
-                    }
-                }
-                return true;
-            }
-            // If A cannot fit, keep one B tile resident and stream M groups through the A slot.
-            const size_t bytes_per_k  = (m_tile + n_tile) * sizeof(_Float16);
-            const size_t kb           = std::min(K, (tcm_size / bytes_per_k) & ~size_t{ 31 });
-            const size_t b_tile_bytes = n_tile * kb * sizeof(_Float16);
-            const size_t a_budget     = tcm_size > b_tile_bytes ? tcm_size - b_tile_bytes : 0;
-            const size_t m_fit        = kb >= 32 ? (a_budget / (kb * sizeof(_Float16))) & ~size_t{ 15 } : 0;
-            if (m_fit >= m_tile) {
-                auto * a_tile = reinterpret_cast<_Float16 *>(tcm_buffer);
-                auto * b_tile = a_tile + m_fit * kb;
-                const size_t b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-                for (size_t nt_i = (size_t) ith; nt_i < nt_count; nt_i += (size_t) nth) {
-                    const size_t n0 = nt_i * n_tile;
-                    const size_t nc = std::min(n_tile, N - n0);
-                    for (size_t k0 = 0; k0 < K; k0 += kb) {
-                        const size_t kk = std::min(kb, K - k0);
-                        q41_func((void *) (b_src + nt_i * b_row_stride + (k0 / KB) * KB_BYTES),
-                                 0,
-                                 static_cast<int64_t>(b_row_stride),
-                                 (void *) b_tile, 0,
-                                 static_cast<int64_t>(kk / 8) * 512,
-                                 1, static_cast<int64_t>(kk / KB),
-                                 1, static_cast<int64_t>(kk / 8));
-                        for (size_t m0 = 0; m0 < M; m0 += m_fit) {
-                            const size_t m_count = std::min(m_fit, M - m0);
-                            const size_t m_tiles = (m_count + m_tile - 1) / m_tile;
-                            for (size_t mt = 0; mt < m_tiles; ++mt) {
-                                const size_t tm0 = m0 + mt * m_tile;
-                                pack_func((void *) (a_src + tm0 * a_src_stride),
-                                          static_cast<int64_t>(k0 * sizeof(float)),
-                                          static_cast<int64_t>(a_src_stride),
-                                          (void *) (a_tile + mt * m_tile * kb), 0,
-                                          static_cast<int64_t>(kb * m_tile * sizeof(_Float16)),
-                                          static_cast<int64_t>(std::min(m_tile, M - tm0)),
-                                          static_cast<int64_t>(kk),
-                                          1, static_cast<int64_t>(kk / 8));
-                                float * c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                spacemit_kernels::ime2::gemm_kernel(
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
-                                    { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(b_tile),
-                                    { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
-                                    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
-                                    std::min(m_tile, M - tm0), nc, kk, k0 != 0);
-                            }
-                        }
-                    }
-                }
-                return true;
-            }
-        }
-
-        // Split M/N across workers; accumulate K chunks directly into F32 output.
-        if (K < Q4_0_F16_SPLIT_K_MIN && M > Q4_0_F16_SPLIT_N_M_MAX && K % KB == 0) {
-            const size_t bytes_per_k  = (m_tile + n_tile) * sizeof(_Float16);
-            const size_t kb           = std::min(K, (tcm_size / bytes_per_k) & ~size_t{ 31 });
-            const size_t b_tile_bytes = n_tile * kb * sizeof(_Float16);
-            const size_t a_budget     = tcm_size > b_tile_bytes ? tcm_size - b_tile_bytes : 0;
-            const size_t m_fit        = kb >= 32 ? (a_budget / (kb * sizeof(_Float16))) & ~size_t{ 15 } : 0;
-            if (m_fit >= m_tile) {
-                // Split N only when each M group fits one block, avoiding extra M passes.
-                const size_t n_parts = nth >= 4 && nth % 2 == 0 && nt_count >= 2 &&
-                                               GGML_PAD((M + nth / 2 - 1) / (nth / 2), m_tile) <= m_fit
-                                           ? 2 : 1;
-                const size_t m_parts = (size_t) nth / n_parts;
-                const size_t m_group = (size_t) ith / n_parts;
-                const size_t n_group = (size_t) ith % n_parts;
-                const size_t nt_begin = nt_count * n_group / n_parts;
-                const size_t nt_end   = nt_count * (n_group + 1) / n_parts;
-                size_t mb_count = (M + m_fit - 1) / m_fit;
-                if (mb_count < m_parts) {
-                    mb_count = m_parts;
-                }
-                size_t m_block = 0;
-                do {
-                    // M16 padding must not create an empty final block.
-                    m_block = (((M + mb_count - 1) / mb_count) + 15) & ~size_t{ 15 };
-                    if ((mb_count - 1) * m_block < M) {
-                        break;
-                    }
-                    --mb_count;
-                } while (mb_count > 1);
-                if (m_block <= m_fit && m_block >= m_tile) {
-                    auto * a_tile = reinterpret_cast<_Float16 *>(tcm_buffer);
-                    auto * b_tile = a_tile + m_block * kb;
-                    const size_t b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-                    for (size_t mb_i = m_group; mb_i < mb_count; mb_i += m_parts) {
-                        const size_t mb      = mb_i * m_block;
-                        const size_t m_count = std::min(m_block, M - mb);
-                        const size_t m_tiles = (m_count + m_tile - 1) / m_tile;
-                        for (size_t k0 = 0; k0 < K; k0 += kb) {
-                            const size_t kk = std::min(kb, K - k0);
-                            for (size_t mt = 0; mt < m_tiles; ++mt) {
-                                const size_t tm0 = mb + mt * m_tile;
-                                pack_func((void *) (a_src + tm0 * a_src_stride),
-                                          static_cast<int64_t>(k0 * sizeof(float)),
-                                          static_cast<int64_t>(a_src_stride),
-                                          (void *) (a_tile + mt * m_tile * kb), 0,
-                                          static_cast<int64_t>(kb * m_tile * sizeof(_Float16)),
-                                          static_cast<int64_t>(std::min(m_tile, M - tm0)),
-                                          static_cast<int64_t>(kk),
-                                          1, static_cast<int64_t>(kk / 8));
-                            }
-                            for (size_t nt = nt_begin; nt < nt_end; ++nt) {
-                                const size_t n0 = nt * n_tile;
-                                const size_t nc = std::min(n_tile, N - n0);
-                                q41_func((void *) (b_src + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                                         0,
-                                         static_cast<int64_t>(b_row_stride),
-                                         (void *) b_tile, 0,
-                                         static_cast<int64_t>(kk / 8) * 512,
-                                         1, static_cast<int64_t>(kk / KB),
-                                         1, static_cast<int64_t>(kk / 8));
-                                for (size_t mt = 0; mt < m_tiles; ++mt) {
-                                    const size_t tm0   = mb + mt * m_tile;
-                                    float *       c_tile = reinterpret_cast<float *>(out + tm0 * out_row_stride) + n0;
-                                    spacemit_kernels::ime2::gemm_kernel(
-                                        mlir::speir::ConstAlignedPackedPtr<
-                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
-                                            64, mlir::speir::RowMajor>(a_tile + mt * m_tile * kb),
-                                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
-                                        mlir::speir::ConstAlignedPackedPtr<
-                                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>,
-                                            64, mlir::speir::RowMajor>(b_tile),
-                                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
-                                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride,
-                                        std::min(m_tile, M - tm0), nc, kk, k0 != 0);
-                                }
-                            }
-                        }
-                    }
-                    return true;
-                }
-            }
-        }
-
-        // Each two-core cluster shares a K slice and reads both B tiles from the paired TCM blocks.
-        if ((nth % 2) == 0 && nth <= 16 && K % KB == 0) {
-            const size_t g  = (size_t) nth / 2;
-            const size_t ks = K / g;
-            const size_t b_slot = n_tile * ks;                    // f16 per B slot
-            const size_t n_chunk = n_tile * 2;                    // 64 columns per cluster chunk
-            const size_t chunks  = (N + n_chunk - 1) / n_chunk;
-            const auto m_fit_for = [&](size_t slots) {
-                const size_t b_bytes  = slots * b_slot * sizeof(_Float16);
-                const size_t a_budget = tcm_size > b_bytes + 64 ? tcm_size - b_bytes - 64 : 0;
-                return (a_budget / (ks * sizeof(_Float16))) & ~size_t{ 15 };
+        ggml_tensor * first  = node.fused[0];
+        ggml_tensor * second = node.node;
+        static const bool trace = getenv("GGML_SPACEMIT_FFN_TRACE") != nullptr;
+        const bool eligible = ggml_spacemit_ffn_f16_eligible(first, second);
+        if (eligible) {
+            auto exec = make_gemm_context(ctx, ctx.common_tcm_size());
+            const quant_gemm_problem<q41_block> problems[] = {
+                make_gemm_problem<q41_block>(first, Mode), make_gemm_problem<q41_block>(second, Mode),
             };
-            const auto n_passes = [&](size_t m_fit) {
-                const size_t m_cap = m_fit * 2;
-                return (M + m_cap - 1) / m_cap;
-            };
-            const size_t m_fit1 = m_fit_for(1);
-            const size_t m_fit2 = m_fit_for(2);
-            const size_t slots =
-                chunks > 1 && m_fit2 >= m_tile && n_passes(m_fit2) == n_passes(m_fit1) ? 2 : 1;
-            const size_t m_fit = slots == 2 ? m_fit2 : m_fit1;
-            // Prefer split-K only when the cluster A budget is small and split-K needs fewer M passes.
-            bool route_split_k = false;
-            if (m_fit >= m_tile && m_fit1 < 128 && K % (KB * (size_t) nth) == 0) {
-                const size_t ksg  = (size_t) K / (size_t) nth;
-                const size_t bg   = n_tile * ksg * sizeof(_Float16);
-                const size_t mfg  = tcm_size > bg
-                                        ? ((tcm_size - bg) / (ksg * sizeof(_Float16))) & ~size_t{ 15 }
-                                        : 0;
-                if (mfg >= m_tile) {
-                    const size_t mbg = std::min(std::max(M, m_tile), mfg);
-                    route_split_k    = (M + mbg - 1) / mbg < n_passes(m_fit);
-                }
-            }
-            // Per-thread TCM: [m_fit x ks A][slots x 32 x ks B][64B flags].
-            const size_t slice_stride = mt_count * nt_count * m_tile * n_tile;
-            const size_t metadata_size = 64 + static_cast<size_t>(nth) * sizeof(uint64_t);
-            if (!route_split_k && K % (KB * g) == 0 && m_fit >= m_tile &&
-                partial_workspace >= metadata_size &&
-                g <= (partial_workspace - metadata_size) / sizeof(_Float16) / slice_stride) {
-                GGML_ASSERT(
-                    (mlir::speir::ConstAlignedPackedPtr<_Float16,
-                                                        mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
-                                                        64, mlir::speir::RowMajor>::is_aligned(tcm_buffer)));
-                const size_t group    = (size_t) ith / 2;
-                const size_t intra    = (size_t) ith % 2;
-                const size_t sib      = (size_t) ith ^ 1;
-                const size_t slice_k0 = group * ks;
-                const std::array<int64_t, 2> in_stride = {
-                    int64_t(ks * m_tile * sizeof(_Float16)), in_tile_bytes};
-                const std::array<int64_t, 2> weight_stride = {
-                    int64_t(ks * n_tile * sizeof(_Float16)), weight_tile_bytes};
-                const std::array<int64_t, 2> partial_stride = {
-                    int64_t(nt_count * g) * out_tile_bytes, int64_t(g) * out_tile_bytes};
-                auto * partials_h = reinterpret_cast<_Float16 *>(
-                    (reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
-                const mlir::speir::AlignedPackedPtr<
-                    _Float16,
-                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>,
-                    64, mlir::speir::RowMajor>
-                    partial_tiles(partials_h);
-                uint64_t * bases = reinterpret_cast<uint64_t *>(partials_h + g * slice_stride);
-                auto * a_blk = reinterpret_cast<_Float16 *>(tcm_buffer);
-                auto * b_blk = a_blk + m_fit * ks;             // slot 0; slot 1 at +b_slot
-                volatile uint64_t * f_ready =
-                    reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(tcm_buffer) + tcm_size - 64);
-                volatile uint64_t * f_done = f_ready + 1;
-
-                bases[ith] = (uint64_t) tcm_buffer;
-                *f_ready   = 0;
-                *f_done    = 0;
-                ctx.sync();
-                const auto * sib_base = reinterpret_cast<const uint8_t *>(bases[sib]);
-                const auto * sib_b_blk =
-                    reinterpret_cast<const _Float16 *>(sib_base + m_fit * ks * sizeof(_Float16));
-                volatile uint64_t * sib_ready =
-                    reinterpret_cast<volatile uint64_t *>(const_cast<uint8_t *>(sib_base) + tcm_size - 64);
-                volatile uint64_t * sib_done = sib_ready + 1;
-
-                const size_t b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-                const size_t m_cap   = m_fit * 2;
-
-                // Both threads use the same rotated visit order and B-slot index.
-                auto dequant_chunk = [&](size_t pos) {
-                    const size_t chunk = (pos + group) % chunks;
-                    const size_t nt    = (chunk * n_chunk) / n_tile + intra;
-                    if (nt >= nt_count) {
-                        return;
-                    }
-                    q41_func((void *) (b_src + nt * b_row_stride +
-                                           (slice_k0 / KB) * KB_BYTES),
-                             0,
-                             static_cast<int64_t>(b_row_stride),
-                             (void *) (b_blk + (pos % slots) * b_slot), 0,
-                             static_cast<int64_t>((ks / 8) * 512),
-                             1, static_cast<int64_t>(ks / KB),
-                             1, static_cast<int64_t>(ks / 8));
-                };
-
-                uint64_t seq = 0;   // Monotonic across passes.
-                for (size_t mb = 0; mb < M; mb += m_cap) {
-                    const size_t rows   = std::min(m_cap, M - mb);
-                    size_t       r0     = std::min(std::min(((rows + 31) / 32) * 16, rows), m_fit);
-                    const size_t row0   = mb + (intra == 0 ? 0 : r0);
-                    const size_t rows_t = intra == 0 ? r0 : rows - r0;
-                    const size_t m_tiles = (rows_t + m_tile - 1) / m_tile;
-                    // Publish B before packing A; the previous pass must have released this slot.
-                    dequant_chunk(0);
-                    __sync_synchronize();
-                    *f_ready = seq + 1;
-                    for (size_t mt = 0; mt < m_tiles; ++mt) {
-                        const size_t tm0 = row0 + mt * m_tile;
-                        pack_func((void *) (a_src + tm0 * a_src_stride),
-                                  static_cast<int64_t>(slice_k0 * sizeof(float)),
-                                  static_cast<int64_t>(a_src_stride),
-                                  (void *) (a_blk + mt * m_tile * ks), 0,
-                                  static_cast<int64_t>(ks * m_tile * sizeof(_Float16)),
-                                  static_cast<int64_t>(std::min(m_tile, rows_t - mt * m_tile)),
-                                  static_cast<int64_t>(ks),
-                                  1, static_cast<int64_t>(ks / 8));
-                    }
-                    for (size_t j = 0; j < chunks; ++j) {
-                        const size_t chunk = (j + group) % chunks;
-                        const size_t n0    = chunk * n_chunk;
-                        const size_t nt    = n0 / n_tile + intra;
-                        const size_t nt_s  = n0 / n_tile + (1 - intra); // sibling's tile
-                        ++seq;
-                        if (nt < nt_count) {
-                            const size_t nc = std::min(n_tile, N - nt * n_tile);
-                            for (size_t mt = 0; mt < m_tiles; ++mt) {
-                                const size_t tm0 = row0 + mt * m_tile;
-                                const mlir::speir::AlignedPackedPtr<
-                                    _Float16,
-                                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
-                                                            mlir::speir::C<8>>,
-                                    64, mlir::speir::RowMajor>
-                                    c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt) * g + group));
-                                spacemit_kernels::ime2::gemm_kernel(
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
-                                    in_stride,
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(b_blk + (j % slots) * b_slot),
-                                    weight_stride, c_blk, partial_stride, std::min(m_tile, rows_t - mt * m_tile), nc,
-                                    ks);
-                            }
-                        }
-                        while (*sib_ready < seq) ;
-                        __sync_synchronize();
-                        if (nt_s < nt_count) {
-                            const size_t nc = std::min(n_tile, N - nt_s * n_tile);
-                            for (size_t mt = 0; mt < m_tiles; ++mt) {
-                                const size_t tm0 = row0 + mt * m_tile;
-                                const mlir::speir::AlignedPackedPtr<
-                                    _Float16,
-                                    mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
-                                                            mlir::speir::C<8>>,
-                                    64, mlir::speir::RowMajor>
-                                    c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nt_count + nt_s) * g + group));
-                                spacemit_kernels::ime2::gemm_kernel(
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
-                                    in_stride,
-                                    mlir::speir::ConstAlignedPackedPtr<
-                                        _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                        mlir::speir::RowMajor>(sib_b_blk + (j % slots) * b_slot),
-                                    weight_stride, c_blk, partial_stride, std::min(m_tile, rows_t - mt * m_tile), nc,
-                                    ks);
-                            }
-                        }
-                        __sync_synchronize();
-                        *f_done = seq;
-                        // Refill only after the sibling releases the slot: seq for one slot, seq-1 for two.
-                        if (j + 1 < chunks) {
-                            while (*sib_done < seq - (slots - 1)) ;
-                            dequant_chunk(j + 1);
-                            __sync_synchronize();
-                            *f_ready = seq + 1;
-                        }
-                    }
-                    // The next pass overwrites slot 0; wait for its final reader.
-                    while (*sib_done < seq) ;
-                }
-
-                ctx.sync();
-                constexpr size_t reduce_chunk = 4;  // tiles per chunk
-                const size_t     tile_count   = mt_count * nt_count;
-                const size_t     n_rchunks    = (tile_count + reduce_chunk - 1) / reduce_chunk;
-                for (size_t c = (size_t) ith; c < n_rchunks; c += (size_t) nth) {
-                    const size_t t0 = c * reduce_chunk;
-                    const size_t t1 = std::min(tile_count, t0 + reduce_chunk);
-                    for (size_t ti = t0; ti < t1; ++ti) {
-                        const size_t     mt      = ti / nt_count;
-                        const size_t     nt      = ti % nt_count;
-                        const mlir::speir::ConstAlignedPackedPtr<
-                            _Float16,
-                            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
-                                                    mlir::speir::C<8>>,
-                            64, mlir::speir::RowMajor>
-                            tile(partial_tiles.tile_ptr(ti * g));
-                        const size_t     count_m = std::min(m_tile, M - mt * m_tile);
-                        const size_t     count_n = std::min(n_tile, N - nt * n_tile);
-                        auto *           out_tile =
-                            reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) + nt * n_tile;
-                        reduce_func(tile, partial_stride,
-                                    mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out_tile), out_stride,
-                                    static_cast<int64_t>(g),
-                                    static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
-                    }
-                }
+            if (gemm::gemm_dispatch_ffn(problems, exec, trace)) {
                 return true;
             }
         }
-
-        // K slices must align to K32, fit padded M16/N32 tiles in TCM and fit partials in workspace.
-        size_t s_count = 0;
-        size_t ks      = 0;
-        for (size_t s = static_cast<size_t>(nth); s >= 1; --s) {
-            if (K % (KB * s) != 0) {
-                continue;
-            }
-            const size_t cand_ks  = K / s;
-            const size_t b_bytes  = n_tile * cand_ks * sizeof(_Float16);
-            const size_t a_budget = tcm_size > b_bytes ? tcm_size - b_bytes : 0;
-            const size_t m_fit    = (a_budget / (cand_ks * sizeof(_Float16))) & ~size_t{ 15 };
-            if (m_fit < m_tile) {
-                continue;
-            }
-            const size_t slice_stride = mt_count * nt_count * m_tile * n_tile;
-            if (partial_workspace < 64 ||
-                s > (partial_workspace - 64) / sizeof(_Float16) / slice_stride) {
-                continue;
-            }
-            s_count = s;
-            ks      = cand_ks;
-            break;
+        if (trace && ctx.ith == 0) {
+            GGML_LOG_INFO("ffn_trace: fused op fell back to separate (%s)\n",
+                          eligible ? "insufficient scratch" : "ineligible");
         }
-        if (s_count == 0) {
-            // Stream K32 chunks into disjoint output tiles without a partials buffer.
-            const size_t bytes_per_k = (m_tile + n_tile) * sizeof(_Float16);
-            const size_t kb = std::min(K, (tcm_size / bytes_per_k) & ~(KB - 1));
-            GGML_ASSERT(kb >= KB && K % KB == 0);
-            auto * a_tile = reinterpret_cast<_Float16 *>(tcm_buffer);
-            auto * b_tile = a_tile + m_tile * kb;
-            const size_t b_row_stride = (K / KB) * KB_BYTES;
-            const size_t tile_count = mt_count * nt_count;
-            for (size_t ti = static_cast<size_t>(ith); ti < tile_count; ti += static_cast<size_t>(nth)) {
-                const size_t m0 = (ti / nt_count) * m_tile;
-                const size_t nt = ti % nt_count;
-                const size_t n0 = nt * n_tile;
-                const size_t mc = std::min(m_tile, M - m0);
-                const size_t nc = std::min(n_tile, N - n0);
-                auto * c_tile = reinterpret_cast<float *>(out + m0 * out_row_stride) + n0;
-                for (size_t k0 = 0; k0 < K; k0 += kb) {
-                    const size_t kk = std::min(kb, K - k0);
-                    pack_func((void *) (a_src + m0 * a_src_stride),
-                              static_cast<int64_t>(k0 * sizeof(float)),
-                              static_cast<int64_t>(a_src_stride),
-                              (void *) a_tile, 0,
-                              static_cast<int64_t>(kb * m_tile * sizeof(_Float16)),
-                              static_cast<int64_t>(mc), static_cast<int64_t>(kk),
-                              1, static_cast<int64_t>(kk / 8));
-                    q41_func((void *) (b_src + nt * b_row_stride + (k0 / KB) * KB_BYTES),
-                             0, static_cast<int64_t>(b_row_stride),
-                             (void *) b_tile, 0,
-                             static_cast<int64_t>(kk / 8) * 512,
-                             1, static_cast<int64_t>(kk / KB),
-                             1, static_cast<int64_t>(kk / 8));
-                    spacemit_kernels::ime2::gemm_kernel(
-                        mlir::speir::ConstAlignedPackedPtr<
-                            _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                            mlir::speir::RowMajor>(a_tile),
-                        { int64_t(kk * m_tile * sizeof(_Float16)), in_tile_bytes },
-                        mlir::speir::ConstAlignedPackedPtr<
-                            _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                            mlir::speir::RowMajor>(b_tile),
-                        { int64_t(kk * n_tile * sizeof(_Float16)), weight_tile_bytes },
-                        mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(c_tile), out_stride, mc, nc, kk,
-                        k0 != 0);
-                }
-            }
-            return true;
+        if (!compute_forward(ctx, first)) {
+            return false;
         }
-
-        const std::array<int64_t, 2> in_stride = {
-            int64_t(ks * m_tile * sizeof(_Float16)), in_tile_bytes};
-        const std::array<int64_t, 2> weight_stride = {
-            int64_t(ks * n_tile * sizeof(_Float16)), weight_tile_bytes};
-        const std::array<int64_t, 2> partial_stride = {
-            int64_t(nt_count * s_count) * out_tile_bytes, int64_t(s_count) * out_tile_bytes};
-        GGML_ASSERT((
-            mlir::speir::ConstAlignedPackedPtr<_Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>,
-                                               64, mlir::speir::RowMajor>::is_aligned(tcm_buffer)));
-        const size_t a_budget = tcm_size - n_tile * ks * sizeof(_Float16);
-        const size_t m_fit    = (a_budget / (ks * sizeof(_Float16))) & ~size_t{ 15 };
-        // Reserve all padded M16 rows before B to prevent A/B overlap in TCM.
-        const size_t m_block  = std::min(mt_count * m_tile, m_fit);
-        const size_t nc_count = nt_count;
-
-        // Align partials to 64B so each F16 row store stays within one DDR bank.
-        auto * partials =
-            reinterpret_cast<_Float16 *>((reinterpret_cast<uintptr_t>(ctx.workspace) + 63) & ~uintptr_t{ 63 });
-        const mlir::speir::AlignedPackedPtr<
-            _Float16,
-            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>, mlir::speir::C<8>>, 64,
-            mlir::speir::RowMajor>
-            partial_tiles(partials);
-        auto * a_blk    = reinterpret_cast<_Float16 *>(tcm_buffer);
-        auto * b_blk    = a_blk + m_block * ks;
-        const size_t slice_k0 = static_cast<size_t>(ith) * ks;
-
-        if (static_cast<size_t>(ith) < s_count) {
-            const size_t b_row_stride = (K / KB) * KB_BYTES;  // bytes per N32 tile row
-            for (size_t m0 = 0; m0 < M; m0 += m_block) {
-                const size_t m_count = std::min(m_block, M - m0);
-                const size_t m_tiles = (m_count + m_tile - 1) / m_tile;
-                for (size_t mt = 0; mt < m_tiles; ++mt) {
-                    const size_t tm0 = m0 + mt * m_tile;
-                    pack_func((void *) (a_src + tm0 * a_src_stride),
-                              static_cast<int64_t>(slice_k0 * sizeof(float)),
-                              static_cast<int64_t>(a_src_stride),
-                              (void *) (a_blk + mt * m_tile * ks), 0,
-                              static_cast<int64_t>(ks * m_tile * sizeof(_Float16)),
-                              static_cast<int64_t>(std::min(m_tile, M - tm0)),
-                              static_cast<int64_t>(ks),
-                              1, static_cast<int64_t>(ks / 8));
-                }
-                // Rotate N traversal by worker to spread simultaneous stores across tile blocks.
-                const size_t skew = static_cast<size_t>(ith);
-                for (size_t j = 0; j < nc_count; ++j) {
-                    const size_t nt = (j + skew) % nc_count;
-                    const size_t n0 = nt * n_tile;
-                    const size_t nc = std::min(n_tile, N - n0);
-                    q41_func((void *) (b_src + nt * b_row_stride + (slice_k0 / KB) * KB_BYTES),
-                             0,
-                             static_cast<int64_t>(b_row_stride),
-                             (void *) b_blk, 0,
-                             static_cast<int64_t>(ks / 8) * 512,
-                             1, static_cast<int64_t>(ks / KB),
-                             1, static_cast<int64_t>(ks / 8));
-                    for (size_t i = 0; i < m_tiles; ++i) {
-                        const size_t mt  = (i + skew) % m_tiles;
-                        const size_t tm0 = m0 + mt * m_tile;
-                        // Partials use [M/16][nc][s_count][2][4][8][8].
-                        const mlir::speir::AlignedPackedPtr<
-                            _Float16,
-                            mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
-                                                    mlir::speir::C<8>>,
-                            64, mlir::speir::RowMajor>
-                            c_blk(partial_tiles.tile_ptr(((tm0 / m_tile) * nc_count + nt) * s_count +
-                                                         static_cast<size_t>(ith)));
-                        spacemit_kernels::ime2::gemm_kernel(
-                            mlir::speir::ConstAlignedPackedPtr<
-                                _Float16, mlir::speir::TileLayout<mlir::speir::R<16>, mlir::speir::C<8>>, 64,
-                                mlir::speir::RowMajor>(a_blk + mt * m_tile * ks),
-                            in_stride,
-                            mlir::speir::ConstAlignedPackedPtr<
-                                _Float16, mlir::speir::TileLayout<mlir::speir::R<32>, mlir::speir::C<8>>, 64,
-                                mlir::speir::RowMajor>(b_blk),
-                            weight_stride, c_blk, partial_stride, std::min(m_tile, M - tm0), nc, ks);
-                    }
-                }
-            }
-        }
-
         ctx.sync();
+        return compute_forward(ctx, second);
+    }
 
-        // Assign adjacent reduction tiles to workers to avoid strided DDR-bank aliasing.
-        constexpr size_t reduce_chunk = 4;  // tiles per chunk
-        const size_t     tile_count   = mt_count * nt_count;
-        const size_t     n_chunks     = (tile_count + reduce_chunk - 1) / reduce_chunk;
-        if (static_cast<size_t>(ith) < s_count) {
-            for (size_t c = static_cast<size_t>(ith); c < n_chunks; c += s_count) {
-                const size_t t0 = c * reduce_chunk;
-                const size_t t1 = std::min(tile_count, t0 + reduce_chunk);
-                for (size_t t = t0; t < t1; ++t) {
-                    const size_t      mt      = t / nt_count;
-                    const size_t      nt      = t % nt_count;
-                    const mlir::speir::ConstAlignedPackedPtr<
-                        _Float16,
-                        mlir::speir::TileLayout<mlir::speir::R<2>, mlir::speir::C<4>, mlir::speir::R<8>,
-                                                mlir::speir::C<8>>,
-                        64, mlir::speir::RowMajor>
-                        tile(partial_tiles.tile_ptr(t * s_count));
-                    const size_t      count_m = std::min(m_tile, M - mt * m_tile);
-                    const size_t      count_n = std::min(n_tile, N - nt * n_tile);
-                    auto *            out_tile = reinterpret_cast<float *>(out + (mt * m_tile) * out_row_stride) +
-                                                nt * n_tile;
-                    reduce_func(tile, partial_stride,
-                                mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>(out_tile), out_stride,
-                                static_cast<int64_t>(s_count),
-                                static_cast<int64_t>(count_m), static_cast<int64_t>(count_n));
-                }
-            }
+    size_t fused_workspace_bytes(const spacemit_opnode & node) const override {
+        if (node.opcode == SPACEMIT_OP_MUL_MAT_FFN && node.fused.size() == 1) {
+            return ggml_spacemit_ffn_f16_workspace(node.fused[0], node.node);
         }
-
-        return true;
+        if (node.opcode == SPACEMIT_OP_GEMM_RMS_NORM_MUL_ROPE) {
+            return gemm::gemm_rope_workspace(node.fused.back()->ne[2]);
+        }
+        return 0;
     }
 
     int repack(ggml_tensor * t, const void * data, size_t data_size) const override {
@@ -3627,7 +2553,6 @@ private:
     }
 };
 
-#if defined(RISCV64_SPACEMIT_IME2)
 class tensor_traits_q6_compact : public ggml::spacemit::tensor_traits_base {
     static constexpr size_t row_bytes = sizeof(float) + QK_K;
 
@@ -4069,10 +2994,12 @@ static const auto & i8_traits() {
     return traits_instance<tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS>>();
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
 template <q41_zero_point_mode Mode>
-static const auto & f16_traits() {
-    return traits_instance<tensor_traits_f16<Q41Block<32, 32, 2>, 32, 32, Mode>>();
+static const auto & q41_traits() {
+    return traits_instance<tensor_traits_q41<Mode>>();
 }
+#endif
 
 // Impl By RVV
 static const tensor_traits_common               rvv_impl;
@@ -4182,9 +3109,11 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         return q8_0_ime2_alias_view_traits(cur);
     }
 #endif
-    using ggml::cpu::riscv64_spacemit::f16_traits;
+#if defined(RISCV64_SPACEMIT_IME2)
+    using ggml::cpu::riscv64_spacemit::q41_traits;
+    using spacemit_kernels::q41_zero_point_mode;
+#endif
     using ggml::cpu::riscv64_spacemit::i8_traits;
-    using ggml::cpu::riscv64_spacemit::q41_zero_point_mode;
     using ggml::cpu::riscv64_spacemit::traits_instance;
 
     switch (cur->type) {
@@ -4221,8 +3150,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_0:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<q41_zero_point_mode::fixed_8>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::fixed_8>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -4245,8 +3174,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_1:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<q41_zero_point_mode::per_row>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::per_row>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -4269,8 +3198,8 @@ const ggml::spacemit::tensor_traits_base * ggml_spacemit_get_optimal_repack_type
         case GGML_TYPE_Q4_K:
             {
 #if defined(RISCV64_SPACEMIT_IME2)
-                if (ggml::cpu::riscv64_spacemit::use_f16_link(cur)) {
-                    return &f16_traits<q41_zero_point_mode::per_row>();
+                if (ggml::cpu::riscv64_spacemit::use_q41_layout(cur)) {
+                    return &q41_traits<q41_zero_point_mode::per_row>();
                 }
 
                 if (cur->ne[2] > 1 && cur->ne[1] % 32 == 0 && cur->ne[0] % 256 == 0 &&
@@ -4424,7 +3353,7 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
     switch (tensor->type) {
         case GGML_TYPE_Q4_K:
             // Q41Block needs 19 B per row/K32; each Q4_K block contains eight K32 windows.
-            if (ggml::cpu::riscv64_spacemit::use_f16_link(tensor)) {
+            if (ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)) {
                 nbytes = remap_block_nbytes(sizeof(block_q4_K),
                                            8 * sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32);
             } else if (tensor->ne[2] > 1 || ggml_spacemit_get_optimal_repack_type(tensor)) {
@@ -4472,12 +3401,12 @@ size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor *
             break;
         case GGML_TYPE_Q4_0:
             // Q41Block needs 19 B per row/K32, padded to 32 rows.
-            nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
+            nbytes = ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)
                          ? remap_block_nbytes(sizeof(block_q4_0), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
         case GGML_TYPE_Q4_1:
-            nbytes = ggml::cpu::riscv64_spacemit::use_f16_link(tensor)
+            nbytes = ggml::cpu::riscv64_spacemit::use_q41_layout(tensor)
                          ? remap_block_nbytes(sizeof(block_q4_1), sizeof(ggml::cpu::riscv64_spacemit::Q41Block<32, 32, 2>) / 32, 32)
                          : add_strided_nbytes(row_nbytes, 1, 1);
             break;
@@ -5031,6 +3960,58 @@ bool ggml_spacemit_compute_forward(ggml::spacemit::context & ctx, ggml_tensor * 
     return true;
 }
 
+#if defined(RISCV64_SPACEMIT_IME2)
+
+bool ggml_spacemit_w8a8_rope_eligible(const ggml_tensor * mm, const ggml_tensor * rms,
+                                      const ggml_tensor * mul, const ggml_tensor * rope) {
+    using namespace ggml::cpu::riscv64_spacemit;
+    if (!mm || !rms || !mul || !rope || !mm->src[0] || !mm->src[1] || !rms->src[0] ||
+        !mul->src[0] || !mul->src[1] || !rope->src[0] || !rope->src[1]) {
+        return false;
+    }
+    const auto * w = mm->src[0];
+    const auto * a = mm->src[1];
+    const auto * expected = &q41_traits<q41_zero_point_mode::fixed_8>();
+    if (!gemm::w8a8_prefill_enabled() || mm->src[2] || w->type != GGML_TYPE_Q4_0 || w->view_src ||
+        w->extra != expected || ggml_spacemit_get_tensor_traits(mm) != expected || !ggml_is_contiguous(w) ||
+        !ggml_is_matrix(w) || w->ne[1] != mm->ne[0] || a->ne[1] != mm->ne[1] ||
+        a->type != GGML_TYPE_F32 || !ggml_is_matrix(a) || a->nb[0] != sizeof(float) || a->ne[0] % 64 || a->ne[0] != w->ne[0] ||
+        mm->type != GGML_TYPE_F32 || !ggml_is_matrix(mm) || !ggml_is_contiguous(mm) || mm->ne[0] < 128 ||
+        mm->ne[1] < 16 || mm->ne[1] % 16) {
+        return false;
+    }
+    const auto * x = rms->src[0];
+    const bool q_gate = x->op == GGML_OP_VIEW;
+    const int mode = ggml_get_op_params_i32(rope, 2);
+    const bool imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const int64_t width = imrope ? 256 : 128;
+    const int64_t pitch = q_gate ? 2 * width : width;
+    if (x->ne[0] != width || x->ne[3] != 1 || mm->ne[0] % pitch ||
+        (x != mm && (x->ne[1] != mm->ne[0] / pitch || x->ne[2] != mm->ne[1])) ||
+        (imrope && x == mm) || (!q_gate && !ggml_is_contiguous(x)) ||
+        (q_gate && (!imrope || !mm->data || !rope->data || x->nb[1] != pitch * sizeof(float) || x->nb[2] != mm->nb[1]))) {
+        return false;
+    }
+    const size_t heads = size_t(mm->ne[0] / pitch);
+    const size_t mt = size_t(mm->ne[1] / 16);
+    constexpr size_t min_parallel_tiles = 8;
+    if (mt < (min_parallel_tiles + heads - 1) / heads) {
+        return false;
+    }
+    const auto * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const auto * pos = rope->src[1];
+    const auto * freq = rope->src[2];
+    const int dims = ggml_get_op_params_i32(rope, 1);
+    const bool standard = mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX;
+    const bool supported = imrope ? dims == 64 : standard && dims > 0 && dims <= 128 && dims % 2 == 0;
+    return supported && rms->type == GGML_TYPE_F32 && ggml_are_same_shape(x, rms) &&
+           ggml_is_vector(weight) && ggml_is_contiguous(weight) &&
+           ggml_is_contiguous(mul) && rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) && ggml_are_same_shape(rope, mul) &&
+           pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && ggml_nelements(pos) >= (imrope ? 4 : 1) * rope->ne[2] &&
+           ggml_get_op_params_f32(rope, 7) == 0 && ggml_get_op_params_i32(rope, 15) == 0 &&
+           (!freq || (freq->type == GGML_TYPE_F32 && ggml_is_contiguous(freq) && ggml_nelements(freq) >= dims / 2));
+}
+
 // Validate exact Q41/FP16 format identity, 2D layouts, bounded shapes and allocated byte ranges.
 // Called after graph allocation; reject every input/output overlap.
 bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second) {
@@ -5120,15 +4101,15 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     if (w0->ne[0] != x->ne[0] || w0->ne[1] != first->ne[0] || first->ne[1] != x->ne[1]) {
         FFN_REJECT("shape chain mismatch");
     }
-    if (!use_f16_link(w0) || !use_f16_link(w1)) {
-        FFN_REJECT("use_f16_link");
+    if (!use_q41_layout(w0) || !use_q41_layout(w1)) {
+        FFN_REJECT("use_q41_layout");
     }
-    const auto * expected = &f16_traits<q41_zero_point_mode::fixed_8>();
+    const auto * expected = &q41_traits<q41_zero_point_mode::fixed_8>();
     if (w0->extra != static_cast<const void *>(expected) || w1->extra != static_cast<const void *>(expected)) {
-        FFN_REJECT("weight traits not f16 fixed_8");
+        FFN_REJECT("weight traits not q41 fixed_8");
     }
     if (ggml_spacemit_get_tensor_traits(first) != expected || ggml_spacemit_get_tensor_traits(second) != expected) {
-        FFN_REJECT("mul_mat traits not f16 fixed_8");
+        FFN_REJECT("mul_mat traits not q41 fixed_8");
     }
     const ggml_tensor * tensors[] = { first, second, x, w0, w1 };
     uintptr_t            begin[5];
@@ -5157,18 +4138,16 @@ bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor
     return true;
 }
 
-namespace {
-// The pack needs a 64-byte aligned base; realloc only guarantees max_align_t.
-constexpr size_t PACK_ALIGN = 64;
-// M tile size for F16-link GEMM (must match tensor_traits_f16::F16_M_TILE).
-constexpr size_t FFN_M_TILE = 16;
+size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second) {
+    using namespace ggml::cpu::riscv64_spacemit;
+    return ggml_spacemit_ffn_f16_eligible(first, second) ? gemm::gemm_f16_ffn_workspace(gemm_shape_of(first)) : 0;
+}
+#else
+bool ggml_spacemit_ffn_f16_eligible(const ggml_tensor *, const ggml_tensor *) {
+    return false;
 }
 
-size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second) {
-    if (!ggml_spacemit_ffn_f16_eligible(first, second)) {
-        return 0;
-    }
-    const ggml_tensor * act   = first->src[1];
-    const size_t        m_pad = GGML_PAD((size_t) act->ne[1], FFN_M_TILE);
-    return m_pad * (size_t) act->ne[0] * sizeof(ggml_fp16_t) + PACK_ALIGN - 1;
+size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor *, const ggml_tensor *) {
+    return 0;
 }
+#endif  // RISCV64_SPACEMIT_IME2

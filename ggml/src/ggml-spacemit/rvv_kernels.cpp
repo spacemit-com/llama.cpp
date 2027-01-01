@@ -2300,6 +2300,105 @@ void forward_flash_attn_ext_f16_tiled_rvv(ggml::spacemit::context & ctx,
     }
 }
 
+void silu_mul_f32(float * dst, size_t n, const float * up) {
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        const auto ex = detail::rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(x, vl), vl);
+        auto y = __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
+        if (up) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(up + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
+
+void rms_norm_f32(float * dst, size_t n, const float * weight, float eps) {
+    float sum = 0.0f;
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        const auto x = __riscv_vle32_v_f32m2(dst + i, vl);
+        sum += detail::reduce_sum_f32m2_vlen1024(__riscv_vfmul_vv_f32m2(x, x, vl), vl);
+        i += vl;
+    }
+    const float scale = 1.0f / std::sqrt(sum / float(n) + eps);
+    for (size_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m2(n - i);
+        auto y = __riscv_vfmul_vf_f32m2(__riscv_vle32_v_f32m2(dst + i, vl), scale, vl);
+        if (weight) {
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vle32_v_f32m2(weight + i, vl), vl);
+        }
+        __riscv_vse32_v_f32m2(dst + i, y, vl);
+        i += vl;
+    }
+}
+
+void rms_norm_mul_rope_f32(float * data, size_t rows, const float * weight, float eps,
+                           const float * angles, size_t angle_stride, size_t dims, bool neox) {
+    constexpr size_t width = 128;
+    const size_t pairs = dims / 2;
+    const auto w = __riscv_vle32_v_f32m4(weight, width);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (size_t r = 0; r < rows; ++r) {
+        float * dst = data + r * width;
+        const auto x = __riscv_vle32_v_f32m4(dst, width);
+        const auto sum = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(x, x, width), zero, width);
+        const float inv = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / width + eps);
+        const auto y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, inv, width), w, width);
+        const float * coeff = angles + r * angle_stride;
+        const auto c = __riscv_vle32_v_f32m2(coeff, pairs);
+        const auto s = __riscv_vle32_v_f32m2(coeff + width / 2, pairs);
+        vfloat32m2_t x0, x1;
+        if (neox && dims == width) {
+            x0 = __riscv_vget_v_f32m4_f32m2(y, 0);
+            x1 = __riscv_vget_v_f32m4_f32m2(y, 1);
+        } else {
+            __riscv_vse32_v_f32m4(dst, y, width);
+            if (neox) {
+                x0 = __riscv_vget_v_f32m4_f32m2(y, 0);
+                x1 = __riscv_vle32_v_f32m2(dst + pairs, pairs);
+            } else {
+                const auto xy = __riscv_vlseg2e32_v_f32m2x2(dst, pairs);
+                x0 = __riscv_vget_v_f32m2x2_f32m2(xy, 0);
+                x1 = __riscv_vget_v_f32m2x2_f32m2(xy, 1);
+            }
+        }
+        const auto y0 = __riscv_vfmsac_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, s, pairs), x0, c, pairs);
+        const auto y1 = __riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(x1, c, pairs), x0, s, pairs);
+        if (neox) {
+            __riscv_vse32_v_f32m2(dst, y0, pairs);
+            __riscv_vse32_v_f32m2(dst + pairs, y1, pairs);
+        } else {
+            __riscv_vsse32_v_f32m2(dst, 2 * sizeof(float), y0, pairs);
+            __riscv_vsse32_v_f32m2(dst + 1, 2 * sizeof(float), y1, pairs);
+        }
+    }
+}
+
+void rms_norm_mul_imrope_256_f32(const float * data, size_t rows, const float * weight, float eps,
+                                 const float * angles, float * dst, size_t dst_stride) {
+    constexpr size_t width = 256, pairs = 32;
+    const auto w = __riscv_vle32_v_f32m8(weight, width);
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (size_t r = 0; r < rows; ++r) {
+        const auto x = __riscv_vle32_v_f32m8(data + r * width, width);
+        const auto sum = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(x, x, width), zero, width);
+        const float inv = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(sum) / width + eps);
+        auto y = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(x, inv, width), w, width);
+        const auto c = __riscv_vle32_v_f32m1(angles + r * 2 * pairs, pairs);
+        const auto s = __riscv_vle32_v_f32m1(angles + r * 2 * pairs + pairs, pairs);
+        const auto x0 = __riscv_vget_v_f32m8_f32m1(y, 0);
+        const auto x1 = __riscv_vget_v_f32m8_f32m1(y, 1);
+        // Keep the same rounding as forward_rope_impl; lanes 64..255 need only RMSNorm and MUL.
+        const auto y0 = __riscv_vfsub_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, c, pairs), __riscv_vfmul_vv_f32m1(x1, s, pairs), pairs);
+        const auto y1 = __riscv_vfadd_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, s, pairs), __riscv_vfmul_vv_f32m1(x1, c, pairs), pairs);
+        y = __riscv_vset_v_f32m1_f32m8(y, 0, y0);
+        y = __riscv_vset_v_f32m1_f32m8(y, 1, y1);
+        __riscv_vse32_v_f32m8(dst + r * dst_stride, y, width);
+    }
+}
+
 void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     ggml_tensor *       dst  = op;

@@ -15,6 +15,11 @@ int ggml_riscv64_spacemit_repack_tensor(ggml_tensor * tensor, const void * data,
 void ggml_riscv64_spacemit_unpack_tensor(const ggml_tensor * tensor, void * data, size_t size);
 size_t ggml_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+bool ggml_spacemit_w8a8_rope_eligible(const ggml_tensor * mm, const ggml_tensor * rms,
+                                      const ggml_tensor * mul, const ggml_tensor * rope);
+#endif
+
 // Up-gate (FFN) fusion: eligibility and workspace sizing.
 bool   ggml_spacemit_ffn_f16_eligible(const ggml_tensor * first, const ggml_tensor * second);
 size_t ggml_spacemit_ffn_f16_workspace(const ggml_tensor * first, const ggml_tensor * second);
