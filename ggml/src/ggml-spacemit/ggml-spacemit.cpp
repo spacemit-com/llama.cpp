@@ -1269,13 +1269,6 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
         cached->nodes.reserve(graph->n_nodes);
         auto ssm_plan = build_ssm_fusion_plan(graph);
         add_conv2d_fusion_plan(graph, ssm_plan);
-#if defined(RISCV64_SPACEMIT_IME2)
-        // Only gate the projection-to-RoPE chain; keep W8A8 GEMM and other fusions on.
-        static const bool rope_fusion = [] {
-            const char * value = getenv("GGML_SPACEMIT_ROPE_FUSION");
-            return !value || strcmp(value, "0") != 0;
-        }();
-#endif
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
             if (!op_is_compute(n)) {
@@ -1289,7 +1282,7 @@ static ggml_status ggml_backend_spacemit_graph_compute(ggml_backend_t backend, g
                 continue;
             }
 #if defined(RISCV64_SPACEMIT_IME2)
-            if (rope_fusion && try_w8a8_rope_chain(graph, i, cached->nodes)) {
+            if (try_w8a8_rope_chain(graph, i, cached->nodes)) {
                 continue;
             }
 #endif
