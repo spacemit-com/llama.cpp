@@ -762,7 +762,7 @@ void forward_mul_mat(ggml::spacemit::context & ctx, ggml_tensor * dst, bool repa
     }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-    if (repacked_weights && __riscv_vlenb() == 128 && src0->type == GGML_TYPE_F32 &&
+    if (__riscv_vlenb() == 128 && repacked_weights && src0->type == GGML_TYPE_F32 &&
         src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_F32 && vec_dot_num_rows == 1 && ne11 == 1) {
         if (const auto * packed = f32_repacked_weights(src0)) {
             rvv::forward_mul_mat_f32_rvv(ctx, dst, packed);
