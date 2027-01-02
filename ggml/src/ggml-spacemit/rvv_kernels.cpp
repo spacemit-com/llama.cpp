@@ -128,20 +128,100 @@ __attribute__((noinline)) static void vec_dot_bf16_columns(
             return __riscv_vfmv_v_f_f64m8(0.0, vl);
         }
     }();
-    for (size_t i = 0; i < k; ++i) {
-        const uint16_t * row = packed_weights + i * pitch;
-        const auto weight = [&]() {
-            if constexpr (LMUL == 1) {
-                return __riscv_vreinterpret_f32m1(__riscv_vwsll(__riscv_vle16_v_u16mf2(row, vl), 16, vl));
-            } else if constexpr (LMUL == 2) {
-                return __riscv_vreinterpret_f32m2(__riscv_vwsll(__riscv_vle16_v_u16m1(row, vl), 16, vl));
-            } else {
-                return __riscv_vreinterpret_f32m4(__riscv_vwsll(__riscv_vle16_v_u16m2(row, vl), 16, vl));
-            }
-        }();
-        sum = __riscv_vfwadd_wv(sum, __riscv_vfmul(weight, rhs[i], vl), vl);
+    auto load = [&](const uint16_t * row) {
+        if constexpr (LMUL == 1) {
+            return __riscv_vreinterpret_f32m1(__riscv_vwsll(__riscv_vle16_v_u16mf2(row, vl), 16, vl));
+        } else if constexpr (LMUL == 2) {
+            return __riscv_vreinterpret_f32m2(__riscv_vwsll(__riscv_vle16_v_u16m1(row, vl), 16, vl));
+        } else {
+            return __riscv_vreinterpret_f32m4(__riscv_vwsll(__riscv_vle16_v_u16m2(row, vl), 16, vl));
+        }
+    };
+    if (k % 2 == 0) {
+        for (size_t i = 0; i < k; i += 2) {
+            const auto w0 = load(packed_weights + i * pitch);
+            const auto w1 = load(packed_weights + (i + 1) * pitch);
+            const auto a0 = __riscv_vfmul(w0, rhs[i], vl);
+            const auto a1 = __riscv_vfmul(w1, rhs[i + 1], vl);
+            sum = __riscv_vfwadd_wv(sum, a0, vl);
+            sum = __riscv_vfwadd_wv(sum, a1, vl);
+        }
+    } else {
+        for (size_t i = 0; i < k; ++i) {
+            const auto weight = load(packed_weights + i * pitch);
+            sum = __riscv_vfwadd_wv(sum, __riscv_vfmul(weight, rhs[i], vl), vl);
+        }
     }
     __riscv_vse32(out, __riscv_vfncvt_f(sum, vl), vl);
+}
+
+// Each lane maps to one output column of the N128 weight panel.
+static inline void dot_bf16_8rows(size_t k, const uint16_t * w, const float * x, float * out) {
+    asm volatile(
+        "vsetvli         t0, zero, e64, m2, ta, ma      \n\t"
+        "vmv.v.i         v28, 0                         \n\t"
+        "vsetvli         t0, zero, e32, m1, ta, ma      \n\t"
+        "1:                                             \n\t"
+        "vle16.v         v16, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v17, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v18, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v19, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v20, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v21, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v22, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "vle16.v         v23, (%[w])                    \n\t"
+        "addi            %[w], %[w], 256                \n\t"
+        "flw             ft0, 0(%[x])                   \n\t"
+        "flw             ft1, 4(%[x])                   \n\t"
+        "flw             ft2, 8(%[x])                   \n\t"
+        "flw             ft3, 12(%[x])                  \n\t"
+        "flw             ft4, 16(%[x])                  \n\t"
+        "flw             ft5, 20(%[x])                  \n\t"
+        "flw             ft6, 24(%[x])                  \n\t"
+        "flw             ft7, 28(%[x])                  \n\t"
+        "vsetvli         zero, zero, e16, mf2, ta, ma   \n\t"
+        "vwsll.vi        v0, v16, 16                    \n\t"
+        "vwsll.vi        v1, v17, 16                    \n\t"
+        "vwsll.vi        v2, v18, 16                    \n\t"
+        "vwsll.vi        v3, v19, 16                    \n\t"
+        "vwsll.vi        v4, v20, 16                    \n\t"
+        "vwsll.vi        v5, v21, 16                    \n\t"
+        "vwsll.vi        v6, v22, 16                    \n\t"
+        "vwsll.vi        v7, v23, 16                    \n\t"
+        "vsetvli         zero, zero, e32, m1, ta, ma    \n\t"
+        "vfmul.vf        v0, v0, ft0                    \n\t"
+        "vfmul.vf        v1, v1, ft1                    \n\t"
+        "vfmul.vf        v2, v2, ft2                    \n\t"
+        "vfmul.vf        v3, v3, ft3                    \n\t"
+        "vfmul.vf        v4, v4, ft4                    \n\t"
+        "vfmul.vf        v5, v5, ft5                    \n\t"
+        "vfmul.vf        v6, v6, ft6                    \n\t"
+        "vfmul.vf        v7, v7, ft7                    \n\t"
+        "vfwadd.wv       v28, v28, v0                   \n\t"
+        "vfwadd.wv       v28, v28, v1                   \n\t"
+        "vfwadd.wv       v28, v28, v2                   \n\t"
+        "vfwadd.wv       v28, v28, v3                   \n\t"
+        "vfwadd.wv       v28, v28, v4                   \n\t"
+        "vfwadd.wv       v28, v28, v5                   \n\t"
+        "vfwadd.wv       v28, v28, v6                   \n\t"
+        "vfwadd.wv       v28, v28, v7                   \n\t"
+        "addi            %[x], %[x], 32                 \n\t"
+        "addi            %[k], %[k], -8                 \n\t"
+        "bnez            %[k], 1b                       \n\t"
+        "vfncvt.f.f.w    v0, v28                        \n\t"
+        "vse32.v         v0, (%[out])                   \n\t"
+        : [w] "+&r"(w), [x] "+&r"(x), [k] "+&r"(k)
+        : [out] "r"(out)
+        : "t0", "memory", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v28", "v29", "v30", "v31");
 }
 
 void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
@@ -159,6 +239,17 @@ void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
     while (width > 16 && n / width * batches2 * batches3 < ctx.nth) {
         width /= 2;
     }
+    float * staged = nullptr;
+    if (block_cols == 128 && n % block_cols == 0 && k % 2 == 0 && ctx.shared.data && k <= ctx.shared.size / sizeof(float)) {
+        width = std::clamp<size_t>(width, 32, 64);
+        staged = static_cast<float *>(ctx.shared.data);
+    }
+    const bool unroll = __riscv_vlenb() == 128 && staged && k == 2048 && batches2 == 1 && batches3 == 1 &&
+                        ctx.nth == 8 && (n == 128 || n == 512);
+    if (unroll) {
+        width = 32;
+    }
+    const float * previous = nullptr;
     const size_t tiles = n / width;
     const auto dot = width <= 32 ? vec_dot_bf16_columns<1> :
                      width <= 64 ? vec_dot_bf16_columns<2> : vec_dot_bf16_columns<4>;
@@ -169,6 +260,18 @@ void forward_mul_mat_bf16_rvv(ggml::spacemit::context & ctx, ggml_tensor * dst,
                 (batch % batches2) * src1->nb[2] + (batch / batches2) * src1->nb[3]);
         auto * row = static_cast<char *>(dst->data) + (batch % batches2) * nb2 + (batch / batches2) * nb3;
         const size_t lane = col % block_cols;
+        if (staged) {
+            if (rhs != previous) {
+                memcpy1d(staged, rhs, k * sizeof(float));
+                previous = rhs;
+            }
+            rhs = staged;
+        }
+        if (unroll) {
+            dot_bf16_8rows(k, packed_weights + (col - lane) * k + lane, rhs,
+                           reinterpret_cast<float *>(row) + col);
+            continue;
+        }
         dot(k, width, block_cols, packed_weights + (col - lane) * k + lane, rhs,
             reinterpret_cast<float *>(row) + col);
     }
@@ -2324,6 +2427,33 @@ void forward_rms_norm_f32(ggml::spacemit::context & ctx, ggml_tensor * op) {
 
     const auto task_begin = ith * task_per_thread;
     const auto task_end   = std::min((ith + 1) * task_per_thread, task_count);
+
+    if (__riscv_vlenb() == 128 && hidden_size == 128 && ne01 % 2 == 0 && ne02 * ne03 >= nth &&
+        nb01 == 128 * sizeof(float) && nb1 == 128 * sizeof(float)) {
+        auto scale = [epsilon](vfloat32m4_t x) {
+            const auto sq = __riscv_vfmul_vv_f32m4(x, x, 128);
+            const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+            auto sum = __riscv_vfadd_vv_f32m1(__riscv_vget_v_f32m4_f32m1(sq, 0), __riscv_vget_v_f32m4_f32m1(sq, 1), 32);
+            sum = __riscv_vfadd_vv_f32m1(sum, __riscv_vget_v_f32m4_f32m1(sq, 2), 32);
+            sum = __riscv_vfadd_vv_f32m1(sum, __riscv_vget_v_f32m4_f32m1(sq, 3), 32);
+            const auto total = __riscv_vfredusum_vs_f32m1_f32m1(sum, zero, 32);
+            const float mean = __riscv_vfmv_f_s_f32m1_f32(total) / 128.0f;
+            return 1.0f / sqrtf(mean + epsilon);
+        };
+        for (int64_t t = ith; t < ne02 * ne03; t += nth) {
+            const auto * x = (const float *) (input + t % ne02 * nb02 + t / ne02 * nb03);
+            auto * y = (float *) (output + t % ne02 * nb2 + t / ne02 * nb3);
+            for (int64_t i = 0; i < ne01 * 128; i += 256) {
+                const auto x0 = __riscv_vle32_v_f32m4(x + i, 128);
+                const auto x1 = __riscv_vle32_v_f32m4(x + i + 128, 128);
+                const float s0 = scale(x0);
+                const float s1 = scale(x1);
+                __riscv_vse32_v_f32m4(y + i, __riscv_vfmul_vf_f32m4(x0, s0, 128), 128);
+                __riscv_vse32_v_f32m4(y + i + 128, __riscv_vfmul_vf_f32m4(x1, s1, 128), 128);
+            }
+        }
+        return;
+    }
 
     for (auto task_idx = task_begin; task_idx < task_end; task_idx++) {
         int64_t i03 = task_idx / (ne02 * ne01);
@@ -5781,6 +5911,11 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         cache = (float *) ctx.workspace +
                 ctx.ith * (op->ne[0] + ggml::spacemit::cache_line_size_f32);
     }
+    const bool rotate_heads = __riscv_vlenb() == 128 && std::is_same_v<T, float> && mode == GGML_ROPE_TYPE_IMROPE &&
+                              n_dims == 64 && (op->ne[0] == 128 || op->ne[0] == 256) && op->ne[1] >= 2 &&
+                              (ne2 == 1 || ne2 >= 128) && ggml_is_contiguous(src0) && ggml_is_contiguous(op);
+    const bool simple_angles = rotate_heads && !freq_factors && ext_factor == 0.0f &&
+                               freq_scale == 1.0f && mscale == 1.0f;
     int64_t last_i2 = -1;
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
@@ -5789,7 +5924,15 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
         const int64_t i1 = ir % op->ne[1];
 
         if (i2 != last_i2) {
-            if (!mrope_used) {
+            if (simple_angles && pos[i2] == pos[i2 + ne2] && pos[i2] == pos[i2 + 2 * ne2] &&
+                pos[i2] == pos[i2 + 3 * ne2]) {
+                float theta = static_cast<float>(pos[i2]);
+                for (int j = 0; j < 32; ++j) {
+                    cache[2 * j]     = cosf(theta);
+                    cache[2 * j + 1] = sinf(theta);
+                    theta *= theta_scale;
+                }
+            } else if (!mrope_used) {
                 // Standard / YaRN rope
                 float theta = (float) pos[i2];
                 for (int i0 = 0; i0 < n_dims; i0 += 2) {
@@ -5867,6 +6010,33 @@ static void forward_rope_impl(ggml::spacemit::context & ctx, ggml_tensor * op) {
 
         const T * src = (const T *) ((const char *) src0->data + i3 * src0->nb[3] + i2 * src0->nb[2] + i1 * src0->nb[1]);
         T * dst_row   = (T *) ((char *) op->data + i3 * op->nb[3] + i2 * op->nb[2] + i1 * op->nb[1]);
+
+        if constexpr (std::is_same_v<T, float>) {
+            if (rotate_heads) {
+                constexpr size_t vl = 32;
+                const auto pairs = __riscv_vlseg2e32_v_f32m1x2(cache, vl);
+                const auto c     = __riscv_vget_v_f32m1x2_f32m1(pairs, 0);
+                const auto s     = __riscv_vget_v_f32m1x2_f32m1(pairs, 1);
+                const int64_t nheads = std::min(op->ne[1] - i1, ir1 - ir);
+                for (int64_t j = 0; j < nheads; ++j) {
+                    const float * x = src + j * op->ne[0];
+                    float *       y = dst_row + j * op->ne[0];
+                    const auto x0 = __riscv_vle32_v_f32m1(x, vl);
+                    const auto x1 = __riscv_vle32_v_f32m1(x + vl, vl);
+                    const auto y0 = __riscv_vfsub_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, c, vl),
+                                                           __riscv_vfmul_vv_f32m1(x1, s, vl), vl);
+                    const auto y1 = __riscv_vfadd_vv_f32m1(__riscv_vfmul_vv_f32m1(x0, s, vl),
+                                                           __riscv_vfmul_vv_f32m1(x1, c, vl), vl);
+                    __riscv_vse32_v_f32m1(y, y0, vl);
+                    __riscv_vse32_v_f32m1(y + vl, y1, vl);
+                    if (x != y) {
+                        memcpy(y + n_dims, x + n_dims, (op->ne[0] - n_dims) * sizeof(float));
+                    }
+                }
+                ir += nheads - 1;
+                continue;
+            }
+        }
 
         if (legacy_small_f32) {
             // Preserve the original low-dimensional F32 NEOX implementation.
